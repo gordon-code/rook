@@ -1,0 +1,206 @@
+import Foundation
+import MailCore
+
+public enum BodyDiskStoreError: Error, Sendable, Equatable {
+  case invalidPathSegment
+  case pathOutsideRoot
+}
+
+public struct BodyDiskStore: Sendable {
+  public let rootURL: URL
+
+  public init(rootURL: URL? = nil) throws {
+    if let rootURL {
+      self.rootURL = rootURL.standardizedFileURL
+    } else {
+      let appSupport = try FileManager.default.url(
+        for: .applicationSupportDirectory,
+        in: .userDomainMask,
+        appropriateFor: nil,
+        create: true
+      )
+      self.rootURL =
+        appSupport.appendingPathComponent(
+          "MailBodies",
+          isDirectory: true
+        ).standardizedFileURL
+    }
+    try ensureProtectedDirectory(self.rootURL)
+  }
+
+  public func writeBody(
+    accountId: UUID,
+    data: Data
+  ) throws -> String {
+    let accountSegment = try validateSegment(accountId.uuidString)
+    let hash = data.sha256Hex()
+    let filename = "\(hash).bin"
+    let accountDir = rootURL.appendingPathComponent(accountSegment, isDirectory: true)
+    try ensureProtectedDirectory(accountDir)
+
+    let fileURL = accountDir.appendingPathComponent(filename, isDirectory: false)
+    try verifyInsideRoot(fileURL)
+    try writeProtectedFile(data, to: fileURL)
+
+    return "\(accountSegment)/\(filename)"
+  }
+
+  public func readBody(
+    accountId: UUID,
+    relativePath: String
+  ) throws -> Data {
+    let accountSegment = try validateSegment(accountId.uuidString)
+    let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(
+      String.init
+    )
+    guard parts.count == 2, parts[0] == accountSegment else {
+      throw BodyDiskStoreError.invalidPathSegment
+    }
+    _ = try validateSegment(parts[1])
+    let fileURL =
+      rootURL
+      .appendingPathComponent(parts[0], isDirectory: true)
+      .appendingPathComponent(parts[1], isDirectory: false)
+    try verifyInsideRoot(fileURL)
+    return try Data(contentsOf: fileURL)
+  }
+
+  public func writeDraftAttachment(
+    accountId: UUID,
+    localDraftId: UUID,
+    data: Data
+  ) throws -> String {
+    let accountSegment = try validateSegment(accountId.uuidString)
+    let draftSegment = try validateSegment(localDraftId.uuidString)
+    let filename = "\(UUID().uuidString).bin"
+
+    let draftDir =
+      rootURL
+      .appendingPathComponent(accountSegment, isDirectory: true)
+      .appendingPathComponent("drafts", isDirectory: true)
+      .appendingPathComponent(draftSegment, isDirectory: true)
+    try ensureProtectedDirectory(draftDir)
+
+    let fileURL = draftDir.appendingPathComponent(filename, isDirectory: false)
+    try verifyInsideRoot(fileURL)
+    try writeProtectedFile(data, to: fileURL)
+
+    return "\(accountSegment)/drafts/\(draftSegment)/\(filename)"
+  }
+
+  public func readFile(atRelativePath relativePath: String) throws -> Data {
+    let fileURL = try resolvedURL(forRelativePath: relativePath)
+    return try Data(contentsOf: fileURL)
+  }
+
+  public func deleteFile(atRelativePath relativePath: String) throws {
+    let fileURL = try resolvedURL(forRelativePath: relativePath)
+    if FileManager.default.fileExists(atPath: fileURL.path) {
+      try FileManager.default.removeItem(at: fileURL)
+    }
+  }
+
+  public func deleteDraftAttachments(
+    accountId: UUID,
+    localDraftId: UUID
+  ) throws {
+    let accountSegment = try validateSegment(accountId.uuidString)
+    let draftSegment = try validateSegment(localDraftId.uuidString)
+    let draftDir =
+      rootURL
+      .appendingPathComponent(accountSegment, isDirectory: true)
+      .appendingPathComponent("drafts", isDirectory: true)
+      .appendingPathComponent(draftSegment, isDirectory: true)
+    try verifyInsideRoot(draftDir)
+    if FileManager.default.fileExists(atPath: draftDir.path) {
+      try FileManager.default.removeItem(at: draftDir)
+    }
+  }
+
+  public func purgeAccount(accountId: UUID) throws {
+    let accountSegment = try validateSegment(accountId.uuidString)
+    let accountDir = rootURL.appendingPathComponent(accountSegment, isDirectory: true)
+    try verifyInsideRoot(accountDir)
+    if FileManager.default.fileExists(atPath: accountDir.path) {
+      try FileManager.default.removeItem(at: accountDir)
+    }
+  }
+
+  // MARK: - Path Validation & File Protection
+
+  private func resolvedURL(forRelativePath relativePath: String) throws -> URL {
+    let segments =
+      relativePath
+      .split(separator: "/", omittingEmptySubsequences: false)
+      .map(String.init)
+    guard segments.count >= 2 else {
+      throw BodyDiskStoreError.invalidPathSegment
+    }
+    var current = rootURL
+    for (index, segment) in segments.enumerated() {
+      let validated = try validateSegment(segment)
+      let isDir = index < segments.count - 1
+      current = current.appendingPathComponent(validated, isDirectory: isDir)
+    }
+    try verifyInsideRoot(current)
+    return current
+  }
+
+  private func validateSegment(_ segment: String) throws -> String {
+    guard !segment.isEmpty else {
+      throw BodyDiskStoreError.invalidPathSegment
+    }
+    let lower = segment.lowercased()
+    if segment == "."
+      || segment == ".."
+      || segment.contains("/")
+      || segment.contains("\\")
+      || segment.contains("..")
+      || segment.contains("\0")
+      || lower.contains("%2f")
+      || lower.contains("%5c")
+      || lower.contains("%00")
+    {
+      throw BodyDiskStoreError.invalidPathSegment
+    }
+    return segment
+  }
+
+  private func verifyInsideRoot(_ url: URL) throws {
+    let rootPath = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+    let targetPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+    let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+    guard targetPath.hasPrefix(prefix) else {
+      throw BodyDiskStoreError.pathOutsideRoot
+    }
+  }
+
+  private func ensureProtectedDirectory(_ dirURL: URL) throws {
+    try FileManager.default.createDirectory(
+      at: dirURL,
+      withIntermediateDirectories: true,
+      attributes: [
+        .protectionKey: FileProtectionType.complete
+      ]
+    )
+    try FileManager.default.setAttributes(
+      [.protectionKey: FileProtectionType.complete],
+      ofItemAtPath: dirURL.path
+    )
+    var mutableURL = dirURL
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try mutableURL.setResourceValues(values)
+  }
+
+  private func writeProtectedFile(
+    _ data: Data,
+    to fileURL: URL
+  ) throws {
+    try data.write(to: fileURL, options: [.atomic, .completeFileProtection])
+    var mutableURL = fileURL
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try mutableURL.setResourceValues(values)
+  }
+}

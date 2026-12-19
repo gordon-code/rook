@@ -27,6 +27,11 @@ settings:
       APS_ENVIRONMENT: production
       APP_ATTEST_ENVIRONMENT: production
       WORKER_HOST: relay.example.com
+packages:
+  MailCore:
+    path: Packages/MailCore
+  MailStore:
+    path: Packages/MailStore
 targets:
   Rook:
     type: application
@@ -34,6 +39,9 @@ targets:
     deploymentTarget: "18.0"
     sources:
       - path: App
+    dependencies:
+      - package: MailCore
+      - package: MailStore
     entitlements:
       path: App/Entitlements/Rook.entitlements
       properties:
