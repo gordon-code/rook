@@ -1,0 +1,1872 @@
+import {
+  createExecutionContext,
+  createScheduledController,
+  runInDurableObject,
+  waitOnExecutionContext,
+} from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ApnsPushParams } from "../src/apns/client";
+import {
+  base64Encode,
+  base64UrlEncode,
+  computeWebhookLookupKey,
+  encryptRefreshToken,
+  sha256Hex,
+} from "../src/crypto";
+import type { UserRelayDO } from "../src/do/UserRelayDO";
+import worker from "../src/index";
+import {
+  assertGoogleMetadataScopes,
+  exchangeGoogleAuthCode,
+  InvalidGrantError,
+  OAuthValidationError,
+  refreshGoogleAccessToken,
+  resetGoogleJwksCacheForTest,
+  ScopeViolationError,
+  startGmailWatch,
+} from "../src/providers/gmail";
+import {
+  assertGraphMetadataScopes,
+  exchangeMicrosoftAuthCode,
+  refreshMicrosoftAccessToken,
+} from "../src/providers/graph";
+import type { Env } from "../src/types";
+
+const typedEnv = env as unknown as Env;
+const textEncoder = new TextEncoder();
+
+function getUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") {
+    return input;
+  }
+  return input instanceof URL ? input.toString() : input.url;
+}
+
+function getBodyText(init?: RequestInit): string {
+  return typeof init?.body === "string" ? init.body : "";
+}
+
+async function createSignedDeviceContext(deviceId: string): Promise<{
+  deviceId: string;
+  signRequest: (method: string, path: string, body?: string) => Promise<Request>;
+}> {
+  const keyPair = (await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+
+  const jwk = (await crypto.subtle.exportKey("jwk", keyPair.publicKey)) as JsonWebKey;
+  const canonicalJwk = JSON.stringify({
+    crv: jwk.crv,
+    kty: jwk.kty,
+    x: jwk.x,
+    y: jwk.y,
+  });
+
+  await typedEnv.DB.prepare(
+    "INSERT INTO device_public_keys (device_id, public_key_jwk, attest_key_id, created_at) VALUES (?, ?, ?, ?)",
+  )
+    .bind(deviceId, canonicalJwk, `attest-${deviceId}`, Math.floor(Date.now() / 1000))
+    .run();
+
+  return {
+    deviceId,
+    async signRequest(method: string, path: string, body = ""): Promise<Request> {
+      const ts = String(Math.floor(Date.now() / 1000));
+      const nonce = `nonce_${crypto.randomUUID().replace(/-/g, "")}`;
+      const bodyDigest = await sha256Hex(body);
+      const canonical = [method.toUpperCase(), path, deviceId, bodyDigest, ts, nonce].join(
+        "\n",
+      );
+      const sig = await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" },
+        keyPair.privateKey,
+        textEncoder.encode(canonical),
+      );
+      return new Request(`https://dev-relay.example.com${path}`, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Device-Id": deviceId,
+          "X-Timestamp": ts,
+          "X-Nonce": nonce,
+          "X-Signature": base64UrlEncode(new Uint8Array(sig)),
+        },
+        body: method === "GET" || method === "DELETE" ? undefined : body,
+      });
+    },
+  };
+}
+
+function makeUnsignedJwt(payload: Record<string, unknown>): string {
+  const header = base64UrlEncode(textEncoder.encode(JSON.stringify({ alg: "RS256" })));
+  const body = base64UrlEncode(textEncoder.encode(JSON.stringify(payload)));
+  return `${header}.${body}.fakesig`;
+}
+
+async function generateRsaTestKeyPair(kid: string): Promise<{
+  privateKey: CryptoKey;
+  publicJwk: JsonWebKey & { kid: string; use: string; alg: string };
+}> {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+
+  const jwk = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
+  return {
+    privateKey: pair.privateKey,
+    publicJwk: {
+      ...jwk,
+      kid,
+      use: "sig",
+      alg: "RS256",
+    },
+  };
+}
+
+async function signRs256Jwt(
+  privateKey: CryptoKey,
+  header: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): Promise<string> {
+  const h = base64UrlEncode(textEncoder.encode(JSON.stringify(header)));
+  const p = base64UrlEncode(textEncoder.encode(JSON.stringify(payload)));
+  const signingInput = `${h}.${p}`;
+  const sig = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    privateKey,
+    textEncoder.encode(signingInput),
+  );
+  return `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
+}
+
+describe("gmail provider, Pub/Sub OIDC & multi-device isolation", () => {
+  beforeEach(async () => {
+    resetGoogleJwksCacheForTest();
+    await typedEnv.DB.exec("DELETE FROM webhook_routes;");
+    await typedEnv.DB.exec("DELETE FROM device_public_keys;");
+    await typedEnv.DB.exec("DELETE FROM replay_nonces;");
+    await typedEnv.DB.exec("DELETE FROM attest_challenges;");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("verifies RS256 Pub/Sub OIDC JWT, rejects invalid claims/alg/size, and enforces 60s unknown-kid cooldown", async () => {
+    const { privateKey, publicJwk } = await generateRsaTestKeyPair("kid-1");
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    let jwksFetchCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = getUrl(input);
+      if (url === "https://www.googleapis.com/oauth2/v3/certs") {
+        jwksFetchCount += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ keys: [publicJwk] }), {
+            status: 200,
+            headers: { "Cache-Control": "public, max-age=300" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const pubsubBody = JSON.stringify({
+      subscription: typedEnv.PUBSUB_SUBSCRIPTION_NAME,
+      message: {
+        data: base64Encode(
+          textEncoder.encode(
+            JSON.stringify({ emailAddress: "Alice@Gmail.com", historyId: "12345" }),
+          ),
+        ),
+      },
+    });
+
+    const validJwt = await signRs256Jwt(
+      privateKey,
+      { alg: "RS256", kid: "kid-1" },
+      {
+        iss: "https://accounts.google.com",
+        aud: typedEnv.GMAIL_WEBHOOK_AUDIENCE,
+        email: typedEnv.PUBSUB_PUSH_SA_EMAIL,
+        email_verified: true,
+        sub: "sa-sub-1",
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    );
+
+    const okRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${validJwt}` },
+        body: pubsubBody,
+      }),
+      typedEnv,
+    );
+    expect(okRes.status).toBe(204);
+    expect(jwksFetchCount).toBe(1);
+
+    // Expired JWT -> 401
+    const expiredJwt = await signRs256Jwt(
+      privateKey,
+      { alg: "RS256", kid: "kid-1" },
+      {
+        iss: "https://accounts.google.com",
+        aud: typedEnv.GMAIL_WEBHOOK_AUDIENCE,
+        email: typedEnv.PUBSUB_PUSH_SA_EMAIL,
+        email_verified: true,
+        sub: "sa-sub-1",
+        iat: nowSec - 600,
+        exp: nowSec - 10,
+      },
+    );
+    const expiredRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${expiredJwt}` },
+        body: pubsubBody,
+      }),
+      typedEnv,
+    );
+    expect(expiredRes.status).toBe(401);
+
+    // Wrong aud -> 401
+    const wrongAudJwt = await signRs256Jwt(
+      privateKey,
+      { alg: "RS256", kid: "kid-1" },
+      {
+        iss: "https://accounts.google.com",
+        aud: "https://wrong.example.com",
+        email: typedEnv.PUBSUB_PUSH_SA_EMAIL,
+        email_verified: true,
+        sub: "sa-sub-1",
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    );
+    const wrongAudRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${wrongAudJwt}` },
+        body: pubsubBody,
+      }),
+      typedEnv,
+    );
+    expect(wrongAudRes.status).toBe(401);
+
+    // Wrong email -> 401
+    const wrongEmailJwt = await signRs256Jwt(
+      privateKey,
+      { alg: "RS256", kid: "kid-1" },
+      {
+        iss: "https://accounts.google.com",
+        aud: typedEnv.GMAIL_WEBHOOK_AUDIENCE,
+        email: "attacker@example.com",
+        email_verified: true,
+        sub: "sa-sub-1",
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    );
+    const wrongEmailRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${wrongEmailJwt}` },
+        body: pubsubBody,
+      }),
+      typedEnv,
+    );
+    expect(wrongEmailRes.status).toBe(401);
+
+    // Missing sub -> 401
+    const noSubJwt = await signRs256Jwt(
+      privateKey,
+      { alg: "RS256", kid: "kid-1" },
+      {
+        iss: "https://accounts.google.com",
+        aud: typedEnv.GMAIL_WEBHOOK_AUDIENCE,
+        email: typedEnv.PUBSUB_PUSH_SA_EMAIL,
+        email_verified: true,
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    );
+    const noSubRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${noSubJwt}` },
+        body: pubsubBody,
+      }),
+      typedEnv,
+    );
+    expect(noSubRes.status).toBe(401);
+
+    // Wrong alg (HS256) -> 401
+    const hsJwt = await signRs256Jwt(
+      privateKey,
+      { alg: "HS256", kid: "kid-1" },
+      {
+        iss: "https://accounts.google.com",
+        aud: typedEnv.GMAIL_WEBHOOK_AUDIENCE,
+        email: typedEnv.PUBSUB_PUSH_SA_EMAIL,
+        email_verified: true,
+        sub: "sa-sub-1",
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    );
+    const hsRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${hsJwt}` },
+        body: pubsubBody,
+      }),
+      typedEnv,
+    );
+    expect(hsRes.status).toBe(401);
+
+    // Oversized body (> 16_384) -> 413
+    const oversizedRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${validJwt}` },
+        body: "x".repeat(16_385),
+      }),
+      typedEnv,
+    );
+    expect(oversizedRes.status).toBe(413);
+
+    // Unknown kid cooldown: first unknown kid triggers 1 JWKS refetch (jwksFetchCount -> 2) and returns 401;
+    // second unknown kid within 60s fails closed with 401 WITHOUT triggering a 3rd JWKS fetch.
+    const unknownKidJwt = await signRs256Jwt(
+      privateKey,
+      { alg: "RS256", kid: "kid-unknown" },
+      {
+        iss: "https://accounts.google.com",
+        aud: typedEnv.GMAIL_WEBHOOK_AUDIENCE,
+        email: typedEnv.PUBSUB_PUSH_SA_EMAIL,
+        email_verified: true,
+        sub: "sa-sub-1",
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    );
+    const unknown1 = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${unknownKidJwt}` },
+        body: pubsubBody,
+      }),
+      typedEnv,
+    );
+    expect(unknown1.status).toBe(401);
+    expect(jwksFetchCount).toBe(2);
+
+    const unknown2 = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${unknownKidJwt}` },
+        body: pubsubBody,
+      }),
+      typedEnv,
+    );
+    expect(unknown2.status).toBe(401);
+    expect(jwksFetchCount).toBe(2);
+  });
+
+  it("enforces gmail metadata-only scopes on exchange and refresh, redirectUri, watch params, and invalid_grant", async () => {
+    expect(() => { assertGoogleMetadataScopes(""); }).toThrow(ScopeViolationError);
+    expect(() => { assertGoogleMetadataScopes(undefined); }).toThrow(ScopeViolationError);
+    expect(() => {
+      assertGoogleMetadataScopes("https://www.googleapis.com/auth/gmail.readonly openid");
+    }).toThrow(ScopeViolationError);
+    expect(() => { assertGoogleMetadataScopes("openid email"); }).toThrow(ScopeViolationError);
+    expect(() => {
+      assertGoogleMetadataScopes(
+        "https://www.googleapis.com/auth/gmail.metadata openid email",
+      );
+    }).not.toThrow();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validVerifier = "a".repeat(43);
+
+    await expect(
+      exchangeGoogleAuthCode(typedEnv, {
+        authCode: "code-1",
+        codeVerifier: validVerifier,
+        redirectUri: "https://evil.example.com/oauth",
+        nowSec,
+      }),
+    ).rejects.toThrow(OAuthValidationError);
+
+    // Mock Google token + profile + watch
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        const body = getBodyText(init);
+        if (body.includes("grant_type=refresh_token")) {
+          if (body.includes("refresh_token=dead-rt")) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }),
+            );
+          }
+          if (body.includes("refresh_token=escalated-rt")) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  access_token: "at-esc",
+                  scope:
+                    "https://www.googleapis.com/auth/gmail.metadata https://www.googleapis.com/auth/gmail.modify",
+                }),
+                { status: 200 },
+              ),
+            );
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "at-refreshed",
+                scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "at-1",
+              refresh_token: "rt-1",
+              scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+              id_token: makeUnsignedJwt({
+                iss: "https://accounts.google.com",
+                aud: typedEnv.GOOGLE_WORKER_CLIENT_ID,
+                sub: "google-sub-1",
+                email: "Alice@Gmail.com",
+                email_verified: true,
+                exp: nowSec + 3600,
+              }),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/profile") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ emailAddress: "alice@gmail.com" }), {
+            status: 200,
+          }),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/watch") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              historyId: "999",
+              expiration: String((nowSec + 5 * 86_400) * 1000),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const exchanged = await exchangeGoogleAuthCode(typedEnv, {
+      authCode: "code-1",
+      codeVerifier: validVerifier,
+      redirectUri: typedEnv.ALLOWED_GOOGLE_REDIRECT_URI ?? "",
+      nowSec,
+    });
+    expect(exchanged.providerSubject).toBe("google-sub-1");
+    expect(exchanged.normalizedEmail).toBe("alice@gmail.com");
+
+    await startGmailWatch(typedEnv, exchanged.accessToken, nowSec);
+    const watchCall = fetchSpy.mock.calls.find(
+      (c) => getUrl(c[0]) === "https://gmail.googleapis.com/gmail/v1/users/me/watch",
+    );
+    expect(JSON.parse(getBodyText(watchCall?.[1]))).toEqual({
+      topicName: typedEnv.GMAIL_PUBSUB_TOPIC,
+      labelIds: ["INBOX"],
+      labelFilterBehavior: "INCLUDE",
+    });
+
+    await expect(refreshGoogleAccessToken(typedEnv, "dead-rt")).rejects.toThrow(
+      InvalidGrantError,
+    );
+    await expect(refreshGoogleAccessToken(typedEnv, "escalated-rt")).rejects.toThrow(
+      ScopeViolationError,
+    );
+  });
+
+  it("isolates multi-device Gmail tokens, stores zero plaintext email, and guards users.stop until last device deletes", async () => {
+    const devA = await createSignedDeviceContext(`devA-${crypto.randomUUID()}`);
+    const devB = await createSignedDeviceContext(`devB-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validVerifier = "v".repeat(43);
+
+    const { privateKey, publicJwk } = await generateRsaTestKeyPair("kid-multi");
+    const stopCalls: string[] = [];
+    const revokeTokens: string[] = [];
+    const inboxTokens: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://www.googleapis.com/oauth2/v3/certs") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ keys: [publicJwk] }), { status: 200 }),
+        );
+      }
+      if (url === "https://oauth2.googleapis.com/token") {
+        const body = getBodyText(init);
+        if (body.includes("code=code-A")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "at-A",
+                refresh_token: "rt-A",
+                scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+                id_token: makeUnsignedJwt({
+                  iss: "https://accounts.google.com",
+                  aud: typedEnv.GOOGLE_WORKER_CLIENT_ID,
+                  sub: "sub-shared-alice",
+                  email: "alice@gmail.com",
+                  email_verified: true,
+                  exp: nowSec + 3600,
+                }),
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (body.includes("code=code-B")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "at-B",
+                refresh_token: "rt-B",
+                scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+                id_token: makeUnsignedJwt({
+                  iss: "https://accounts.google.com",
+                  aud: typedEnv.GOOGLE_WORKER_CLIENT_ID,
+                  sub: "sub-shared-alice",
+                  email: "alice@gmail.com",
+                  email_verified: true,
+                  exp: nowSec + 3600,
+                }),
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (body.includes("refresh_token=rt-A")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "at-A-refreshed",
+                scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (body.includes("refresh_token=rt-B")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "at-B-refreshed",
+                scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/profile") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ emailAddress: "alice@gmail.com" }), { status: 200 }),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/watch") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              historyId: "999",
+              expiration: String((nowSec + 5 * 86_400) * 1000),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/labels/INBOX") {
+        const auth = new Headers(init?.headers).get("Authorization") ?? "";
+        inboxTokens.push(auth);
+        return Promise.resolve(
+          new Response(JSON.stringify({ messagesUnread: auth.includes("at-A") ? 4 : 9 }), {
+            status: 200,
+          }),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/stop") {
+        stopCalls.push(new Headers(init?.headers).get("Authorization") ?? "");
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url === "https://oauth2.googleapis.com/revoke") {
+        revokeTokens.push(getBodyText(init));
+        return Promise.resolve(new Response("", { status: 200 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    // Enroll Device A and Device B
+    const regA = await worker.fetch(
+      await devA.signRequest(
+        "POST",
+        "/v1/accounts",
+        JSON.stringify({
+          accountId: "acc-a",
+          provider: "gmail",
+          expectedProviderSubject: "sub-shared-alice",
+          authCode: "code-A",
+          codeVerifier: validVerifier,
+          redirectUri: typedEnv.ALLOWED_GOOGLE_REDIRECT_URI,
+        }),
+      ),
+      typedEnv,
+    );
+    expect(regA.status).toBe(200);
+
+    const regB = await worker.fetch(
+      await devB.signRequest(
+        "POST",
+        "/v1/accounts",
+        JSON.stringify({
+          accountId: "acc-b",
+          provider: "gmail",
+          expectedProviderSubject: "sub-shared-alice",
+          authCode: "code-B",
+          codeVerifier: validVerifier,
+          redirectUri: typedEnv.ALLOWED_GOOGLE_REDIRECT_URI,
+        }),
+      ),
+      typedEnv,
+    );
+    expect(regB.status).toBe(200);
+
+    // Zero plaintext email at rest in D1 and DO SQLite
+    const d1Routes = await typedEnv.DB.prepare("SELECT * FROM webhook_routes").all();
+    expect(JSON.stringify(d1Routes.results)).not.toContain("alice@gmail.com");
+
+    const stubA = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(devA.deviceId));
+    const stubB = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(devB.deviceId));
+    await runInDurableObject(stubA, (instance: UserRelayDO) => {
+      const row = instance.getAccountForTest("acc-a");
+      expect(row).not.toBeNull();
+      expect(JSON.stringify(row)).not.toContain("alice@gmail.com");
+      expect(row?.last_history_id).toBe("999");
+    });
+
+    // Webhook with historyId "1000" (> "999" numerically!) fans out to both A and B
+    const oidcJwt = await signRs256Jwt(
+      privateKey,
+      { alg: "RS256", kid: "kid-multi" },
+      {
+        iss: "https://accounts.google.com",
+        aud: typedEnv.GMAIL_WEBHOOK_AUDIENCE,
+        email: typedEnv.PUBSUB_PUSH_SA_EMAIL,
+        email_verified: true,
+        sub: "sa-sub-1",
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    );
+
+    const ctx = createExecutionContext();
+    const webhookRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${oidcJwt}` },
+        body: JSON.stringify({
+          subscription: typedEnv.PUBSUB_SUBSCRIPTION_NAME,
+          message: {
+            data: base64Encode(
+              textEncoder.encode(
+                JSON.stringify({ emailAddress: "ALICE@gmail.com", historyId: "1000" }),
+              ),
+            ),
+          },
+        }),
+      }),
+      typedEnv,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(webhookRes.status).toBe(204);
+
+    // Numeric BigInt historyId check: "1000" > "999" updated, and "998" is ignored
+    await runInDurableObject(stubA, async (instance: UserRelayDO) => {
+      expect(instance.getAccountForTest("acc-a")?.last_history_id).toBe("1000");
+      await instance.processGmailWebhook("acc-a", "998");
+      expect(instance.getAccountForTest("acc-a")?.last_history_id).toBe("1000");
+      await instance.runAlarmCycle(Date.now() + 1000);
+    });
+    await runInDurableObject(stubB, async (instance: UserRelayDO) => {
+      expect(instance.getAccountForTest("acc-b")?.last_history_id).toBe("1000");
+      await instance.runAlarmCycle(Date.now() + 1000);
+    });
+
+    // Both devices refreshed using their OWN tokens
+    expect(inboxTokens).toContain("Bearer at-A-refreshed");
+    expect(inboxTokens).toContain("Bearer at-B-refreshed");
+
+    // Delete Device A: MUST NOT call users.stop while Device B is active, MUST revoke rt-A
+    const delA = await worker.fetch(
+      await devA.signRequest("DELETE", "/v1/accounts/acc-a"),
+      typedEnv,
+    );
+    expect(delA.status).toBe(200);
+    expect(stopCalls).toHaveLength(0);
+    expect(revokeTokens.some((b) => b.includes("token=rt-A"))).toBe(true);
+
+    // Delete Device B (last device): MUST call users.stop AND revoke rt-B
+    const delB = await worker.fetch(
+      await devB.signRequest("DELETE", "/v1/accounts/acc-b"),
+      typedEnv,
+    );
+    expect(delB.status).toBe(200);
+    expect(stopCalls).toHaveLength(1);
+    expect(revokeTokens.some((b) => b.includes("token=rt-B"))).toBe(true);
+  });
+});
+
+describe("graph provider, validation handshake, lifecycle, conflicts, invalid_grant & cron", () => {
+  beforeEach(async () => {
+    await typedEnv.DB.exec("DELETE FROM webhook_routes;");
+    await typedEnv.DB.exec("DELETE FROM device_public_keys;");
+    await typedEnv.DB.exec("DELETE FROM replay_nonces;");
+    await typedEnv.DB.exec("DELETE FROM attest_challenges;");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("handles validationToken handshake with security headers, control-char/body rejection, and rate limiting on both graph routes", async () => {
+    for (const path of ["/webhooks/graph", "/webhooks/graph/lifecycle"]) {
+      const ok = await worker.fetch(
+        new Request(`https://dev-relay.example.com${path}?validationToken=hello-123`, {
+          method: "POST",
+        }),
+        typedEnv,
+      );
+      expect(ok.status).toBe(200);
+      expect(await ok.text()).toBe("hello-123");
+      expect(ok.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+      expect(ok.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(ok.headers.get("Content-Security-Policy")).toBe("default-src 'none'");
+
+      // Control char rejected
+      const ctrl = await worker.fetch(
+        new Request(`https://dev-relay.example.com${path}?validationToken=bad%0Atoken`, {
+          method: "POST",
+        }),
+        typedEnv,
+      );
+      expect(ctrl.status).toBe(400);
+
+      // Non-empty body rejected
+      const nonEmpty = await worker.fetch(
+        new Request(`https://dev-relay.example.com${path}?validationToken=ok-token`, {
+          method: "POST",
+          body: "unexpected",
+        }),
+        typedEnv,
+      );
+      expect(nonEmpty.status).toBe(400);
+    }
+
+    // Rate-limit 429 on both validationToken endpoints
+    const limitedEnv: Env = {
+      ...typedEnv,
+      ENROLL_RATE_LIMITER: {
+        limit: () => Promise.resolve({ success: false }),
+      },
+    };
+    const r1 = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/graph?validationToken=abc", {
+        method: "POST",
+      }),
+      limitedEnv,
+    );
+    expect(r1.status).toBe(429);
+    const r2 = await worker.fetch(
+      new Request(
+        "https://dev-relay.example.com/webhooks/graph/lifecycle?validationToken=abc",
+        { method: "POST" },
+      ),
+      limitedEnv,
+    );
+    expect(r2.status).toBe(429);
+  });
+
+  it("enforces graph scopes (exchange & refresh), MSA iss pinning, zero /v1.0/me calls, 413, and timingSafeEqual clientState", async () => {
+    expect(() => { assertGraphMetadataScopes(""); }).toThrow(ScopeViolationError);
+    expect(() => { assertGraphMetadataScopes("Mail.Read openid"); }).toThrow(ScopeViolationError);
+    expect(() => {
+      assertGraphMetadataScopes("openid profile email");
+    }).toThrow(ScopeViolationError);
+    expect(() => {
+      assertGraphMetadataScopes("Mail.ReadBasic offline_access openid profile email");
+    }).not.toThrow();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validVerifier = "m".repeat(43);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://login.microsoftonline.com/consumers/oauth2/v2.0/token") {
+        const body = getBodyText(init);
+        if (body.includes("grant_type=refresh_token")) {
+          if (body.includes("refresh_token=ms-esc")) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  access_token: "ms-at-esc",
+                  scope: "Mail.ReadBasic User.Read",
+                }),
+                { status: 200 },
+              ),
+            );
+          }
+          if (body.includes("refresh_token=ms-dead")) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }),
+            );
+          }
+        }
+        if (body.includes("code=bad-iss")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "ms-at",
+                refresh_token: "ms-rt",
+                scope: "Mail.ReadBasic offline_access openid profile email",
+                id_token: makeUnsignedJwt({
+                  iss: "https://login.microsoftonline.com/common/v2.0",
+                  aud: typedEnv.MICROSOFT_WORKER_CLIENT_ID,
+                  oid: "ABCD-1234",
+                  email: "Bob@Outlook.com",
+                  exp: nowSec + 3600,
+                }),
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "ms-at",
+              refresh_token: "ms-rt",
+              scope: "Mail.ReadBasic offline_access openid profile email",
+              id_token: makeUnsignedJwt({
+                iss: "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                aud: typedEnv.MICROSOFT_WORKER_CLIENT_ID,
+                oid: "ABCD-1234",
+                preferred_username: "Bob@Outlook.com",
+                exp: nowSec + 3600,
+              }),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    await expect(
+      exchangeMicrosoftAuthCode(typedEnv, {
+        authCode: "bad-iss",
+        codeVerifier: validVerifier,
+        redirectUri: typedEnv.ALLOWED_MICROSOFT_REDIRECT_URI ?? "",
+        nowSec,
+      }),
+    ).rejects.toThrow(OAuthValidationError);
+
+    const msExchanged = await exchangeMicrosoftAuthCode(typedEnv, {
+      authCode: "good",
+      codeVerifier: validVerifier,
+      redirectUri: typedEnv.ALLOWED_MICROSOFT_REDIRECT_URI ?? "",
+      nowSec,
+    });
+    expect(msExchanged.providerSubject).toBe("abcd-1234");
+    expect(msExchanged.normalizedEmail).toBe("bob@outlook.com");
+
+    await expect(refreshMicrosoftAccessToken(typedEnv, "ms-esc")).rejects.toThrow(
+      ScopeViolationError,
+    );
+    await expect(refreshMicrosoftAccessToken(typedEnv, "ms-dead")).rejects.toThrow(
+      InvalidGrantError,
+    );
+
+    // Oversized Graph webhook -> 413
+    const oversized = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/graph", {
+        method: "POST",
+        body: "x".repeat(65_537),
+      }),
+      typedEnv,
+    );
+    expect(oversized.status).toBe(413);
+
+    // Invalid clientState is silently dropped and returns 202 Accepted
+    const invalidStateRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/graph", {
+        method: "POST",
+        body: JSON.stringify({
+          value: [
+            {
+              subscriptionId: "sub-nonexistent",
+              clientState: "wrong-secret",
+              resource: "me/mailFolders('inbox')/messages/1",
+            },
+          ],
+        }),
+      }),
+      typedEnv,
+    );
+    expect(invalidStateRes.status).toBe(202);
+  });
+
+  it("rejects POST /v1/accounts with 409 on subject mismatch or duplicate subject before any DB write", async () => {
+    const dev = await createSignedDeviceContext(`dev409-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validVerifier = "c".repeat(43);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = getUrl(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "at-1",
+              refresh_token: "rt-1",
+              scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+              id_token: makeUnsignedJwt({
+                iss: "https://accounts.google.com",
+                aud: typedEnv.GOOGLE_WORKER_CLIENT_ID,
+                sub: "real-sub-999",
+                email: "alice@gmail.com",
+                email_verified: true,
+                exp: nowSec + 3600,
+              }),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/profile") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ emailAddress: "alice@gmail.com" }), { status: 200 }),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/watch") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ historyId: "100" }), { status: 200 }),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/labels/INBOX") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ messagesUnread: 2 }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    // 1. Mismatched expectedProviderSubject -> 409, zero DB rows created
+    const mismatchRes = await worker.fetch(
+      await dev.signRequest(
+        "POST",
+        "/v1/accounts",
+        JSON.stringify({
+          accountId: "acc-1",
+          provider: "gmail",
+          expectedProviderSubject: "different-sub",
+          authCode: "code-1",
+          codeVerifier: validVerifier,
+          redirectUri: typedEnv.ALLOWED_GOOGLE_REDIRECT_URI,
+        }),
+      ),
+      typedEnv,
+    );
+    expect(mismatchRes.status).toBe(409);
+
+    const routesAfterMismatch = await typedEnv.DB.prepare(
+      "SELECT * FROM webhook_routes WHERE device_id = ?",
+    )
+      .bind(dev.deviceId)
+      .all();
+    expect(routesAfterMismatch.results).toHaveLength(0);
+
+    // 2. Enroll acc-1 with matching subject -> 200
+    const okRes = await worker.fetch(
+      await dev.signRequest(
+        "POST",
+        "/v1/accounts",
+        JSON.stringify({
+          accountId: "acc-1",
+          provider: "gmail",
+          expectedProviderSubject: "real-sub-999",
+          authCode: "code-1",
+          codeVerifier: validVerifier,
+          redirectUri: typedEnv.ALLOWED_GOOGLE_REDIRECT_URI,
+        }),
+      ),
+      typedEnv,
+    );
+    expect(okRes.status).toBe(200);
+
+    // 3. Enroll acc-2 with same (provider, provider_subject) -> 409
+    const dupRes = await worker.fetch(
+      await dev.signRequest(
+        "POST",
+        "/v1/accounts",
+        JSON.stringify({
+          accountId: "acc-2",
+          provider: "gmail",
+          expectedProviderSubject: "real-sub-999",
+          authCode: "code-1",
+          codeVerifier: validVerifier,
+          redirectUri: typedEnv.ALLOWED_GOOGLE_REDIRECT_URI,
+        }),
+      ),
+      typedEnv,
+    );
+    expect(dupRes.status).toBe(409);
+  });
+
+  it("handles Graph subscriptionRemoved recreation, syncRoutesToD1 drift recovery, invalid_grant badge retention, 14-day uninstall teardown & Cron sweep", async () => {
+    const dev = await createSignedDeviceContext(`devGraph-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validVerifier = "g".repeat(43);
+
+    let subCounter = 0;
+    let shouldFailInvalidGrant = false;
+    const deletedSubs: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://login.microsoftonline.com/consumers/oauth2/v2.0/token") {
+        if (shouldFailInvalidGrant) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "ms-at-1",
+              refresh_token: "ms-rt-1",
+              scope: "Mail.ReadBasic offline_access openid profile email",
+              id_token: makeUnsignedJwt({
+                iss: "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                aud: typedEnv.MICROSOFT_WORKER_CLIENT_ID,
+                oid: "oid-graph-1",
+                email: "carol@outlook.com",
+                exp: nowSec + 3600,
+              }),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://graph.microsoft.com/v1.0/subscriptions") {
+        subCounter += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ id: `sub-id-${String(subCounter)}` }), { status: 201 }),
+        );
+      }
+      if (url.startsWith("https://graph.microsoft.com/v1.0/subscriptions/") && init?.method === "DELETE") {
+        deletedSubs.push(url.split("/").pop() ?? "");
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url === "https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=unreadItemCount") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ unreadItemCount: 7 }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const enrollRes = await worker.fetch(
+      await dev.signRequest(
+        "POST",
+        "/v1/accounts",
+        JSON.stringify({
+          accountId: "acc-graph",
+          provider: "graph",
+          expectedProviderSubject: "oid-graph-1",
+          authCode: "ms-code",
+          codeVerifier: validVerifier,
+          redirectUri: typedEnv.ALLOWED_MICROSOFT_REDIRECT_URI,
+        }),
+      ),
+      typedEnv,
+    );
+    expect(enrollRes.status).toBe(200);
+
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+
+    // Trigger subscriptionRemoved lifecycle directly on DO (simulating verified lifecycle webhook)
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      await instance.handleGraphLifecycle("acc-graph", "subscriptionRemoved", "sub-id-1");
+      const acct = instance.getAccountForTest("acc-graph");
+      expect(acct?.subscription_id).toBe("sub-id-2");
+      expect(acct?.lookup_key).toBe("sub-id-2");
+    });
+
+    // Verify D1 drift recovery via syncRoutesToD1()
+    await typedEnv.DB.prepare("DELETE FROM webhook_routes WHERE device_id = ?")
+      .bind(dev.deviceId)
+      .run();
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      await instance.syncRoutesToD1();
+    });
+    const recoveredRoute = await typedEnv.DB.prepare(
+      "SELECT lookup_key, status FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+    )
+      .bind(dev.deviceId, "acc-graph")
+      .first<{ lookup_key: string; status: string }>();
+    expect(recoveredRoute).toEqual({ lookup_key: "sub-id-2", status: "active" });
+
+    // Simulate invalid_grant on refresh -> status becomes reauth_required, unread_count 7 retained
+    shouldFailInvalidGrant = true;
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      await instance.scheduleWebhookDebounce("acc-graph", 0, Date.now());
+      await instance.runAlarmCycle(Date.now() + 100);
+      expect(instance.computeTotalBadge()).toBe(7);
+      expect(instance.getAccountForTest("acc-graph")?.enc_refresh_token).toBe("");
+    });
+
+    const statusRes = await worker.fetch(
+      await dev.signRequest("GET", "/v1/accounts/status"),
+      typedEnv,
+    );
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({
+      accounts: [{ accountId: "acc-graph", status: "reauth_required" }],
+    });
+
+    // Test 14-day uninstall teardown with a fresh active account + Cron pruning
+    shouldFailInvalidGrant = false;
+    const devUninstall = await createSignedDeviceContext(`devUn-${crypto.randomUUID()}`);
+    const stubUn = typedEnv.USER_RELAY_DO.get(
+      typedEnv.USER_RELAY_DO.idFromName(devUninstall.deviceId),
+    );
+    const encToken = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: devUninstall.deviceId,
+        accountId: "acc-un",
+        provider: "graph",
+        providerSubject: "oid-un",
+      },
+      "ms-rt-un",
+    );
+    const clearedAt = nowSec - 15 * 86_400;
+
+    await runInDurableObject(stubUn, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(devUninstall.deviceId);
+      instance.setApnsClientForTest({
+        sendBadgePush(_params: ApnsPushParams) {
+          return Promise.resolve({ status: "invalid_token", reason: "Unregistered" });
+        },
+      });
+      instance.seedAccountForTest({
+        accountId: "acc-un",
+        provider: "graph",
+        providerSubject: "oid-un",
+        lookupKey: "sub-un-99",
+        encRefreshToken: encToken.ciphertext,
+        keyVersion: encToken.keyVersion,
+        unreadCount: 3,
+        subscriptionId: "sub-un-99",
+        status: "active",
+      });
+      await instance.setApnsToken("a".repeat(64), clearedAt, devUninstall.deviceId);
+      await instance.syncRoutesToD1();
+    });
+
+    // Seed expired challenge & replay nonce to verify Cron pruning
+    await typedEnv.DB.prepare(
+      "INSERT INTO attest_challenges (challenge, expires_at) VALUES (?, ?)",
+    )
+      .bind("expired-chal", nowSec - 10)
+      .run();
+    await typedEnv.DB.prepare(
+      "INSERT INTO replay_nonces (device_id, nonce, expires_at) VALUES (?, ?, ?)",
+    )
+      .bind(devUninstall.deviceId, "expired-nonce-123456", nowSec - 10)
+      .run();
+
+    // Run scheduled() Cron sweeper
+    const schedCtx = createExecutionContext();
+    await worker.scheduled(
+      createScheduledController({ scheduledTime: Date.now(), cron: "0 3 * * *" }),
+      typedEnv,
+      schedCtx,
+    );
+    await waitOnExecutionContext(schedCtx);
+
+    expect(deletedSubs).toContain("sub-un-99");
+    const chalCount = await typedEnv.DB.prepare("SELECT COUNT(*) AS cnt FROM attest_challenges")
+      .first<{ cnt: number }>();
+    const nonceCount = await typedEnv.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM replay_nonces WHERE nonce = 'expired-nonce-123456'",
+    ).first<{ cnt: number }>();
+    expect(chalCount?.cnt).toBe(0);
+    expect(nonceCount?.cnt).toBe(0);
+
+    // Unused helper sanity check
+    expect(await computeWebhookLookupKey(typedEnv.WEBHOOK_LOOKUP_HMAC_KEY, "x@y.com")).toHaveLength(
+      64,
+    );
+  });
+
+  it("persists canonical deviceId when registerAccount runs before setApnsToken and decrypts AES-GCM refresh token", async () => {
+    const dev = await createSignedDeviceContext(`devFirstReg-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validVerifier = "d".repeat(43);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        const body = getBodyText(init);
+        if (body.includes("grant_type=refresh_token")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "at-refreshed",
+                scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "at-1",
+              refresh_token: "rt-1",
+              scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+              id_token: makeUnsignedJwt({
+                iss: "https://accounts.google.com",
+                aud: typedEnv.GOOGLE_WORKER_CLIENT_ID,
+                sub: "sub-reg-first",
+                email: "regfirst@gmail.com",
+                email_verified: true,
+                exp: nowSec + 3600,
+              }),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/profile") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ emailAddress: "regfirst@gmail.com" }), { status: 200 }),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/watch") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ historyId: "50" }), { status: 200 }),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/labels/INBOX") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ messagesUnread: 11 }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    // 1. Register account BEFORE setApnsToken
+    const regRes = await worker.fetch(
+      await dev.signRequest(
+        "POST",
+        "/v1/accounts",
+        JSON.stringify({
+          accountId: "acc-first",
+          provider: "gmail",
+          expectedProviderSubject: "sub-reg-first",
+          authCode: "code-1",
+          codeVerifier: validVerifier,
+          redirectUri: typedEnv.ALLOWED_GOOGLE_REDIRECT_URI,
+        }),
+      ),
+      typedEnv,
+    );
+    expect(regRes.status).toBe(200);
+
+    // 2. Now set APNs token
+    const apnsRes = await worker.fetch(
+      await dev.signRequest(
+        "PUT",
+        "/v1/devices/me/apns-token",
+        JSON.stringify({ apns_token: "a".repeat(64) }),
+      ),
+      typedEnv,
+    );
+    expect(apnsRes.status).toBe(200);
+
+    // 3. Verify canonical device_id persisted and AES-GCM decrypt succeeds during refresh
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      expect(instance.getDeviceState().device_id).toBe(dev.deviceId);
+      await instance.scheduleWebhookDebounce("acc-first", 0, Date.now());
+      await instance.runAlarmCycle(Date.now() + 100);
+      expect(instance.getAccountForTest("acc-first")?.unread_count).toBe(11);
+    });
+  });
+
+  it("handles end-to-end POST /webhooks/graph and /webhooks/graph/lifecycle with OData resource keys and clientState", async () => {
+    const dev = await createSignedDeviceContext(`devOData-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validVerifier = "o".repeat(43);
+
+    let capturedClientState = "";
+    let subSeq = 0;
+    let unreadToReturn = 5;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://login.microsoftonline.com/consumers/oauth2/v2.0/token") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "ms-at",
+              refresh_token: "ms-rt",
+              scope: "Mail.ReadBasic offline_access openid profile email",
+              id_token: makeUnsignedJwt({
+                iss: "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                aud: typedEnv.MICROSOFT_WORKER_CLIENT_ID,
+                oid: "oid-odata-1",
+                email: "odata@outlook.com",
+                exp: nowSec + 3600,
+              }),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://graph.microsoft.com/v1.0/subscriptions") {
+        subSeq += 1;
+        const body = JSON.parse(getBodyText(init)) as { clientState?: string };
+        capturedClientState = body.clientState ?? "";
+        return Promise.resolve(
+          new Response(JSON.stringify({ id: `sub-odata-${String(subSeq)}` }), { status: 201 }),
+        );
+      }
+      if (url === "https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=unreadItemCount") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ unreadItemCount: unreadToReturn }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const enrollRes = await worker.fetch(
+      await dev.signRequest(
+        "POST",
+        "/v1/accounts",
+        JSON.stringify({
+          accountId: "acc-odata",
+          provider: "graph",
+          expectedProviderSubject: "oid-odata-1",
+          authCode: "code-1",
+          codeVerifier: validVerifier,
+          redirectUri: typedEnv.ALLOWED_MICROSOFT_REDIRECT_URI,
+        }),
+      ),
+      typedEnv,
+    );
+    expect(enrollRes.status).toBe(200);
+    expect(capturedClientState.length).toBeGreaterThan(0);
+
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+
+    // 1. Mismatched clientState with OData resource -> 202, does NOT schedule debounce
+    const badCtx = createExecutionContext();
+    const badWebhook = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/graph", {
+        method: "POST",
+        body: JSON.stringify({
+          value: [
+            {
+              subscriptionId: "sub-odata-1",
+              clientState: "wrong-client-state",
+              resource: "Users/user-1/Messages('AQMk123')",
+            },
+          ],
+        }),
+      }),
+      typedEnv,
+      badCtx,
+    );
+    await waitOnExecutionContext(badCtx);
+    expect(badWebhook.status).toBe(202);
+    await runInDurableObject(stub, (instance: UserRelayDO) => {
+      expect(instance.getAccountForTest("acc-odata")?.debounce_due_at).toBeNull();
+    });
+
+    // 2. Valid clientState with OData parenthesized keys -> schedules debounce
+    unreadToReturn = 14;
+    const goodCtx = createExecutionContext();
+    const goodWebhook = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/graph", {
+        method: "POST",
+        body: JSON.stringify({
+          value: [
+            {
+              subscriptionId: "sub-odata-1",
+              clientState: capturedClientState,
+              resource: "Users/user-1/MailFolders('Inbox')/Messages('AQMk456')",
+            },
+          ],
+        }),
+      }),
+      typedEnv,
+      goodCtx,
+    );
+    await waitOnExecutionContext(goodCtx);
+    expect(goodWebhook.status).toBe(202);
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      expect(instance.getAccountForTest("acc-odata")?.debounce_due_at).not.toBeNull();
+      await instance.runAlarmCycle(Date.now() + 1000);
+      expect(instance.getAccountForTest("acc-odata")?.unread_count).toBe(14);
+    });
+
+    // 3. End-to-end POST /webhooks/graph/lifecycle with subscriptionRemoved recreates subscription
+    const lifeCtx = createExecutionContext();
+    const lifeRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/graph/lifecycle", {
+        method: "POST",
+        body: JSON.stringify({
+          value: [
+            {
+              subscriptionId: "sub-odata-1",
+              clientState: capturedClientState,
+              lifecycleEvent: "subscriptionRemoved",
+            },
+          ],
+        }),
+      }),
+      typedEnv,
+      lifeCtx,
+    );
+    await waitOnExecutionContext(lifeCtx);
+    expect(lifeRes.status).toBe(202);
+    await runInDurableObject(stub, (instance: UserRelayDO) => {
+      expect(instance.getAccountForTest("acc-odata")?.subscription_id).toBe("sub-odata-2");
+    });
+  });
+
+  it("serializes concurrent handleGraphLifecycle('subscriptionRemoved') during unread refresh without dropping it", async () => {
+    const dev = await createSignedDeviceContext(`devSerial-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const encToken = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: dev.deviceId,
+        accountId: "acc-serial",
+        provider: "graph",
+        providerSubject: "oid-serial",
+      },
+      "ms-rt-initial",
+    );
+
+    let resolveInbox!: (value: Response) => void;
+    const inboxGate = new Promise<Response>((resolve) => {
+      resolveInbox = resolve;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = getUrl(input);
+      if (url === "https://login.microsoftonline.com/consumers/oauth2/v2.0/token") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "ms-at-serial",
+              refresh_token: "ms-rt-rotated",
+              scope: "Mail.ReadBasic offline_access openid profile email",
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=unreadItemCount") {
+        return inboxGate;
+      }
+      if (url === "https://graph.microsoft.com/v1.0/subscriptions") {
+        return Promise.resolve(new Response(JSON.stringify({ id: "sub-new-serial" }), { status: 201 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(dev.deviceId);
+      instance.seedAccountForTest({
+        accountId: "acc-serial",
+        provider: "graph",
+        providerSubject: "oid-serial",
+        lookupKey: "sub-old-serial",
+        encRefreshToken: encToken.ciphertext,
+        keyVersion: encToken.keyVersion,
+        unreadCount: 1,
+        debounceDueAt: nowSec * 1000 - 1000,
+        subscriptionId: "sub-old-serial",
+        status: "active",
+      });
+
+      const alarmPromise = instance.runAlarmCycle(nowSec * 1000, dev.deviceId);
+      const lifecyclePromise = instance.handleGraphLifecycle(
+        "acc-serial",
+        "subscriptionRemoved",
+        "sub-old-serial",
+        nowSec,
+        dev.deviceId,
+      );
+
+      // Release in-flight inbox fetch
+      resolveInbox(new Response(JSON.stringify({ unreadItemCount: 9 }), { status: 200 }));
+
+      await Promise.all([alarmPromise, lifecyclePromise]);
+
+      const acct = instance.getAccountForTest("acc-serial");
+      expect(acct?.unread_count).toBe(9);
+      expect(acct?.subscription_id).toBe("sub-new-serial");
+    });
+  });
+
+  it("treats ScopeViolationError on refresh as terminal reauth_required, purges token, retains unread_count, and revokes Google token", async () => {
+    const dev = await createSignedDeviceContext(`devScope-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const encToken = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: dev.deviceId,
+        accountId: "acc-scope",
+        provider: "gmail",
+        providerSubject: "sub-scope",
+      },
+      "rt-scope-esc",
+    );
+
+    const revokedBodies: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "at-esc",
+              scope: "https://www.googleapis.com/auth/gmail.metadata https://www.googleapis.com/auth/gmail.modify",
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://oauth2.googleapis.com/revoke") {
+        revokedBodies.push(getBodyText(init));
+        return Promise.resolve(new Response(null, { status: 200 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(dev.deviceId);
+      instance.seedAccountForTest({
+        accountId: "acc-scope",
+        provider: "gmail",
+        providerSubject: "sub-scope",
+        lookupKey: "lk-scope",
+        encRefreshToken: encToken.ciphertext,
+        keyVersion: encToken.keyVersion,
+        unreadCount: 12,
+        debounceDueAt: nowSec * 1000 - 1000,
+        status: "active",
+      });
+      await instance.syncRoutesToD1();
+      await instance.runAlarmCycle(nowSec * 1000, dev.deviceId);
+
+      const acct = instance.getAccountForTest("acc-scope");
+      expect(acct?.status).toBe("reauth_required");
+      expect(acct?.enc_refresh_token).toBe("");
+      expect(acct?.unread_count).toBe(12);
+      expect(acct?.renewal_retry_after).toBeNull();
+    });
+
+    expect(revokedBodies.some((b) => b.includes("token=rt-scope-esc"))).toBe(true);
+    const d1Route = await typedEnv.DB.prepare(
+      "SELECT status, next_renewal_at FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+    )
+      .bind(dev.deviceId, "acc-scope")
+      .first<{ status: string; next_renewal_at: number | null }>();
+    expect(d1Route).toEqual({ status: "reauth_required", next_renewal_at: null });
+  });
+
+  it("returns 401/400 (never 500) on malformed null JSON JWT or Pub/Sub message payload", async () => {
+    const header = base64UrlEncode(textEncoder.encode(JSON.stringify({ alg: "RS256", kid: "k1" })));
+    const nullPayload = base64UrlEncode(textEncoder.encode("null"));
+    const nullJwt = `${header}.${nullPayload}.fakesig`;
+
+    const jwtRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${nullJwt}` },
+        body: "{}",
+      }),
+      typedEnv,
+    );
+    expect(jwtRes.status).toBe(401);
+
+    // Valid OIDC JWT, but message.data decodes to "null" -> 400
+    const { privateKey, publicJwk } = await generateRsaTestKeyPair("kid-null-msg");
+    const nowSec = Math.floor(Date.now() / 1000);
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      if (getUrl(input) === "https://www.googleapis.com/oauth2/v3/certs") {
+        return Promise.resolve(new Response(JSON.stringify({ keys: [publicJwk] }), { status: 200 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+    const validJwt = await signRs256Jwt(
+      privateKey,
+      { alg: "RS256", kid: "kid-null-msg" },
+      {
+        iss: "https://accounts.google.com",
+        aud: typedEnv.GMAIL_WEBHOOK_AUDIENCE,
+        email: typedEnv.PUBSUB_PUSH_SA_EMAIL,
+        email_verified: true,
+        sub: "sa-sub-1",
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    );
+    const msgRes = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/gmail", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${validJwt}` },
+        body: JSON.stringify({
+          subscription: typedEnv.PUBSUB_SUBSCRIPTION_NAME,
+          message: { data: base64Encode(textEncoder.encode("null")) },
+        }),
+      }),
+      typedEnv,
+    );
+    expect(msgRes.status).toBe(400);
+  });
+
+  it("Cron sweeps devices in device_public_keys even when D1 webhook_routes row is missing", async () => {
+    const dev = await createSignedDeviceContext(`devDrift-${crypto.randomUUID()}`);
+    const encToken = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: dev.deviceId,
+        accountId: "acc-drift",
+        provider: "gmail",
+        providerSubject: "sub-drift",
+      },
+      "rt-drift",
+    );
+
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+    await runInDurableObject(stub, (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(dev.deviceId);
+      instance.seedAccountForTest({
+        accountId: "acc-drift",
+        provider: "gmail",
+        providerSubject: "sub-drift",
+        lookupKey: "lk-drift",
+        encRefreshToken: encToken.ciphertext,
+        keyVersion: encToken.keyVersion,
+        unreadCount: 2,
+        watchExpiresAt: Math.floor(Date.now() / 1000) + 5 * 86_400,
+        status: "active",
+      });
+    });
+
+    // Confirm D1 webhook_routes has 0 rows for this device
+    const before = await typedEnv.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM webhook_routes WHERE device_id = ?",
+    )
+      .bind(dev.deviceId)
+      .first<{ cnt: number }>();
+    expect(before?.cnt).toBe(0);
+
+    const schedCtx = createExecutionContext();
+    await worker.scheduled(
+      createScheduledController({ scheduledTime: Date.now(), cron: "0 3 * * *" }),
+      typedEnv,
+      schedCtx,
+    );
+    await waitOnExecutionContext(schedCtx);
+
+    const after = await typedEnv.DB.prepare(
+      "SELECT lookup_key, status FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+    )
+      .bind(dev.deviceId, "acc-drift")
+      .first<{ lookup_key: string; status: string }>();
+    expect(after).toEqual({ lookup_key: "lk-drift", status: "active" });
+  });
+
+  it("guards Gmail users.stop during 14-day uninstall teardown until last active device is torn down", async () => {
+    const devA = await createSignedDeviceContext(`devUnGmA-${crypto.randomUUID()}`);
+    const devB = await createSignedDeviceContext(`devUnGmB-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const lookupKey = await computeWebhookLookupKey(
+      typedEnv.WEBHOOK_LOOKUP_HMAC_KEY,
+      "shared-un@gmail.com",
+    );
+
+    const encA = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: devA.deviceId,
+        accountId: "acc-gm-a",
+        provider: "gmail",
+        providerSubject: "sub-shared-un",
+      },
+      "rt-un-a",
+    );
+    const encB = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: devB.deviceId,
+        accountId: "acc-gm-b",
+        provider: "gmail",
+        providerSubject: "sub-shared-un",
+      },
+      "rt-un-b",
+    );
+
+    const stopCalls: string[] = [];
+    const revokedTokens: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        const body = getBodyText(init);
+        const token = body.includes("rt-un-a") ? "at-un-a" : "at-un-b";
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: token,
+              scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/stop") {
+        stopCalls.push(new Headers(init?.headers).get("Authorization") ?? "");
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url === "https://oauth2.googleapis.com/revoke") {
+        revokedTokens.push(getBodyText(init));
+        return Promise.resolve(new Response(null, { status: 200 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const clearedAt = nowSec - 15 * 86_400;
+    const stubA = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(devA.deviceId));
+    const stubB = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(devB.deviceId));
+
+    // Seed devA (expired APNs token -> due for uninstall teardown)
+    await runInDurableObject(stubA, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(devA.deviceId);
+      instance.setApnsClientForTest({
+        sendBadgePush() {
+          return Promise.resolve({ status: "invalid_token", reason: "Unregistered" });
+        },
+      });
+      instance.seedAccountForTest({
+        accountId: "acc-gm-a",
+        provider: "gmail",
+        providerSubject: "sub-shared-un",
+        lookupKey,
+        encRefreshToken: encA.ciphertext,
+        keyVersion: encA.keyVersion,
+        unreadCount: 1,
+        status: "active",
+      });
+      await instance.setApnsToken("a".repeat(64), clearedAt, devA.deviceId);
+      await instance.syncRoutesToD1();
+    });
+
+    // Seed devB (active APNs token -> NOT due for teardown)
+    await runInDurableObject(stubB, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(devB.deviceId);
+      instance.setApnsClientForTest({
+        sendBadgePush() {
+          return Promise.resolve({ status: "ok" });
+        },
+      });
+      instance.seedAccountForTest({
+        accountId: "acc-gm-b",
+        provider: "gmail",
+        providerSubject: "sub-shared-un",
+        lookupKey,
+        encRefreshToken: encB.ciphertext,
+        keyVersion: encB.keyVersion,
+        unreadCount: 1,
+        status: "active",
+      });
+      await instance.setApnsToken("b".repeat(64), nowSec, devB.deviceId);
+      await instance.syncRoutesToD1();
+    });
+
+    // Run Cron: devA tears down, rt-un-a revoked, users.stop NOT called
+    const ctx1 = createExecutionContext();
+    await worker.scheduled(
+      createScheduledController({ scheduledTime: Date.now(), cron: "0 3 * * *" }),
+      typedEnv,
+      ctx1,
+    );
+    await waitOnExecutionContext(ctx1);
+    expect(stopCalls).toHaveLength(0);
+    expect(revokedTokens.some((b) => b.includes("token=rt-un-a"))).toBe(true);
+
+    // Now expire devB's APNs token and run Cron again -> users.stop IS called!
+    await runInDurableObject(stubB, async (instance: UserRelayDO) => {
+      instance.setApnsClientForTest({
+        sendBadgePush() {
+          return Promise.resolve({ status: "invalid_token", reason: "Unregistered" });
+        },
+      });
+      await instance.pushBadgeIfNeeded({ reason: "force", nowSec: clearedAt });
+    });
+
+    const ctx2 = createExecutionContext();
+    await worker.scheduled(
+      createScheduledController({ scheduledTime: Date.now(), cron: "0 3 * * *" }),
+      typedEnv,
+      ctx2,
+    );
+    await waitOnExecutionContext(ctx2);
+    expect(stopCalls).toHaveLength(1);
+    expect(revokedTokens.some((b) => b.includes("token=rt-un-b"))).toBe(true);
+  });
+});

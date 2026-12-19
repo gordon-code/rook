@@ -1,20 +1,50 @@
 import { DurableObject } from "cloudflare:workers";
 import { APNS_TOKEN_REGEX, HttpApnsClient, type ApnsClient } from "../apns/client";
-import { accountHash, logSecurityEvent } from "../crypto";
+import {
+  accountHash,
+  computeWebhookLookupKey,
+  decryptRefreshToken,
+  encryptRefreshToken,
+  logSecurityEvent,
+} from "../crypto";
+import {
+  exchangeGoogleAuthCode,
+  fetchGmailUnreadCount,
+  InvalidGrantError,
+  OAuthValidationError,
+  refreshGoogleAccessToken,
+  revokeGoogleToken,
+  ScopeViolationError,
+  startGmailWatch,
+  stopGmailWatch,
+} from "../providers/gmail";
+import {
+  createGraphSubscription,
+  deleteGraphSubscription,
+  exchangeMicrosoftAuthCode,
+  fetchGraphUnreadCount,
+  GraphSubscriptionNotFoundError,
+  refreshMicrosoftAccessToken,
+  renewGraphSubscription,
+} from "../providers/graph";
 import type {
   AccountSeedInput,
   AccountStatus,
   AccountStatusDTO,
   Env,
+  GraphLifecycleEvent,
   ProviderKind,
+  RegisterAccountInput,
+  RegisterAccountResult,
 } from "../types";
 
 const DEBOUNCE_MS = 400;
 const RENEWAL_LEAD_SECONDS = 86_400; // 24 hours before expiry
 const RENEWAL_RETRY_BACKOFF_SECONDS = 900; // 15 minutes retry floor on failed/unconfigured renewal
 const UNINSTALL_GRACE_SECONDS = 14 * 86_400; // 14 days
+const ACCOUNT_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
 
-type AccountRow = {
+export type AccountRow = {
   account_id: string;
   provider: ProviderKind;
   provider_subject: string;
@@ -43,15 +73,16 @@ export interface ProviderHooks {
   refreshUnreadCount?: (account: AccountRow) => Promise<number | null>;
   renewAccountWatch?: (account: AccountRow) => Promise<{
     watchExpiresAt: number;
+    lookupKey?: string | null;
     subscriptionId?: string | null;
     clientStateHash?: string | null;
   } | null>;
-  teardownAccount?: (account: AccountRow) => Promise<void>;
+  teardownAccount?: (account: AccountRow, options?: { skipGmailStop?: boolean }) => Promise<void>;
 }
 
 export class UserRelayDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
-  private readonly refreshInFlight = new Map<string, Promise<void>>();
+  private readonly accountOpChains = new Map<string, Promise<void>>();
   private apnsClientOverride: ApnsClient | null = null;
   private providerHooks: ProviderHooks = {};
   private deviceIdCache: string | null = null;
@@ -177,6 +208,13 @@ export class UserRelayDO extends DurableObject<Env> {
     );
   }
 
+  getAccountForTest(accountId: string): AccountRow | null {
+    const row = this.sql
+      .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+      .toArray()[0];
+    return row ?? null;
+  }
+
   computeTotalBadge(): number {
     const row = this.sql
       .exec<{ total: number }>(
@@ -234,16 +272,710 @@ export class UserRelayDO extends DurableObject<Env> {
     );
   }
 
+  private async upsertD1Route(account: AccountRow): Promise<void> {
+    const deviceId = this.getDeviceId();
+    await this.env.DB.prepare(
+      `INSERT INTO webhook_routes (
+        device_id, account_id, provider, lookup_key, client_state_hash, next_renewal_at, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(device_id, account_id) DO UPDATE SET
+        provider = excluded.provider,
+        lookup_key = excluded.lookup_key,
+        client_state_hash = excluded.client_state_hash,
+        next_renewal_at = excluded.next_renewal_at,
+        status = excluded.status`,
+    )
+      .bind(
+        deviceId,
+        account.account_id,
+        account.provider,
+        account.lookup_key,
+        account.client_state_hash,
+        account.status === "active" ? account.watch_expires_at : null,
+        account.status,
+      )
+      .run();
+  }
+
+  async syncRoutesToD1(): Promise<void> {
+    const deviceId = this.getDeviceId();
+    const doAccounts = this.sql.exec<AccountRow>("SELECT * FROM accounts").toArray();
+    const doAccountIds = new Set(doAccounts.map((a) => a.account_id));
+
+    for (const acct of doAccounts) {
+      await this.upsertD1Route(acct);
+    }
+
+    const d1Rows = await this.env.DB.prepare(
+      "SELECT account_id FROM webhook_routes WHERE device_id = ?",
+    )
+      .bind(deviceId)
+      .all<{ account_id: string }>();
+
+    for (const row of d1Rows.results) {
+      if (!doAccountIds.has(row.account_id)) {
+        await this.env.DB.prepare(
+          "DELETE FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+        )
+          .bind(deviceId, row.account_id)
+          .run();
+      }
+    }
+  }
+
+  private async decryptAccountRefreshToken(acct: AccountRow): Promise<string> {
+    return decryptRefreshToken(
+      this.env,
+      {
+        deviceId: this.getDeviceId(),
+        accountId: acct.account_id,
+        provider: acct.provider,
+        providerSubject: acct.provider_subject,
+      },
+      acct.enc_refresh_token,
+      acct.key_version,
+    );
+  }
+
+  private async maybeRotateRefreshToken(
+    acct: AccountRow,
+    currentRefreshToken: string,
+    nextRefreshToken?: string,
+  ): Promise<void> {
+    if (!nextRefreshToken || nextRefreshToken === currentRefreshToken) {
+      return;
+    }
+    const encrypted = await encryptRefreshToken(
+      this.env,
+      {
+        deviceId: this.getDeviceId(),
+        accountId: acct.account_id,
+        provider: acct.provider,
+        providerSubject: acct.provider_subject,
+      },
+      nextRefreshToken,
+    );
+    this.sql.exec(
+      "UPDATE accounts SET enc_refresh_token = ?, key_version = ? WHERE account_id = ?",
+      encrypted.ciphertext,
+      encrypted.keyVersion,
+      acct.account_id,
+    );
+  }
+
+  async handleInvalidGrant(accountId: string): Promise<void> {
+    const deviceId = this.getDeviceId();
+    this.sql.exec(
+      `UPDATE accounts SET
+        enc_refresh_token = '',
+        status = 'reauth_required',
+        watch_expires_at = NULL,
+        renewal_retry_after = NULL,
+        debounce_due_at = NULL
+       WHERE account_id = ?`,
+      accountId,
+    );
+    await this.env.DB.prepare(
+      "UPDATE webhook_routes SET status = 'reauth_required', next_renewal_at = NULL WHERE device_id = ? AND account_id = ?",
+    )
+      .bind(deviceId, accountId)
+      .run();
+
+    logSecurityEvent({
+      event: "account_reauth_required",
+      outcome: "deny",
+      reason: "invalid_grant",
+      deviceId,
+      accountId,
+    });
+  }
+
+  private async handleScopeViolation(
+    acct: AccountRow,
+    refreshToken: string | null,
+    reason: string,
+  ): Promise<void> {
+    const deviceId = this.getDeviceId();
+    if (acct.provider === "gmail" && refreshToken) {
+      await revokeGoogleToken(this.env, refreshToken);
+    }
+
+    this.sql.exec(
+      `UPDATE accounts SET
+        enc_refresh_token = '',
+        status = 'reauth_required',
+        watch_expires_at = NULL,
+        renewal_retry_after = NULL,
+        debounce_due_at = NULL
+       WHERE account_id = ?`,
+      acct.account_id,
+    );
+    await this.env.DB.prepare(
+      "UPDATE webhook_routes SET status = 'reauth_required', next_renewal_at = NULL WHERE device_id = ? AND account_id = ?",
+    )
+      .bind(deviceId, acct.account_id)
+      .run();
+
+    logSecurityEvent({
+      event: "account_scope_violation",
+      outcome: "deny",
+      reason,
+      deviceId,
+      accountId: acct.account_id,
+      provider: acct.provider,
+    });
+  }
+
+  private async refreshUnreadCountInternal(acct: AccountRow): Promise<number | null> {
+    let refreshToken: string | null = null;
+    try {
+      if (this.providerHooks.refreshUnreadCount) {
+        return await this.providerHooks.refreshUnreadCount(acct);
+      }
+      if (!acct.enc_refresh_token) {
+        return null;
+      }
+      refreshToken = await this.decryptAccountRefreshToken(acct);
+
+      if (acct.provider === "gmail") {
+        const refreshed = await refreshGoogleAccessToken(this.env, refreshToken);
+        await this.maybeRotateRefreshToken(acct, refreshToken, refreshed.refreshToken);
+        return await fetchGmailUnreadCount(this.env, refreshed.accessToken);
+      }
+      const refreshed = await refreshMicrosoftAccessToken(this.env, refreshToken);
+      await this.maybeRotateRefreshToken(acct, refreshToken, refreshed.refreshToken);
+      return await fetchGraphUnreadCount(this.env, refreshed.accessToken);
+    } catch (err) {
+      if (err instanceof InvalidGrantError) {
+        await this.handleInvalidGrant(acct.account_id);
+        return null;
+      }
+      if (err instanceof ScopeViolationError) {
+        await this.handleScopeViolation(acct, refreshToken, err.message);
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  private async renewAccountWatchInternal(
+    acct: AccountRow,
+    nowSec: number,
+  ): Promise<{
+    watchExpiresAt: number;
+    lookupKey?: string | null;
+    subscriptionId?: string | null;
+    clientStateHash?: string | null;
+  } | null> {
+    let refreshToken: string | null = null;
+    try {
+      if (this.providerHooks.renewAccountWatch) {
+        return await this.providerHooks.renewAccountWatch(acct);
+      }
+      if (!acct.enc_refresh_token) {
+        return null;
+      }
+      refreshToken = await this.decryptAccountRefreshToken(acct);
+
+      if (acct.provider === "gmail") {
+        const refreshed = await refreshGoogleAccessToken(this.env, refreshToken);
+        await this.maybeRotateRefreshToken(acct, refreshToken, refreshed.refreshToken);
+        const watch = await startGmailWatch(this.env, refreshed.accessToken, nowSec);
+        return { watchExpiresAt: watch.watchExpiresAt };
+      }
+
+      const refreshed = await refreshMicrosoftAccessToken(this.env, refreshToken);
+      await this.maybeRotateRefreshToken(acct, refreshToken, refreshed.refreshToken);
+
+      if (acct.subscription_id) {
+        try {
+          const watchExpiresAt = await renewGraphSubscription(
+            this.env,
+            refreshed.accessToken,
+            acct.subscription_id,
+            nowSec,
+          );
+          return { watchExpiresAt };
+        } catch (err) {
+          if (!(err instanceof GraphSubscriptionNotFoundError)) {
+            throw err;
+          }
+        }
+      }
+
+      const recreated = await createGraphSubscription(
+        this.env,
+        refreshed.accessToken,
+        nowSec,
+      );
+      return {
+        watchExpiresAt: recreated.watchExpiresAt,
+        lookupKey: recreated.subscriptionId,
+        subscriptionId: recreated.subscriptionId,
+        clientStateHash: recreated.clientStateHash,
+      };
+    } catch (err) {
+      if (err instanceof InvalidGrantError) {
+        await this.handleInvalidGrant(acct.account_id);
+        return null;
+      }
+      if (err instanceof ScopeViolationError) {
+        await this.handleScopeViolation(acct, refreshToken, err.message);
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  private async hasOtherActiveGmailRoutes(lookupKey: string): Promise<boolean> {
+    const row = await this.env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM webhook_routes WHERE provider = 'gmail' AND lookup_key = ? AND status = 'active'",
+    )
+      .bind(lookupKey)
+      .first<{ cnt: number }>();
+    return (row?.cnt ?? 0) > 0;
+  }
+
+  private async teardownAccountInternal(
+    acct: AccountRow,
+    options: { skipGmailStop: boolean },
+  ): Promise<void> {
+    if (this.providerHooks.teardownAccount) {
+      await this.providerHooks.teardownAccount(acct, options);
+      return;
+    }
+    if (!acct.enc_refresh_token || !acct.enc_refresh_token.includes(".")) {
+      return;
+    }
+
+    let refreshToken: string;
+    try {
+      refreshToken = await this.decryptAccountRefreshToken(acct);
+    } catch {
+      return;
+    }
+
+    if (acct.provider === "gmail") {
+      if (!options.skipGmailStop) {
+        try {
+          const refreshed = await refreshGoogleAccessToken(this.env, refreshToken);
+          await stopGmailWatch(this.env, refreshed.accessToken);
+        } catch {
+          // Best-effort watch stop
+        }
+      }
+      await revokeGoogleToken(this.env, refreshToken);
+      return;
+    }
+
+    if (acct.subscription_id) {
+      try {
+        const refreshed = await refreshMicrosoftAccessToken(this.env, refreshToken);
+        await deleteGraphSubscription(this.env, refreshed.accessToken, acct.subscription_id);
+      } catch {
+        // Best-effort Graph subscription delete
+      }
+    }
+  }
+
+  async registerAccount(input: RegisterAccountInput): Promise<RegisterAccountResult> {
+    this.persistDeviceId(input.deviceId);
+    const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
+    const deviceId = this.getDeviceId();
+
+    if (!ACCOUNT_ID_REGEX.test(input.accountId)) {
+      return { ok: false, status: 400, error: "invalid_account_id" };
+    }
+    if (!input.expectedProviderSubject.trim()) {
+      return { ok: false, status: 400, error: "missing_expected_provider_subject" };
+    }
+
+    let accessToken: string;
+    let refreshToken: string;
+    let providerSubject: string;
+    let normalizedEmail: string;
+
+    try {
+      if (input.provider === "gmail") {
+        const exchanged = await exchangeGoogleAuthCode(this.env, {
+          authCode: input.authCode,
+          codeVerifier: input.codeVerifier,
+          redirectUri: input.redirectUri,
+          nowSec,
+        });
+        accessToken = exchanged.accessToken;
+        refreshToken = exchanged.refreshToken;
+        providerSubject = exchanged.providerSubject;
+        normalizedEmail = exchanged.normalizedEmail;
+      } else {
+        const exchanged = await exchangeMicrosoftAuthCode(this.env, {
+          authCode: input.authCode,
+          codeVerifier: input.codeVerifier,
+          redirectUri: input.redirectUri,
+          nowSec,
+        });
+        accessToken = exchanged.accessToken;
+        refreshToken = exchanged.refreshToken;
+        providerSubject = exchanged.providerSubject;
+        normalizedEmail = exchanged.normalizedEmail;
+      }
+    } catch (err) {
+      if (err instanceof ScopeViolationError) {
+        logSecurityEvent({
+          event: "oauth_scope_violation",
+          outcome: "deny",
+          reason: err.message,
+          deviceId,
+          accountId: input.accountId,
+          provider: input.provider,
+          statusCode: 403,
+        });
+        return { ok: false, status: 403, error: "scope_violation" };
+      }
+      if (err instanceof OAuthValidationError) {
+        return { ok: false, status: err.statusCode, error: err.message };
+      }
+      if (err instanceof InvalidGrantError) {
+        return { ok: false, status: 400, error: "invalid_grant" };
+      }
+      return { ok: false, status: 502, error: "oauth_exchange_error" };
+    }
+
+    const expectedSubject =
+      input.provider === "graph"
+        ? input.expectedProviderSubject.trim().toLowerCase()
+        : input.expectedProviderSubject.trim();
+
+    // Pre-write 409 checks BEFORE any DB write or watch/subscription creation
+    if (providerSubject !== expectedSubject) {
+      return { ok: false, status: 409, error: "provider_subject_mismatch" };
+    }
+
+    const existingById = this.sql
+      .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", input.accountId)
+      .toArray()[0];
+    if (
+      existingById &&
+      (existingById.provider !== input.provider ||
+        existingById.provider_subject !== providerSubject)
+    ) {
+      return { ok: false, status: 409, error: "account_id_subject_conflict" };
+    }
+
+    const existingBySubject = this.sql
+      .exec<AccountRow>(
+        "SELECT * FROM accounts WHERE provider = ? AND provider_subject = ?",
+        input.provider,
+        providerSubject,
+      )
+      .toArray()[0];
+    if (existingBySubject && existingBySubject.account_id !== input.accountId) {
+      return { ok: false, status: 409, error: "provider_subject_already_enrolled" };
+    }
+
+    // Re-enrollment cleanup of prior Graph subscription if any
+    if (existingById?.subscription_id) {
+      try {
+        await deleteGraphSubscription(this.env, accessToken, existingById.subscription_id);
+      } catch {
+        // Best-effort cleanup of prior subscription
+      }
+    }
+
+    const encrypted = await encryptRefreshToken(
+      this.env,
+      {
+        deviceId,
+        accountId: input.accountId,
+        provider: input.provider,
+        providerSubject,
+      },
+      refreshToken,
+    );
+
+    let lookupKey: string;
+    let watchExpiresAt: number;
+    let lastHistoryId: string | null = null;
+    let subscriptionId: string | null = null;
+    let clientStateHash: string | null = null;
+    let unreadCount: number;
+
+    try {
+      if (input.provider === "gmail") {
+        lookupKey = await computeWebhookLookupKey(
+          this.env.WEBHOOK_LOOKUP_HMAC_KEY,
+          normalizedEmail,
+        );
+        const [watch, unread] = await Promise.all([
+          startGmailWatch(this.env, accessToken, nowSec),
+          fetchGmailUnreadCount(this.env, accessToken),
+        ]);
+        watchExpiresAt = watch.watchExpiresAt;
+        lastHistoryId = watch.historyId || null;
+        unreadCount = unread;
+      } else {
+        const [sub, unread] = await Promise.all([
+          createGraphSubscription(this.env, accessToken, nowSec),
+          fetchGraphUnreadCount(this.env, accessToken),
+        ]);
+        lookupKey = sub.subscriptionId;
+        subscriptionId = sub.subscriptionId;
+        clientStateHash = sub.clientStateHash;
+        watchExpiresAt = sub.watchExpiresAt;
+        unreadCount = unread;
+      }
+    } catch {
+      return { ok: false, status: 502, error: "provider_setup_failed" };
+    }
+
+    this.sql.exec(
+      `INSERT INTO accounts (
+        account_id, provider, provider_subject, lookup_key,
+        enc_refresh_token, key_version, unread_count, last_history_id,
+        debounce_due_at, watch_expires_at, renewal_retry_after,
+        subscription_id, client_state_hash, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, 'active')
+      ON CONFLICT(account_id) DO UPDATE SET
+        provider = excluded.provider,
+        provider_subject = excluded.provider_subject,
+        lookup_key = excluded.lookup_key,
+        enc_refresh_token = excluded.enc_refresh_token,
+        key_version = excluded.key_version,
+        unread_count = excluded.unread_count,
+        last_history_id = excluded.last_history_id,
+        debounce_due_at = NULL,
+        watch_expires_at = excluded.watch_expires_at,
+        renewal_retry_after = NULL,
+        subscription_id = excluded.subscription_id,
+        client_state_hash = excluded.client_state_hash,
+        status = 'active'`,
+      input.accountId,
+      input.provider,
+      providerSubject,
+      lookupKey,
+      encrypted.ciphertext,
+      encrypted.keyVersion,
+      unreadCount,
+      lastHistoryId,
+      watchExpiresAt,
+      subscriptionId,
+      clientStateHash,
+    );
+
+    const savedRow = this.sql
+      .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", input.accountId)
+      .one();
+    await this.upsertD1Route(savedRow);
+
+    await this.pushBadgeIfNeeded({ reason: "force", nowSec });
+    await this.rescheduleAlarm(nowSec * 1000);
+
+    return {
+      ok: true,
+      accountId: input.accountId,
+      providerSubject,
+      normalizedEmail,
+    };
+  }
+
+  async deleteAccount(
+    accountId: string,
+    nowSec: number = Math.floor(Date.now() / 1000),
+    deviceId?: string,
+  ): Promise<{ ok: boolean; status: 200 | 404 }> {
+    this.persistDeviceId(deviceId);
+    const acct = this.sql
+      .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+      .toArray()[0];
+    if (!acct) {
+      return { ok: false, status: 404 };
+    }
+
+    const resolvedDeviceId = this.getDeviceId();
+
+    // Multi-device safety: delete this device's D1 route FIRST,
+    // then check if any other active webhook_routes exist for this Gmail lookup_key.
+    await this.env.DB.prepare(
+      "DELETE FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+    )
+      .bind(resolvedDeviceId, accountId)
+      .run();
+
+    const skipGmailStop =
+      acct.provider === "gmail" && (await this.hasOtherActiveGmailRoutes(acct.lookup_key));
+
+    await this.teardownAccountInternal(acct, { skipGmailStop });
+
+    this.sql.exec("DELETE FROM accounts WHERE account_id = ?", accountId);
+
+    await this.pushBadgeIfNeeded({ reason: "force", nowSec });
+    await this.rescheduleAlarm(nowSec * 1000);
+
+    return { ok: true, status: 200 };
+  }
+
+  async processGmailWebhook(
+    accountId: string,
+    historyId: string,
+    nowMs: number = Date.now(),
+    deviceId?: string,
+  ): Promise<void> {
+    this.persistDeviceId(deviceId);
+    const acct = this.sql
+      .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+      .toArray()[0];
+    if (!acct || acct.status !== "active" || acct.provider !== "gmail") {
+      return;
+    }
+
+    const incoming = BigInt(historyId);
+    if (acct.last_history_id !== null && /^\d+$/.test(acct.last_history_id)) {
+      const existing = BigInt(acct.last_history_id);
+      if (incoming <= existing) {
+        return;
+      }
+    }
+
+    this.sql.exec(
+      "UPDATE accounts SET last_history_id = ? WHERE account_id = ?",
+      historyId,
+      accountId,
+    );
+
+    await this.scheduleWebhookDebounce(accountId, DEBOUNCE_MS, nowMs, deviceId);
+  }
+
+  async handleGraphLifecycle(
+    accountId: string,
+    event: GraphLifecycleEvent,
+    subscriptionId?: string,
+    nowSec: number = Math.floor(Date.now() / 1000),
+    deviceId?: string,
+  ): Promise<void> {
+    this.persistDeviceId(deviceId);
+
+    if (event === "missed") {
+      await this.serializeAccountOp(accountId, async () => {
+        const acct = this.sql
+          .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+          .toArray()[0];
+        if (!acct || acct.provider !== "graph" || acct.status !== "active") {
+          return;
+        }
+        if (subscriptionId && acct.subscription_id && acct.subscription_id !== subscriptionId) {
+          return;
+        }
+        const fetched = await this.refreshUnreadCountInternal(acct);
+        if (fetched !== null) {
+          await this.recordUnreadAndPush(accountId, fetched, "webhook");
+        }
+      });
+      return;
+    }
+
+    if (event === "reauthorizationRequired") {
+      await this.serializeAccountOp(accountId, async () => {
+        const acct = this.sql
+          .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+          .toArray()[0];
+        if (!acct || acct.provider !== "graph" || acct.status !== "active") {
+          return;
+        }
+        if (subscriptionId && acct.subscription_id && acct.subscription_id !== subscriptionId) {
+          return;
+        }
+        const renewed = await this.renewAccountWatchInternal(acct, nowSec);
+        if (!renewed) {
+          return;
+        }
+        this.sql.exec(
+          `UPDATE accounts SET
+            watch_expires_at = ?,
+            lookup_key = COALESCE(?, lookup_key),
+            subscription_id = COALESCE(?, subscription_id),
+            client_state_hash = COALESCE(?, client_state_hash),
+            renewal_retry_after = NULL
+           WHERE account_id = ?`,
+          renewed.watchExpiresAt,
+          renewed.lookupKey ?? null,
+          renewed.subscriptionId ?? null,
+          renewed.clientStateHash ?? null,
+          accountId,
+        );
+        const updated = this.sql
+          .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+          .one();
+        await this.upsertD1Route(updated);
+      });
+      await this.rescheduleAlarm(nowSec * 1000);
+      return;
+    }
+
+    // event === "subscriptionRemoved"
+    await this.serializeAccountOp(accountId, async () => {
+      const acct = this.sql
+        .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+        .toArray()[0];
+      if (!acct || acct.provider !== "graph" || acct.status !== "active") {
+        return;
+      }
+      if (subscriptionId && acct.subscription_id && acct.subscription_id !== subscriptionId) {
+        return;
+      }
+      if (!acct.enc_refresh_token) {
+        return;
+      }
+      const refreshToken = await this.decryptAccountRefreshToken(acct);
+      try {
+        const refreshed = await refreshMicrosoftAccessToken(this.env, refreshToken);
+        await this.maybeRotateRefreshToken(acct, refreshToken, refreshed.refreshToken);
+        const recreated = await createGraphSubscription(
+          this.env,
+          refreshed.accessToken,
+          nowSec,
+        );
+        this.sql.exec(
+          `UPDATE accounts SET
+            lookup_key = ?,
+            subscription_id = ?,
+            client_state_hash = ?,
+            watch_expires_at = ?,
+            renewal_retry_after = NULL
+           WHERE account_id = ?`,
+          recreated.subscriptionId,
+          recreated.subscriptionId,
+          recreated.clientStateHash,
+          recreated.watchExpiresAt,
+          accountId,
+        );
+        const updated = this.sql
+          .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+          .one();
+        await this.upsertD1Route(updated);
+      } catch (err) {
+        if (err instanceof InvalidGrantError) {
+          await this.handleInvalidGrant(accountId);
+          return;
+        }
+        if (err instanceof ScopeViolationError) {
+          await this.handleScopeViolation(acct, refreshToken, err.message);
+          return;
+        }
+        throw err;
+      }
+    });
+    await this.rescheduleAlarm(nowSec * 1000);
+  }
+
   async setApnsToken(
     token: string,
     nowSec: number = Math.floor(Date.now() / 1000),
     deviceId?: string,
   ): Promise<void> {
+    this.persistDeviceId(deviceId);
     if (!APNS_TOKEN_REGEX.test(token)) {
       throw new Error("Invalid APNs token format");
     }
-
-    this.persistDeviceId(deviceId);
 
     const prevState = this.getDeviceState();
     const wasNull = prevState.apns_token === null;
@@ -284,7 +1016,9 @@ export class UserRelayDO extends DurableObject<Env> {
     accountId: string,
     delayMs: number = DEBOUNCE_MS,
     nowMs: number = Date.now(),
+    deviceId?: string,
   ): Promise<void> {
+    this.persistDeviceId(deviceId);
     const dueAtMs = nowMs + Math.max(0, delayMs);
     this.sql.exec(
       "UPDATE accounts SET debounce_due_at = ? WHERE account_id = ? AND status = 'active'",
@@ -365,16 +1099,21 @@ export class UserRelayDO extends DurableObject<Env> {
     }
   }
 
-  async coalesceRefresh(accountId: string, task: () => Promise<void>): Promise<void> {
-    const existing = this.refreshInFlight.get(accountId);
-    if (existing) {
-      return existing;
+  async serializeAccountOp<T>(accountId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.accountOpChains.get(accountId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(() => task());
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.accountOpChains.set(accountId, tail);
+    try {
+      return await run;
+    } finally {
+      if (this.accountOpChains.get(accountId) === tail) {
+        this.accountOpChains.delete(accountId);
+      }
     }
-    const promise = task().finally(() => {
-      this.refreshInFlight.delete(accountId);
-    });
-    this.refreshInFlight.set(accountId, promise);
-    return promise;
   }
 
   async rescheduleAlarm(nowMs: number = Date.now()): Promise<number | null> {
@@ -447,37 +1186,55 @@ export class UserRelayDO extends DurableObject<Env> {
       .toArray();
 
     for (const acct of dueAccounts) {
-      if (!this.providerHooks.renewAccountWatch) {
-        this.sql.exec(
-          "UPDATE accounts SET renewal_retry_after = ? WHERE account_id = ?",
-          nowSec + RENEWAL_RETRY_BACKOFF_SECONDS,
-          acct.account_id,
-        );
-        continue;
-      }
       try {
-        await this.coalesceRefresh(acct.account_id, async () => {
-          const renewed = await this.providerHooks.renewAccountWatch?.(acct);
+        await this.serializeAccountOp(acct.account_id, async () => {
+          const freshAcct = this.sql
+            .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", acct.account_id)
+            .toArray()[0];
+          if (
+            !freshAcct ||
+            freshAcct.status !== "active" ||
+            freshAcct.watch_expires_at === null ||
+            freshAcct.watch_expires_at > nowSec + RENEWAL_LEAD_SECONDS ||
+            (freshAcct.renewal_retry_after !== null && freshAcct.renewal_retry_after > nowSec)
+          ) {
+            return;
+          }
+          const renewed = await this.renewAccountWatchInternal(freshAcct, nowSec);
           if (!renewed) {
-            this.sql.exec(
-              "UPDATE accounts SET renewal_retry_after = ? WHERE account_id = ?",
-              nowSec + RENEWAL_RETRY_BACKOFF_SECONDS,
-              acct.account_id,
-            );
+            const latest = this.sql
+              .exec<{ status: AccountStatus }>(
+                "SELECT status FROM accounts WHERE account_id = ?",
+                acct.account_id,
+              )
+              .toArray()[0];
+            if (latest?.status === "active") {
+              this.sql.exec(
+                "UPDATE accounts SET renewal_retry_after = ? WHERE account_id = ?",
+                nowSec + RENEWAL_RETRY_BACKOFF_SECONDS,
+                acct.account_id,
+              );
+            }
             return;
           }
           this.sql.exec(
             `UPDATE accounts SET
               watch_expires_at = ?,
+              lookup_key = COALESCE(?, lookup_key),
               subscription_id = COALESCE(?, subscription_id),
               client_state_hash = COALESCE(?, client_state_hash),
               renewal_retry_after = NULL
              WHERE account_id = ?`,
             renewed.watchExpiresAt,
+            renewed.lookupKey ?? null,
             renewed.subscriptionId ?? null,
             renewed.clientStateHash ?? null,
             acct.account_id,
           );
+          const updated = this.sql
+            .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", acct.account_id)
+            .one();
+          await this.upsertD1Route(updated);
         });
       } catch (err) {
         this.sql.exec(
@@ -509,14 +1266,20 @@ export class UserRelayDO extends DurableObject<Env> {
       return false;
     }
 
+    const deviceId = this.getDeviceId();
+    // Delete this device's D1 routes FIRST so multi-device Gmail stop check is accurate
+    await this.env.DB.prepare("DELETE FROM webhook_routes WHERE device_id = ?")
+      .bind(deviceId)
+      .run();
+
     const accounts = this.sql.exec<AccountRow>("SELECT * FROM accounts").toArray();
     for (const acct of accounts) {
-      if (this.providerHooks.teardownAccount) {
-        try {
-          await this.providerHooks.teardownAccount(acct);
-        } catch {
-          // Best-effort provider teardown during uninstall cleanup
-        }
+      try {
+        const skipGmailStop =
+          acct.provider === "gmail" && (await this.hasOtherActiveGmailRoutes(acct.lookup_key));
+        await this.teardownAccountInternal(acct, { skipGmailStop });
+      } catch {
+        // Best-effort provider teardown during uninstall cleanup
       }
     }
 
@@ -524,11 +1287,6 @@ export class UserRelayDO extends DurableObject<Env> {
     this.sql.exec(
       "UPDATE device_state SET apns_token_cleared_at = NULL, last_sent_badge = NULL WHERE id = 1",
     );
-
-    const deviceId = this.getDeviceId();
-    await this.env.DB.prepare("DELETE FROM webhook_routes WHERE device_id = ?")
-      .bind(deviceId)
-      .run();
 
     logSecurityEvent({
       event: "device_uninstall_teardown",
@@ -542,7 +1300,8 @@ export class UserRelayDO extends DurableObject<Env> {
     await this.runAlarmCycle(Date.now());
   }
 
-  async runAlarmCycle(nowMs: number = Date.now()): Promise<void> {
+  async runAlarmCycle(nowMs: number = Date.now(), deviceId?: string): Promise<void> {
+    this.persistDeviceId(deviceId);
     const nowSec = Math.floor(nowMs / 1000);
 
     try {
@@ -560,15 +1319,17 @@ export class UserRelayDO extends DurableObject<Env> {
           acct.account_id,
         );
         try {
-          await this.coalesceRefresh(acct.account_id, async () => {
-            let nextCount = acct.unread_count;
-            if (this.providerHooks.refreshUnreadCount) {
-              const fetched = await this.providerHooks.refreshUnreadCount(acct);
-              if (fetched !== null) {
-                nextCount = fetched;
-              }
+          await this.serializeAccountOp(acct.account_id, async () => {
+            const freshAcct = this.sql
+              .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", acct.account_id)
+              .toArray()[0];
+            if (!freshAcct || freshAcct.status !== "active") {
+              return;
             }
-            await this.recordUnreadAndPush(acct.account_id, nextCount, "webhook");
+            const fetched = await this.refreshUnreadCountInternal(freshAcct);
+            if (fetched !== null) {
+              await this.recordUnreadAndPush(acct.account_id, fetched, "webhook");
+            }
           });
         } catch (err) {
           logSecurityEvent({
@@ -587,8 +1348,11 @@ export class UserRelayDO extends DurableObject<Env> {
 
       // 3. Execute 14-day uninstall teardown if grace period elapsed
       await this.executeUninstallTeardownIfDue(nowSec);
+
+      // 4. Reconcile D1 webhook_routes from authoritative DO state
+      await this.syncRoutesToD1();
     } finally {
-      // 4. Always re-arm next earliest alarm
+      // 5. Always re-arm next earliest alarm
       await this.rescheduleAlarm(nowMs);
     }
   }

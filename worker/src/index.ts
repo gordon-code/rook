@@ -1,12 +1,19 @@
+import { APNS_TOKEN_REGEX } from "./apns/client";
 import { handleChallenge, handleRegister } from "./auth/appAttest";
 import { verifySignedDeviceRequest } from "./auth/deviceAuth";
-import { APNS_TOKEN_REGEX } from "./apns/client";
-import { logSecurityEvent } from "./crypto";
+import { computeWebhookLookupKey, logSecurityEvent } from "./crypto";
 import { ApnsAuthDO } from "./do/ApnsAuthDO";
 import { UserRelayDO } from "./do/UserRelayDO";
+import { GmailWebhookError, verifyGmailPubSubRequest } from "./providers/gmail";
+import {
+  handleGraphValidationHandshake,
+  parseAndVerifyGraphWebhook,
+} from "./providers/graph";
 import type { Env } from "./types";
 
 export { ApnsAuthDO, UserRelayDO };
+
+const DELETE_ACCOUNT_PATH_REGEX = /^\/v1\/accounts\/([A-Za-z0-9_-]{1,128})$/;
 
 export async function checkRateLimit(env: Env, key: string): Promise<Response | null> {
   const result = await env.ENROLL_RATE_LIMITER.limit({ key });
@@ -26,8 +33,16 @@ function getClientRateLimitKey(request: Request, prefix: string): string {
   return `${prefix}:${ip}`;
 }
 
+function runInBackground(ctx: ExecutionContext | undefined, task: Promise<unknown>): Promise<void> | void {
+  if (ctx) {
+    ctx.waitUntil(task);
+    return;
+  }
+  return task.then(() => undefined);
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
@@ -123,6 +138,234 @@ export default {
       return Response.json({ ok: true }, { status: 200 });
     }
 
+    if (request.method === "GET" && url.pathname === "/v1/accounts/status") {
+      const auth = await verifySignedDeviceRequest(request, env);
+      if (!auth.ok) {
+        return auth.response;
+      }
+      const stub = env.USER_RELAY_DO.get(
+        env.USER_RELAY_DO.idFromName(auth.context.deviceId),
+      );
+      const accounts = await stub.listAccountStatuses();
+      return Response.json({ accounts }, { status: 200 });
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/accounts") {
+      const auth = await verifySignedDeviceRequest(request, env);
+      if (!auth.ok) {
+        return auth.response;
+      }
+
+      let body: {
+        accountId?: unknown;
+        provider?: unknown;
+        expectedProviderSubject?: unknown;
+        authCode?: unknown;
+        codeVerifier?: unknown;
+        redirectUri?: unknown;
+      };
+      try {
+        const parsed: unknown = JSON.parse(auth.context.bodyText);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return Response.json({ error: "invalid_json" }, { status: 400 });
+        }
+        body = parsed;
+      } catch {
+        return Response.json({ error: "invalid_json" }, { status: 400 });
+      }
+
+      if (
+        typeof body.accountId !== "string" ||
+        (body.provider !== "gmail" && body.provider !== "graph") ||
+        typeof body.expectedProviderSubject !== "string" ||
+        typeof body.authCode !== "string" ||
+        typeof body.codeVerifier !== "string" ||
+        typeof body.redirectUri !== "string"
+      ) {
+        return Response.json({ error: "invalid_account_payload" }, { status: 400 });
+      }
+
+      const stub = env.USER_RELAY_DO.get(
+        env.USER_RELAY_DO.idFromName(auth.context.deviceId),
+      );
+      const result = await stub.registerAccount({
+        deviceId: auth.context.deviceId,
+        accountId: body.accountId,
+        provider: body.provider,
+        expectedProviderSubject: body.expectedProviderSubject,
+        authCode: body.authCode,
+        codeVerifier: body.codeVerifier,
+        redirectUri: body.redirectUri,
+      });
+
+      if (!result.ok) {
+        return Response.json({ error: result.error }, { status: result.status });
+      }
+
+      return Response.json(
+        {
+          accountId: result.accountId,
+          providerSubject: result.providerSubject,
+          normalizedEmail: result.normalizedEmail,
+        },
+        { status: 200 },
+      );
+    }
+
+    if (request.method === "DELETE") {
+      const deleteMatch = DELETE_ACCOUNT_PATH_REGEX.exec(url.pathname);
+      if (deleteMatch?.[1]) {
+        const auth = await verifySignedDeviceRequest(request, env);
+        if (!auth.ok) {
+          return auth.response;
+        }
+        const stub = env.USER_RELAY_DO.get(
+          env.USER_RELAY_DO.idFromName(auth.context.deviceId),
+        );
+        const result = await stub.deleteAccount(
+          deleteMatch[1],
+          undefined,
+          auth.context.deviceId,
+        );
+        if (!result.ok) {
+          return Response.json({ error: "account_not_found" }, { status: 404 });
+        }
+        return Response.json({ ok: true }, { status: 200 });
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/webhooks/gmail") {
+      let verified: { emailAddress: string; historyId: string };
+      try {
+        verified = await verifyGmailPubSubRequest(request, env);
+      } catch (err) {
+        if (err instanceof GmailWebhookError) {
+          logSecurityEvent({
+            event: "gmail_webhook_rejected",
+            outcome: "deny",
+            reason: err.message,
+            path: url.pathname,
+            statusCode: err.statusCode,
+          });
+          return Response.json({ error: err.message }, { status: err.statusCode });
+        }
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
+
+      const lookupKey = await computeWebhookLookupKey(
+        env.WEBHOOK_LOOKUP_HMAC_KEY,
+        verified.emailAddress,
+      );
+
+      const routes = await env.DB.prepare(
+        "SELECT device_id, account_id FROM webhook_routes WHERE provider = 'gmail' AND lookup_key = ? AND status = 'active'",
+      )
+        .bind(lookupKey)
+        .all<{ device_id: string; account_id: string }>();
+
+      if (routes.results.length > 0) {
+        const dispatch = Promise.allSettled(
+          routes.results.map((route) => {
+            const stub = env.USER_RELAY_DO.get(
+              env.USER_RELAY_DO.idFromName(route.device_id),
+            );
+            return stub.processGmailWebhook(
+              route.account_id,
+              verified.historyId,
+              undefined,
+              route.device_id,
+            );
+          }),
+        );
+        await runInBackground(ctx, dispatch);
+      }
+
+      return new Response(null, { status: 204 });
+    }
+
+    if (
+      request.method === "POST" &&
+      (url.pathname === "/webhooks/graph" || url.pathname === "/webhooks/graph/lifecycle")
+    ) {
+      if (url.searchParams.has("validationToken")) {
+        const limited = await checkRateLimit(
+          env,
+          getClientRateLimitKey(request, "graph_validation"),
+        );
+        if (limited) {
+          return limited;
+        }
+        return handleGraphValidationHandshake(request, url);
+      }
+
+      const isLifecycle = url.pathname === "/webhooks/graph/lifecycle";
+      const parsed = await parseAndVerifyGraphWebhook(
+        request,
+        env,
+        isLifecycle ? "lifecycle" : "notification",
+      );
+      if (!parsed.ok) {
+        return parsed.response;
+      }
+
+      if (parsed.items.length > 0) {
+        const dispatch = Promise.allSettled(
+          parsed.items.map((item) => {
+            const stub = env.USER_RELAY_DO.get(
+              env.USER_RELAY_DO.idFromName(item.deviceId),
+            );
+            if (isLifecycle && item.lifecycleEvent) {
+              return stub.handleGraphLifecycle(
+                item.accountId,
+                item.lifecycleEvent,
+                item.subscriptionId,
+                undefined,
+                item.deviceId,
+              );
+            }
+            return stub.scheduleWebhookDebounce(
+              item.accountId,
+              undefined,
+              undefined,
+              item.deviceId,
+            );
+          }),
+        );
+        await runInBackground(ctx, dispatch);
+      }
+
+      return new Response(null, { status: 202 });
+    }
+
     return Response.json({ error: "not_found" }, { status: 404 });
+  },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    _ctx: ExecutionContext,
+  ): Promise<void> {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const nowMs = nowSec * 1000;
+
+    // 1. Sweep all registered and routed devices for route reconciliation, renewals & uninstall teardown
+    const registeredDevices = await env.DB.prepare(
+      "SELECT device_id FROM device_public_keys UNION SELECT DISTINCT device_id FROM webhook_routes",
+    ).all<{ device_id: string }>();
+
+    await Promise.allSettled(
+      registeredDevices.results.map(async (row) => {
+        const stub = env.USER_RELAY_DO.get(env.USER_RELAY_DO.idFromName(row.device_id));
+        await stub.runAlarmCycle(nowMs, row.device_id);
+      }),
+    );
+
+    // 2. Prune expired challenges and replay nonces
+    await env.DB.prepare("DELETE FROM attest_challenges WHERE expires_at <= ?")
+      .bind(nowSec)
+      .run();
+    await env.DB.prepare("DELETE FROM replay_nonces WHERE expires_at <= ?")
+      .bind(nowSec)
+      .run();
   },
 };

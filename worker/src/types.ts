@@ -64,6 +64,35 @@ export interface AccountStatusDTO {
   status: AccountStatus;
 }
 
+export interface RegisterAccountInput {
+  deviceId?: string;
+  accountId: string;
+  provider: ProviderKind;
+  expectedProviderSubject: string;
+  authCode: string;
+  codeVerifier: string;
+  redirectUri: string;
+  nowSec?: number;
+}
+
+export type RegisterAccountResult =
+  | {
+      ok: true;
+      accountId: string;
+      providerSubject: string;
+      normalizedEmail: string;
+    }
+  | {
+      ok: false;
+      status: 400 | 403 | 409 | 502;
+      error: string;
+    };
+
+export type GraphLifecycleEvent =
+  | "reauthorizationRequired"
+  | "subscriptionRemoved"
+  | "missed";
+
 export interface AccountSeedInput {
   accountId: string;
   provider: ProviderKind;
