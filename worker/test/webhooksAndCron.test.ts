@@ -2232,4 +2232,60 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
 
     expect(revokedBodies.some((b) => b.includes("token=rt-overpriv"))).toBe(true);
   });
+
+  it("returns 404 account_not_found when deleting a nonexistent account via DELETE /v1/accounts/:id", async () => {
+    const dev = await createSignedDeviceContext(`devDelete404-${crypto.randomUUID()}`);
+    const req = await dev.signRequest("DELETE", "/v1/accounts/nonexistent-account");
+    const res = await worker.fetch(req, typedEnv);
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "account_not_found" });
+  });
+
+  it("skips redundant D1 batch writes in syncRoutesToD1 when routes already match DO state", async () => {
+    const dev = await createSignedDeviceContext(`devSyncNoop-${crypto.randomUUID()}`);
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+    const watchExpiry = Math.floor(Date.now() / 1000) + 4 * 86_400;
+
+    let firstWrites = -1;
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(dev.deviceId);
+      instance.seedAccountForTest({
+        accountId: "acc-noop",
+        provider: "gmail",
+        providerSubject: "sub-noop",
+        lookupKey: "lk-noop",
+        encRefreshToken: "enc-noop",
+        keyVersion: 1,
+        unreadCount: 3,
+        watchExpiresAt: watchExpiry,
+        status: "active",
+      });
+      firstWrites = await instance.syncRoutesToD1();
+    });
+    expect(firstWrites).toBe(1);
+
+    const rowBefore = await typedEnv.DB.prepare(
+      "SELECT provider, lookup_key, next_renewal_at, status FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+    )
+      .bind(dev.deviceId, "acc-noop")
+      .first<{
+        provider: string;
+        lookup_key: string;
+        next_renewal_at: number | null;
+        status: string;
+      }>();
+    expect(rowBefore).toEqual({
+      provider: "gmail",
+      lookup_key: "lk-noop",
+      next_renewal_at: watchExpiry,
+      status: "active",
+    });
+
+    // Running syncRoutesToD1 a second time with identical state should perform zero D1 writes
+    let secondWrites = -1;
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      secondWrites = await instance.syncRoutesToD1();
+    });
+    expect(secondWrites).toBe(0);
+  });
 });

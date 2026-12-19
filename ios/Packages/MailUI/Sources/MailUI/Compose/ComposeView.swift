@@ -188,7 +188,9 @@ public struct ComposeView: View {
   @State private var fromAddress: String = ""
   @State private var toText: String = ""
   @State private var ccText: String = ""
+  @State private var bccText: String = ""
   @State private var showCcField: Bool = false
+  @State private var showBccField: Bool = false
   @State private var subject: String = ""
   @State private var bodyText: String = ""
   @State private var threadId: String?
@@ -273,6 +275,14 @@ public struct ComposeView: View {
               .buttonStyle(.bordered)
               .controlSize(.mini)
             }
+            if !showBccField {
+              Button("Bcc") {
+                showBccField = true
+              }
+              .font(.caption)
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+            }
           }
 
           if showCcField {
@@ -284,6 +294,18 @@ public struct ComposeView: View {
                 .keyboardType(.emailAddress)
                 .autocorrectionDisabled()
                 .accessibilityIdentifier("compose-cc-field")
+            }
+          }
+
+          if showBccField {
+            HStack {
+              Text("Bcc:")
+                .foregroundStyle(.secondary)
+              TextField("bcc@example.com", text: $bccText)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.emailAddress)
+                .autocorrectionDisabled()
+                .accessibilityIdentifier("compose-bcc-field")
             }
           }
 
@@ -410,6 +432,7 @@ public struct ComposeView: View {
       }
       .onChange(of: toText) { _, _ in scheduleAutoSave() }
       .onChange(of: ccText) { _, _ in scheduleAutoSave() }
+      .onChange(of: bccText) { _, _ in scheduleAutoSave() }
       .onChange(of: subject) { _, _ in scheduleAutoSave() }
       .onChange(of: bodyText) { _, _ in scheduleAutoSave() }
       .onChange(of: fromAddress) { _, _ in scheduleAutoSave() }
@@ -580,7 +603,9 @@ public struct ComposeView: View {
       fromAddress = draft.fromAddress
       toText = draft.to.joined(separator: ", ")
       ccText = draft.cc.joined(separator: ", ")
+      bccText = draft.bcc.joined(separator: ", ")
       showCcField = !draft.cc.isEmpty
+      showBccField = !draft.bcc.isEmpty
       subject = draft.subject
       bodyText = stripHTMLForPlainEditor(draft.htmlBody)
       threadId = draft.threadId
@@ -611,7 +636,9 @@ public struct ComposeView: View {
       }
       toText = mailto.to.joined(separator: ", ")
       ccText = mailto.cc.joined(separator: ", ")
+      bccText = mailto.bcc.joined(separator: ", ")
       showCcField = !mailto.cc.isEmpty
+      showBccField = !mailto.bcc.isEmpty
       subject = mailto.subject
       bodyText = mailto.body
     }
@@ -669,7 +696,7 @@ public struct ComposeView: View {
       fromAddress: fromAddress,
       to: parseAddresses(toText),
       cc: parseAddresses(ccText),
-      bcc: [],
+      bcc: parseAddresses(bccText),
       subject: subject,
       htmlBody: htmlBody,
       attachmentFilePaths: attachments.map(\.relativePath),
@@ -801,8 +828,9 @@ public struct ComposeView: View {
     await refreshPersistedServerDraftIdIfNeeded()
     let draft = currentDraftSnapshot()
     do {
+      let isOffline = !(await syncEngine.isNetworkConnected)
       try await syncEngine.sendDraft(draft)
-      if selectedAccount?.authState == .needsReauth {
+      if isOffline || selectedAccount?.authState == .needsReauth {
         statusBanner = "Queued — will send when online"
         try? await Task.sleep(for: .milliseconds(300))
       }

@@ -1,6 +1,8 @@
 import {
   base64Decode,
   base64UrlDecode,
+  CODE_VERIFIER_REGEX,
+  decodeJwtJson,
   logSecurityEvent,
   PayloadTooLargeError,
   readBoundedText,
@@ -26,7 +28,6 @@ const ALLOWED_GOOGLE_SCOPES = new Set<string>([
   "https://www.googleapis.com/auth/userinfo.email",
 ]);
 
-const CODE_VERIFIER_REGEX = /^[A-Za-z0-9._~-]{43,128}$/;
 const HISTORY_ID_REGEX = /^\d+$/;
 const JWKS_UNKNOWN_KID_COOLDOWN_MS = 60_000;
 const DEFAULT_JWKS_MAX_AGE_SECONDS = 300;
@@ -192,15 +193,6 @@ async function getGoogleVerificationKey(
     throw new GmailWebhookError("jwks_unknown_kid", 401);
   }
   return refreshed;
-}
-
-function decodeJwtJson(b64Url: string): Record<string, unknown> {
-  const bytes = base64UrlDecode(b64Url);
-  const parsed: unknown = JSON.parse(textDecoder.decode(bytes));
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("jwt_segment_not_object");
-  }
-  return parsed as Record<string, unknown>;
 }
 
 export interface VerifiedGmailPubSubMessage {

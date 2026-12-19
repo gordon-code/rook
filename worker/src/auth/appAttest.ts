@@ -1,6 +1,7 @@
 import "@abraham/reflection";
 import * as x509 from "@peculiar/x509";
 import { decode as decodeCbor } from "cborg";
+import { APNS_TOKEN_REGEX } from "../apns/client";
 import {
   base64Decode,
   base64Encode,
@@ -34,7 +35,6 @@ export const APPLE_APP_ATTEST_ROOT_CA_PEM = [
 
 const MAX_REGISTER_BODY_BYTES = 32_768;
 const CHALLENGE_TTL_SECONDS = 300;
-const APNS_TOKEN_REGEX = /^[0-9a-fA-F]{64,200}$/;
 const APPLE_ATTEST_NONCE_OID = "1.2.840.113635.100.8.2";
 
 const PROD_AAGUID = new Uint8Array([

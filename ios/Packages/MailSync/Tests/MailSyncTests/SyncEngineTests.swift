@@ -2073,4 +2073,273 @@ final class SyncEngineTests: XCTestCase {
     XCTAssertEqual(provider.recordedBatchRequests[0].messageIds, ["imm-graph-100"])
     XCTAssertEqual(provider.recordedBatchRequests[0].op, .moveToInbox)
   }
+
+  func testCancelAllWorkCancelsInFlightSyncAndPreventsPostDeleteResurrection() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-cancel",
+      email: "cancel@gmail.com",
+      displayName: "Cancel Test"
+    )
+    try await env.db.upsertAccount(account)
+
+    let syncStarted = AsyncStream<Void>.makeStream()
+    let releaseFetch = AsyncStream<Void>.makeStream()
+
+    let provider = MockSyncMailProvider(kind: .gmail)
+    provider.initialSyncHandler = { acc in
+      syncStarted.continuation.yield(())
+      for await _ in releaseFetch.stream {
+        break
+      }
+      return InitialSyncResult(
+        messages: [
+          Message(
+            accountId: acc.id,
+            messageId: "m-zombie-1",
+            threadId: "t-zombie-1",
+            fromAddress: "ghost@example.com",
+            fromName: "Ghost",
+            toAddresses: [acc.email],
+            date: Date(),
+            isRead: false,
+            folderFlags: .inbox,
+            subject: "Should not resurrect",
+            snippet: "ghost",
+            bodyText: "ghost"
+          )
+        ],
+        attachments: [],
+        cursors: [SyncCursor(accountId: acc.id, scope: "gmail_history", cursor: "900")],
+        inboxUnreadCount: 1
+      )
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      outboxProcessor: outbox
+    )
+    await engine.start()
+
+    let syncTask = Task {
+      try await engine.syncAccount(accountId: account.id)
+    }
+
+    for await _ in syncStarted.stream {
+      break
+    }
+
+    // Cancel all in-flight work and remove account before the network response returns.
+    await engine.cancelAllWork(for: account.id)
+    await outbox.cancelAllWork(for: account.id)
+    try await env.db.deleteAccountAndData(accountId: account.id)
+    releaseFetch.continuation.yield(())
+    releaseFetch.continuation.finish()
+
+    _ = try? await syncTask.value
+
+    let remainingMessages = try await env.db.writer.read { db in
+      try Int.fetchOne(
+        db,
+        sql: "SELECT COUNT(*) FROM messages WHERE accountId = ?",
+        arguments: [account.id.uuidString]
+      )
+    }
+    XCTAssertEqual(remainingMessages, 0)
+  }
+
+  func testNonRetryableDraftSendErrorMarksFailedAndStopsRetrying() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-fail-draft",
+      email: "faildraft@gmail.com",
+      displayName: "Fail Draft"
+    )
+    try await env.db.upsertAccount(account)
+
+    let sendAttempts = OSAllocatedUnfairLock(initialState: 0)
+    let provider = MockSyncMailProvider(kind: .gmail)
+    provider.saveDraftHandler = { _, draft in
+      DraftSaveResult(
+        serverDraftId: "srv-draft-fail",
+        draftVersion: draft.draftVersion,
+        updatedAt: Date()
+      )
+    }
+    provider.sendMessageHandler = { _, _ in
+      sendAttempts.withLock { $0 += 1 }
+      throw MailError.serverError(400)
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true),
+      sleep: { _ in }
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      outboxProcessor: outbox
+    )
+    await engine.start()
+
+    let draft = Draft(
+      localDraftId: UUID(),
+      accountId: account.id,
+      fromAddress: account.email,
+      to: ["invalid@example.com"],
+      subject: "Bad request draft",
+      htmlBody: "<p>Hello</p>"
+    )
+    try await engine.sendDraft(draft)
+    await outbox.flushAccount(accountId: account.id)
+
+    XCTAssertEqual(sendAttempts.withLock { $0 }, 1)
+
+    let persistedDraft = try await env.db.writer.read { db in
+      try MailDatabase.fetchDraft(localDraftId: draft.localDraftId, in: db)
+    }
+    XCTAssertEqual(persistedDraft?.sendState, .failed)
+
+    let pendingNextAttempt: Double? = try await env.db.writer.read { db in
+      try Double.fetchOne(
+        db,
+        sql: "SELECT nextAttemptAt FROM pending_mutations WHERE accountId = ? AND targetId = ?",
+        arguments: [account.id.uuidString, draft.localDraftId.uuidString]
+      )
+    }
+    let cutoff = Date.distantFuture.addingTimeInterval(-86_400).timeIntervalSince1970
+    XCTAssertGreaterThanOrEqual(pendingNextAttempt ?? 0, cutoff)
+  }
+
+  func testGraphPeriodicInboxMembershipReconcilesMoveOutMoveBackAndStaleInboxRows() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_000_000))
+    let account = Account(
+      provider: .graph,
+      providerSubject: "oid-reconcile",
+      email: "reconcile@outlook.com",
+      displayName: "Reconcile"
+    )
+    try await env.db.upsertAccount(account)
+
+    let msgReentered = Message(
+      accountId: account.id,
+      messageId: "imm-reentered",
+      threadId: "conv-1",
+      fromAddress: "boss@example.com",
+      fromName: "Boss",
+      toAddresses: [account.email],
+      date: Date(timeIntervalSince1970: 1_700_000_000),
+      isRead: false,
+      folderFlags: .archive,  // Locally stuck in Archive due to Graph move-out/move-back delta gap
+      subject: "Moved back to inbox",
+      snippet: "back"
+    )
+    let msgStaleInbox = Message(
+      accountId: account.id,
+      messageId: "imm-stale-inbox",
+      threadId: "conv-2",
+      fromAddress: "news@example.com",
+      fromName: "News",
+      toAddresses: [account.email],
+      date: Date(timeIntervalSince1970: 1_699_999_000),
+      isRead: true,
+      folderFlags: [.inbox, .archive],  // No longer in server Inbox
+      subject: "Stale inbox flag",
+      snippet: "stale"
+    )
+
+    let initialTime = clock.withLock { $0 }
+    try await env.db.writer.write { db in
+      try ThreadMaterializer.upsertMessages([msgReentered, msgStaleInbox], in: db)
+      try MailDatabase.upsertCursor(
+        SyncCursor(
+          accountId: account.id,
+          scope: GraphProvider.scopeName(forFolder: "inbox"),
+          cursor: "delta-inbox-1",
+          updatedAt: initialTime
+        ),
+        in: db
+      )
+    }
+
+    let provider = MockSyncMailProvider(kind: .graph)
+    provider.deltaHandler = { _, _, cursor in
+      SyncDeltaPage(
+        upsertedMessages: [],
+        upsertedAttachments: [],
+        removedMessageIds: [],
+        nextCursor: cursor,
+        hasMore: false
+      )
+    }
+    var reenteredServerCopy = msgReentered
+    reenteredServerCopy.folderFlags = .inbox
+    let serverInboxCopy = reenteredServerCopy
+    provider.backfillHandler = { _, folder, _ in
+      XCTAssertEqual(folder, .inbox)
+      return FolderBackfillPage(
+        messages: [serverInboxCopy],
+        attachments: [],
+        nextCursor: nil,
+        hasMore: false
+      )
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.graph: provider],
+      networkMonitor: MockNetworkMonitor(connected: true),
+      now: { clock.withLock { $0 } }
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.graph: provider],
+      outboxProcessor: outbox,
+      graphInboxReconciliationInterval: 600,
+      now: { clock.withLock { $0 } }
+    )
+    await engine.start()
+
+    // Advance past graphInboxReconciliationInterval so periodic Inbox verification runs.
+    clock.withLock { $0 = initialTime.addingTimeInterval(601) }
+    try await engine.syncAccount(accountId: account.id)
+
+    try await env.db.writer.read { db in
+      let reenteredFlags: Int? = try Int.fetchOne(
+        db,
+        sql: "SELECT folderFlags FROM messages WHERE accountId = ? AND messageId = ?",
+        arguments: [account.id.uuidString, "imm-reentered"]
+      )
+      let staleFlags: Int? = try Int.fetchOne(
+        db,
+        sql: "SELECT folderFlags FROM messages WHERE accountId = ? AND messageId = ?",
+        arguments: [account.id.uuidString, "imm-stale-inbox"]
+      )
+      XCTAssertEqual(FolderFlags(rawValue: reenteredFlags ?? 0), .inbox)
+      XCTAssertEqual(FolderFlags(rawValue: staleFlags ?? 0), .archive)
+    }
+  }
 }

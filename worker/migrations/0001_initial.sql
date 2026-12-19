@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS webhook_routes (
 CREATE INDEX IF NOT EXISTS idx_webhook_routes_lookup
   ON webhook_routes (provider, lookup_key);
 
+CREATE INDEX IF NOT EXISTS idx_webhook_routes_status_renewal
+  ON webhook_routes (status, next_renewal_at);
+
 CREATE TABLE IF NOT EXISTS replay_nonces (
   device_id TEXT NOT NULL,
   nonce TEXT NOT NULL,

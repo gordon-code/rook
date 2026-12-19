@@ -1,5 +1,8 @@
 name: Worker CI
 
+permissions:
+  contents: read
+
 on:
   push:
     paths:

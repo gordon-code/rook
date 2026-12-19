@@ -597,7 +597,7 @@ public final class GmailProvider: MailProvider, Sendable {
     let listResponse = try decode(GmailMessageListResponse.self, from: data)
     let ids = Array((listResponse.messages ?? []).prefix(25)).map(\.id)
     let messages = try await hydrateMessagesMetadata(account: account, messageIds: ids)
-    let threads = synthesizeThreadSummaries(from: messages, accountId: account.id)
+    let threads = ProviderHelpers.synthesizeThreadSummaries(from: messages, accountId: account.id)
 
     return SearchResultPage(
       threads: threads,
@@ -1126,50 +1126,6 @@ public final class GmailProvider: MailProvider, Sendable {
     }
   }
 
-  private func synthesizeThreadSummaries(
-    from messages: [Message],
-    accountId: UUID
-  ) -> [ThreadSummary] {
-    let grouped = Dictionary(grouping: messages, by: \.threadId)
-    return grouped.values.compactMap { threadMessages in
-      let sorted = threadMessages.sorted { $0.date < $1.date }
-      guard let latest = sorted.last else { return nil }
-      var flags: FolderFlags = []
-      var unread = 0
-      var hasAttachments = false
-      var senders: [SenderInfo] = []
-      var seenSenders = Set<String>()
-
-      for msg in sorted {
-        flags.formUnion(msg.folderFlags)
-        if !msg.isRead { unread += 1 }
-        if msg.hasAttachments { hasAttachments = true }
-        let key = msg.fromAddress.lowercased()
-        if !key.isEmpty, seenSenders.insert(key).inserted {
-          senders.append(SenderInfo(name: msg.fromName, address: msg.fromAddress))
-        }
-      }
-      let sendersJson =
-        (try? String(data: JSONEncoder().encode(senders), encoding: .utf8)) ?? "[]"
-      let sortSender =
-        latest.fromName.isEmpty ? latest.fromAddress : latest.fromName
-
-      return ThreadSummary(
-        accountId: accountId,
-        threadId: latest.threadId,
-        subject: latest.subject,
-        snippet: latest.snippet,
-        lastMessageDate: latest.date,
-        sendersJson: sendersJson,
-        sortSender: sortSender,
-        unreadCount: unread,
-        messageCount: sorted.count,
-        folderFlags: flags,
-        hasAttachments: hasAttachments
-      )
-    }.sorted(by: .newest)
-  }
-
   private func headerDictionary(from headers: [GmailHeader]?) -> [String: String] {
     var dict: [String: String] = [:]
     for header in headers ?? [] {
@@ -1184,41 +1140,17 @@ public final class GmailProvider: MailProvider, Sendable {
   private func loadDraftAttachments(from paths: [String]) throws -> [MIMEAttachment] {
     var totalBytes = 0
     return try paths.map { path in
-      guard path.hasPrefix("/") else {
-        throw MailError.decodingError("Unresolved relative draft attachment path: \(path)")
-      }
-      let url = URL(fileURLWithPath: path)
-      let data: Data
-      do {
-        data = try Data(contentsOf: url)
-      } catch {
-        throw MailError.decodingError(
-          "Missing or unreadable draft attachment: \(url.lastPathComponent)"
-        )
-      }
-      totalBytes += data.count
+      let entry = try ProviderHelpers.loadLocalAttachment(at: path)
+      totalBytes += entry.data.count
       guard totalBytes <= Self.maxAttachmentBytes else {
         throw MailError.attachmentTooLarge
       }
       return MIMEAttachment(
-        filename: Self.cleanAttachmentFilename(from: url),
+        filename: entry.filename,
         mimeType: "application/octet-stream",
-        data: data
+        data: entry.data
       )
     }
-  }
-
-  private static func cleanAttachmentFilename(from url: URL) -> String {
-    let name = url.lastPathComponent
-    guard let range = name.range(of: "__") else {
-      return name
-    }
-    let prefix = String(name[..<range.lowerBound])
-    let suffix = String(name[range.upperBound...])
-    if UUID(uuidString: prefix) != nil, !suffix.isEmpty {
-      return suffix
-    }
-    return name
   }
 
   private static func decodeTextData(_ data: Data) -> String {

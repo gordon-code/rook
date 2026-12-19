@@ -45,7 +45,7 @@ export interface Env {
   APNS_TEAM_ID: string;
   APNS_BUNDLE_ID: string;
 
-  // Task 7 optional bindings (declared here so Env evolves cleanly)
+  // Optional provider & OAuth bindings
   WORKER_BASE_URL?: string;
   GMAIL_WEBHOOK_AUDIENCE?: string;
   PUBSUB_PUSH_SA_EMAIL?: string;

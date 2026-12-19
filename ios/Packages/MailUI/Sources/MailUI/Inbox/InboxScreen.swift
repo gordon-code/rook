@@ -605,7 +605,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         .padding(.vertical, 2)
         .background(Color.secondary.opacity(0.15), in: Capsule())
     case .queuedToSend:
-      Text("Queued")
+      Text("Queued — will send when online")
         .font(.caption2)
         .foregroundStyle(.orange)
         .padding(.horizontal, 6)
@@ -983,21 +983,25 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
     let includeArchiveTrash = includeArchiveAndTrash
 
     Task {
-      for threadId in threadIDs {
-        let localNonDraftCount =
-          (try? await database.writer.read { db in
-            try Int.fetchOne(
-              db,
-              sql: """
-                SELECT COUNT(*) FROM messages
-                WHERE accountId = ? AND threadId = ? AND isDraft = 0
-                """,
-              arguments: [accountId.uuidString, threadId]
-            )
-          }) ?? 0
-        if localNonDraftCount == 0 {
-          _ = try? await syncEngine.loadThreadContent(accountId: accountId, threadId: threadId)
-        }
+      let hydratedThreadIDs: Set<String> =
+        (try? await database.writer.read { db in
+          guard !threadIDs.isEmpty else { return Set<String>() }
+          let placeholders = Array(repeating: "?", count: threadIDs.count).joined(separator: ", ")
+          var args: [any DatabaseValueConvertible] = [accountId.uuidString]
+          args.append(contentsOf: threadIDs)
+          let rows = try String.fetchAll(
+            db,
+            sql: """
+              SELECT DISTINCT threadId FROM messages
+              WHERE accountId = ? AND isDraft = 0 AND threadId IN (\(placeholders))
+              """,
+            arguments: StatementArguments(args)
+          )
+          return Set(rows)
+        }) ?? []
+
+      for threadId in threadIDs where !hydratedThreadIDs.contains(threadId) {
+        _ = try? await syncEngine.loadThreadContent(accountId: accountId, threadId: threadId)
       }
       try? await outboxProcessor.enqueueThreadMutation(
         accountId: accountId,
@@ -1068,7 +1072,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   }
 }
 
-// MARK: - Default Full App Wiring (Task 10)
+// MARK: - Default Full App Wiring
 
 extension InboxScreen
 where

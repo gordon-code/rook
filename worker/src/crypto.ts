@@ -313,6 +313,17 @@ export async function readBoundedText(request: Request, maxBytes: number): Promi
   return textDecoder.decode(combined);
 }
 
+export const CODE_VERIFIER_REGEX = /^[A-Za-z0-9._~-]{43,128}$/;
+
+export function decodeJwtJson(b64Url: string): Record<string, unknown> {
+  const bytes = base64UrlDecode(b64Url);
+  const parsed: unknown = JSON.parse(textDecoder.decode(bytes));
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("jwt_segment_not_object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
 const SENSITIVE_KEY_PATTERN =
   /token|authorization|secret|password|email|authcode|auth_code|codeverifier|code_verifier|clientstate|client_state|apns_token|apnstoken|subject/i;
 

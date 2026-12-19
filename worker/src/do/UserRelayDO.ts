@@ -298,16 +298,30 @@ export class UserRelayDO extends DurableObject<Env> {
       .run();
   }
 
-  async syncRoutesToD1(): Promise<void> {
+  async syncRoutesToD1(): Promise<number> {
     const deviceId = this.getDeviceId();
     const doAccounts = this.sql.exec<AccountRow>("SELECT * FROM accounts").toArray();
     const doAccountIds = new Set(doAccounts.map((a) => a.account_id));
 
+    interface D1RouteRow {
+      account_id: string;
+      provider: string;
+      lookup_key: string;
+      client_state_hash: string | null;
+      next_renewal_at: number | null;
+      status: string;
+    }
+
     const d1Rows = await this.env.DB.prepare(
-      "SELECT account_id FROM webhook_routes WHERE device_id = ?",
+      "SELECT account_id, provider, lookup_key, client_state_hash, next_renewal_at, status FROM webhook_routes WHERE device_id = ?",
     )
       .bind(deviceId)
-      .all<{ account_id: string }>();
+      .all<D1RouteRow>();
+
+    const existingByAccountId = new Map<string, D1RouteRow>();
+    for (const row of d1Rows.results) {
+      existingByAccountId.set(row.account_id, row);
+    }
 
     const statements: D1PreparedStatement[] = [];
     const upsertStmt = this.env.DB.prepare(
@@ -323,6 +337,18 @@ export class UserRelayDO extends DurableObject<Env> {
     );
 
     for (const acct of doAccounts) {
+      const nextRenewalAt = acct.status === "active" ? acct.watch_expires_at : null;
+      const existing = existingByAccountId.get(acct.account_id);
+      const isUnchanged =
+        existing !== undefined &&
+        existing.provider === acct.provider &&
+        existing.lookup_key === acct.lookup_key &&
+        (existing.client_state_hash ?? null) === (acct.client_state_hash ?? null) &&
+        (existing.next_renewal_at ?? null) === (nextRenewalAt ?? null) &&
+        existing.status === acct.status;
+      if (isUnchanged) {
+        continue;
+      }
       statements.push(
         upsertStmt.bind(
           deviceId,
@@ -330,7 +356,7 @@ export class UserRelayDO extends DurableObject<Env> {
           acct.provider,
           acct.lookup_key,
           acct.client_state_hash,
-          acct.status === "active" ? acct.watch_expires_at : null,
+          nextRenewalAt,
           acct.status,
         ),
       );
@@ -348,6 +374,7 @@ export class UserRelayDO extends DurableObject<Env> {
     if (statements.length > 0) {
       await this.env.DB.batch(statements);
     }
+    return statements.length;
   }
 
   private async decryptAccountRefreshToken(acct: AccountRow): Promise<string> {
@@ -1298,10 +1325,10 @@ export class UserRelayDO extends DurableObject<Env> {
     return nextAlarmMs;
   }
 
-  async renewIfDue(nowSec: number = Math.floor(Date.now() / 1000)): Promise<void> {
+  async renewIfDue(nowSec: number = Math.floor(Date.now() / 1000)): Promise<number> {
     const state = this.getDeviceState();
     if (state.apns_token === null) {
-      return;
+      return 0;
     }
 
     const dueAccounts = this.sql
@@ -1316,6 +1343,7 @@ export class UserRelayDO extends DurableObject<Env> {
       )
       .toArray();
 
+    let renewedCount = 0;
     for (const acct of dueAccounts) {
       try {
         await this.serializeAccountOp(acct.account_id, async () => {
@@ -1366,6 +1394,7 @@ export class UserRelayDO extends DurableObject<Env> {
             .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", acct.account_id)
             .one();
           await this.upsertD1Route(updated);
+          renewedCount += 1;
         });
       } catch (err) {
         this.sql.exec(
@@ -1383,6 +1412,7 @@ export class UserRelayDO extends DurableObject<Env> {
         });
       }
     }
+    return renewedCount;
   }
 
   async executeUninstallTeardownIfDue(
@@ -1442,7 +1472,11 @@ export class UserRelayDO extends DurableObject<Env> {
     await this.runAlarmCycle(Date.now());
   }
 
-  async runAlarmCycle(nowMs: number = Date.now(), deviceId?: string): Promise<void> {
+  async runAlarmCycle(
+    nowMs: number = Date.now(),
+    deviceId?: string,
+    reconcileRoutes = false,
+  ): Promise<void> {
     this.persistDeviceId(deviceId);
     const nowSec = Math.floor(nowMs / 1000);
 
@@ -1486,13 +1520,15 @@ export class UserRelayDO extends DurableObject<Env> {
       }
 
       // 2. Execute due renewals (paused if apns_token IS NULL)
-      await this.renewIfDue(nowSec);
+      const renewedCount = await this.renewIfDue(nowSec);
 
       // 3. Execute 14-day uninstall teardown if grace period elapsed
-      await this.executeUninstallTeardownIfDue(nowSec);
+      const tornDown = await this.executeUninstallTeardownIfDue(nowSec);
 
-      // 4. Reconcile D1 webhook_routes from authoritative DO state
-      await this.syncRoutesToD1();
+      // 4. Reconcile D1 webhook_routes when cron requests it or renewals/teardown changed state
+      if (reconcileRoutes || renewedCount > 0 || tornDown) {
+        await this.syncRoutesToD1();
+      }
     } finally {
       // 5. Always re-arm next earliest alarm
       await this.rescheduleAlarm(nowMs);

@@ -561,6 +561,12 @@
           if method == "POST" {
             return (201, ["id": "graph-draft-\(UUID().uuidString.prefix(8))"])
           }
+          if method == "PATCH" {
+            return (200, ["id": url.lastPathComponent])
+          }
+          if method == "DELETE" {
+            return (204, [:])
+          }
           return (200, ["value": []])
         }
         return (200, ["value": []])

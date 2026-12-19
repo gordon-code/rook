@@ -431,4 +431,61 @@ final class HTMLSanitizerTests: XCTestCase {
     let resolved = handler.resolve(url: rewrittenURL)
     XCTAssertEqual(try? resolved.get(), CIDResolvedResource(data: pngBytes, mimeType: "image/png"))
   }
+
+  func testNestedImageSetDoesNotCrashAndStripsDisallowedURIs() {
+    let raw = """
+      <style>
+        .nested { background-image: image-set(image-set("http://attacker.example/a" 1x) 1x); }
+        .nested-webkit { background-image: -webkit-image-set(image-set(url("http://attacker.example/b") 1x) 2x); }
+      </style>
+      <div style="background-image: image-set(image-set('http://attacker.example/inline' 1x) 1x);">Hi</div>
+      """
+
+    for policy in [RemoteImagePolicy.blockAll, .smartTrackersAndPixels, .loadAll] {
+      let result = sanitizer.sanitize(raw, policy: policy, messageNonce: "n-nested")
+      XCTAssertFalse(result.html.contains("attacker.example/a"))
+      XCTAssertFalse(result.html.contains("attacker.example/b"))
+      XCTAssertFalse(result.html.contains("attacker.example/inline"))
+    }
+  }
+
+  func testHiddenRuleWithBraceInsideCSSStringStillStripsTracker() {
+    let raw = """
+      <style>
+        .trick { content: "}"; width: 1px; height: 1px; opacity: 0; background-image: url("https://tracker.example/escaped-brace"); }
+        @media screen {
+          .media-trick { content: '}'; display: none; background-image: image-set("https://tracker.example/media-brace" 1x); }
+        }
+        .safe { content: "}"; width: 100px; height: 100px; background-image: url("https://cdn.example/banner.png"); }
+      </style>
+      <div class="trick"></div>
+      <div class="media-trick"></div>
+      <div class="safe"></div>
+      """
+
+    let smart = sanitizer.sanitize(raw, policy: .smartTrackersAndPixels, messageNonce: "n-brace")
+    XCTAssertFalse(smart.html.contains("tracker.example/escaped-brace"))
+    XCTAssertFalse(smart.html.contains("tracker.example/media-brace"))
+    XCTAssertTrue(smart.html.contains("cdn.example/banner.png"))
+  }
+
+  func testDisallowedPositionVarAndStickyAreStrippedWhileStaticAndRelativeSurvive() {
+    let raw = """
+      <style>
+        .var-overlay { --p: fixed; position: var(--p); color: #111; }
+        .sticky-bar { position: sticky !important; color: #222; }
+        .ok-rel { position: relative; background-position: center; }
+        .ok-static { position: static !important; }
+      </style>
+      <div style="--x: absolute; position: var(--x); padding: 4px;">Body</div>
+      """
+
+    let result = sanitizer.sanitize(raw, policy: .smartTrackersAndPixels, messageNonce: "n-pos")
+    XCTAssertFalse(result.html.contains("position: var(--p)"))
+    XCTAssertFalse(result.html.contains("position: var(--x)"))
+    XCTAssertFalse(result.html.contains("position: sticky"))
+    XCTAssertTrue(result.html.contains("position: relative"))
+    XCTAssertTrue(result.html.contains("background-position: center"))
+    XCTAssertTrue(result.html.contains("position: static"))
+  }
 }

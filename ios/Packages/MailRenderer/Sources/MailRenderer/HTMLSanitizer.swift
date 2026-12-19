@@ -401,35 +401,23 @@ public struct HTMLSanitizer: Sendable {
   }
 
   private static func containsHiddenOrTinyCSS(_ normalizedLowerCSS: String) -> Bool {
-    let hiddenPatterns = [
-      #"(?:^|[;\s{])display\s*:\s*none(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#,
-      #"(?:^|[;\s{])visibility\s*:\s*hidden(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#,
-      #"(?:^|[;\s{])opacity\s*:\s*0(?:\.0+)?(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#,
-      #"(?:^|[;\s{])max-height\s*:\s*0(?:px)?(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#,
-    ]
-    for pattern in hiddenPatterns {
-      if normalizedLowerCSS.range(of: pattern, options: .regularExpression) != nil {
+    let nsRange = NSRange(
+      normalizedLowerCSS.startIndex..<normalizedLowerCSS.endIndex,
+      in: normalizedLowerCSS
+    )
+    for regex in Self.hiddenCSSRegexes {
+      if regex.firstMatch(in: normalizedLowerCSS, range: nsRange) != nil {
         return true
       }
     }
 
-    let dimRegex = try? NSRegularExpression(
-      pattern:
-        #"(?:^|[;\s{])(?:width|height|max-width|max-height)\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#
-    )
-    if let dimRegex {
-      let nsRange = NSRange(
-        normalizedLowerCSS.startIndex..<normalizedLowerCSS.endIndex,
-        in: normalizedLowerCSS
-      )
-      let matches = dimRegex.matches(in: normalizedLowerCSS, range: nsRange)
-      for match in matches {
-        if let valRange = Range(match.range(at: 1), in: normalizedLowerCSS),
-          let val = Double(normalizedLowerCSS[valRange]),
-          val <= 3.0
-        {
-          return true
-        }
+    let matches = Self.tinyDimensionCSSRegex.matches(in: normalizedLowerCSS, range: nsRange)
+    for match in matches {
+      if let valRange = Range(match.range(at: 1), in: normalizedLowerCSS),
+        let val = Double(normalizedLowerCSS[valRange]),
+        val <= 3.0
+      {
+        return true
       }
     }
     return false
@@ -542,17 +530,17 @@ public struct HTMLSanitizer: Sendable {
     var css = normalizeCSS(rawCSS)
 
     let hasDarkMedia =
-      css.range(
-        of: #"(?i)@media[^{]*prefers-color-scheme\s*:\s*dark"#,
-        options: .regularExpression
+      Self.darkMediaRegex.firstMatch(
+        in: css,
+        range: NSRange(css.startIndex..<css.endIndex, in: css)
       ) != nil
 
     // Strip @import, @font-face, and dangerous properties in a bounded fixed-point loop
     // using non-fusing separators so stripped declarations cannot fuse into forbidden ones.
     for _ in 0..<8 {
       let prev = css
-      css = replacingRegex(in: css, pattern: #"(?i)@import\b[^;]*(?:;|$)"#, with: "; ")
-      css = replacingRegex(in: css, pattern: #"(?is)@font-face\s*\{[^}]*\}"#, with: " ")
+      css = replacingRegex(in: css, regex: Self.atImportRegex, with: "; ")
+      css = replacingRegex(in: css, regex: Self.atFontFaceRegex, with: " ")
       css = stripDangerousCSSProperties(css)
       if css == prev {
         break
@@ -570,7 +558,7 @@ public struct HTMLSanitizer: Sendable {
     // Prevent </style> breakout inside <style> text at the very end after all transformations
     for _ in 0..<8 {
       let prev = css
-      css = replacingRegex(in: css, pattern: #"(?i)<\s*/\s*style"#, with: " ")
+      css = replacingRegex(in: css, regex: Self.closingStyleTagRegex, with: " ")
       if css == prev {
         break
       }
@@ -590,7 +578,7 @@ public struct HTMLSanitizer: Sendable {
 
     for _ in 0..<8 {
       let prev = css
-      css = replacingRegex(in: css, pattern: #"(?i)<\s*/\s*style"#, with: " ")
+      css = replacingRegex(in: css, regex: Self.closingStyleTagRegex, with: " ")
       if css == prev {
         break
       }
@@ -606,22 +594,22 @@ public struct HTMLSanitizer: Sendable {
       let prev = result
       result = replacingRegex(
         in: result,
-        pattern: #"(?i)((?:^|[;\s{]))position\s*:\s*(?:fixed|absolute)(?:\s*!\s*important)?\s*;?"#,
+        regex: Self.disallowedPositionRegex,
         with: "$1 "
       )
       result = replacingRegex(
         in: result,
-        pattern: #"(?i)((?:^|[;\s{]))z-index\s*:[^;\}]+;?"#,
+        regex: Self.zIndexRegex,
         with: "$1 "
       )
       result = replacingRegex(
         in: result,
-        pattern: #"(?i)((?:^|[;\s{]))behavior\s*:[^;\}]+;?"#,
+        regex: Self.behaviorRegex,
         with: "$1 "
       )
       result = replacingRegex(
         in: result,
-        pattern: #"(?i)expression\s*\([^)]*\)"#,
+        regex: Self.expressionRegex,
         with: " none "
       )
       if result == prev {
@@ -642,16 +630,8 @@ public struct HTMLSanitizer: Sendable {
       isRuleHiddenOrTiny: isRuleHiddenOrTiny
     )
 
-    guard
-      let regex = try? NSRegularExpression(
-        pattern: #"(?i)url\s*\(\s*(['"]?)(.*?)\1\s*\)"#
-      )
-    else {
-      return afterImageSets
-    }
-
     let nsString = afterImageSets as NSString
-    let matches = regex.matches(
+    let matches = Self.cssURLRegex.matches(
       in: afterImageSets,
       range: NSRange(location: 0, length: nsString.length)
     )
@@ -673,25 +653,21 @@ public struct HTMLSanitizer: Sendable {
     policy: RemoteImagePolicy,
     isRuleHiddenOrTiny: Bool
   ) -> String {
-    guard
-      let startRegex = try? NSRegularExpression(
-        pattern: #"(?i)(?:-webkit-)?image-set\s*\("#
-      )
-    else {
-      return css
-    }
-
     let nsString = css as NSString
-    let matches = startRegex.matches(
+    let matches = Self.imageSetStartRegex.matches(
       in: css,
       range: NSRange(location: 0, length: nsString.length)
     )
     guard !matches.isEmpty else { return css }
 
     var rangesToReplace: [NSRange] = []
+    var lastReplacedEnd = css.startIndex
     for match in matches {
       guard let matchRange = Range(match.range, in: css) else { continue }
       let callStart = matchRange.lowerBound
+      if callStart < lastReplacedEnd {
+        continue
+      }
       let afterOpenParen = matchRange.upperBound
 
       var idx = afterOpenParen
@@ -728,6 +704,7 @@ public struct HTMLSanitizer: Sendable {
         isRuleHiddenOrTiny: isRuleHiddenOrTiny
       ) {
         rangesToReplace.append(NSRange(callStart..<callEnd, in: css))
+        lastReplacedEnd = callEnd
       }
     }
 
@@ -750,45 +727,31 @@ public struct HTMLSanitizer: Sendable {
     }
 
     // Validate any nested url(...) arguments inside image-set(...)
-    if let urlRegex = try? NSRegularExpression(
-      pattern: #"(?i)url\s*\(\s*(['"]?)(.*?)\1\s*\)"#
-    ) {
-      let nsInner = inner as NSString
-      let urlMatches = urlRegex.matches(
-        in: inner,
-        range: NSRange(location: 0, length: nsInner.length)
-      )
-      for match in urlMatches {
-        let rawURL = nsInner.substring(with: match.range(at: 2))
-        if !isAllowedCSSImageURI(rawURL, policy: policy, isRuleHiddenOrTiny: false) {
-          return true
-        }
+    let nsInner = inner as NSString
+    let urlMatches = Self.cssURLRegex.matches(
+      in: inner,
+      range: NSRange(location: 0, length: nsInner.length)
+    )
+    for match in urlMatches {
+      let rawURL = nsInner.substring(with: match.range(at: 2))
+      if !isAllowedCSSImageURI(rawURL, policy: policy, isRuleHiddenOrTiny: false) {
+        return true
       }
     }
 
     // Strip url(...) and type(...) calls so only bare string arguments remain
-    var bareOnly = replacingRegex(
-      in: inner,
-      pattern: #"(?i)url\s*\(\s*(['"]?).*?\1\s*\)"#,
-      with: " "
-    )
-    bareOnly = replacingRegex(
-      in: bareOnly,
-      pattern: #"(?i)type\s*\(\s*(['"]?).*?\1\s*\)"#,
-      with: " "
-    )
+    var bareOnly = replacingRegex(in: inner, regex: Self.cssURLRegex, with: " ")
+    bareOnly = replacingRegex(in: bareOnly, regex: Self.cssTypeCallRegex, with: " ")
 
-    if let quotedRegex = try? NSRegularExpression(pattern: #"(['"])(.*?)\1"#) {
-      let nsBare = bareOnly as NSString
-      let quotedMatches = quotedRegex.matches(
-        in: bareOnly,
-        range: NSRange(location: 0, length: nsBare.length)
-      )
-      for match in quotedMatches {
-        let rawURI = nsBare.substring(with: match.range(at: 2))
-        if !isAllowedCSSImageURI(rawURI, policy: policy, isRuleHiddenOrTiny: false) {
-          return true
-        }
+    let nsBare = bareOnly as NSString
+    let quotedMatches = Self.quotedStringRegex.matches(
+      in: bareOnly,
+      range: NSRange(location: 0, length: nsBare.length)
+    )
+    for match in quotedMatches {
+      let rawURI = nsBare.substring(with: match.range(at: 2))
+      if !isAllowedCSSImageURI(rawURI, policy: policy, isRuleHiddenOrTiny: false) {
+        return true
       }
     }
 
@@ -815,24 +778,49 @@ public struct HTMLSanitizer: Sendable {
   }
 
   private static func stripHiddenRuleCSSImages(_ css: String) -> String {
-    guard let ruleRegex = try? NSRegularExpression(pattern: #"\{([^}]*)\}"#) else {
-      return css
+    // Quote-aware scanner extracting innermost declaration blocks so CSS string literals
+    // containing '}' (e.g. content: "}") cannot prematurely close a rule block.
+    var blockRanges: [Range<String.Index>] = []
+    var braceStack: [(bodyStart: String.Index, hasNestedBlock: Bool)] = []
+    var activeQuote: Character?
+    var idx = css.startIndex
+
+    while idx < css.endIndex {
+      let ch = css[idx]
+      if let quote = activeQuote {
+        if ch == quote {
+          activeQuote = nil
+        }
+      } else {
+        if ch == "\"" || ch == "'" {
+          activeQuote = ch
+        } else if ch == "{" {
+          if !braceStack.isEmpty {
+            braceStack[braceStack.count - 1].hasNestedBlock = true
+          }
+          braceStack.append((bodyStart: css.index(after: idx), hasNestedBlock: false))
+        } else if ch == "}" {
+          if let frame = braceStack.popLast(), !frame.hasNestedBlock {
+            blockRanges.append(frame.bodyStart..<idx)
+          }
+        }
+      }
+      idx = css.index(after: idx)
     }
-    let nsString = css as NSString
-    let matches = ruleRegex.matches(in: css, range: NSRange(location: 0, length: nsString.length))
-    guard !matches.isEmpty else { return css }
+
+    guard !blockRanges.isEmpty else { return css }
 
     var output = css as NSString
-    for match in matches.reversed() {
-      let bodyRange = match.range(at: 1)
-      let body = nsString.substring(with: bodyRange)
+    for blockRange in blockRanges.reversed() {
+      let nsRange = NSRange(blockRange, in: css)
+      let body = (css as NSString).substring(with: nsRange)
       if containsHiddenOrTinyCSS(body.lowercased()) {
         let strippedBody = sanitizeCSSURLs(
           body,
           policy: .smartTrackersAndPixels,
           isRuleHiddenOrTiny: true
         )
-        output = output.replacingCharacters(in: bodyRange, with: strippedBody) as NSString
+        output = output.replacingCharacters(in: nsRange, with: strippedBody) as NSString
       }
     }
     return output as String
@@ -853,8 +841,12 @@ public struct HTMLSanitizer: Sendable {
       return nil
     }
 
-    let validPattern = #"^(?i)(?:light|dark|only|\s)+$"#
-    guard content.range(of: validPattern, options: .regularExpression) != nil else {
+    guard
+      Self.colorSchemeContentRegex.firstMatch(
+        in: content,
+        range: NSRange(content.startIndex..<content.endIndex, in: content)
+      ) != nil
+    else {
       return nil
     }
     return (name, content)
@@ -940,13 +932,50 @@ public struct HTMLSanitizer: Sendable {
     return out
   }
 
-  private static func replacingRegex(in input: String, pattern: String, with template: String)
-    -> String
-  {
-    guard let regex = try? NSRegularExpression(pattern: pattern) else { return input }
+  private static func replacingRegex(
+    in input: String,
+    regex: NSRegularExpression,
+    with template: String
+  ) -> String {
     let range = NSRange(input.startIndex..<input.endIndex, in: input)
     return regex.stringByReplacingMatches(in: input, range: range, withTemplate: template)
   }
+
+  // MARK: - Precompiled Regexes
+
+  private static func compileRegex(_ pattern: String) -> NSRegularExpression {
+    // Compile-time constant patterns validated by unit tests.
+    // swift-format-ignore
+    return try! NSRegularExpression(pattern: pattern)
+  }
+
+  private static let hiddenCSSRegexes: [NSRegularExpression] = [
+    compileRegex(#"(?:^|[;\s{])display\s*:\s*none(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#),
+    compileRegex(#"(?:^|[;\s{])visibility\s*:\s*hidden(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#),
+    compileRegex(#"(?:^|[;\s{])opacity\s*:\s*0(?:\.0+)?(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#),
+    compileRegex(#"(?:^|[;\s{])max-height\s*:\s*0(?:px)?(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#),
+  ]
+
+  private static let tinyDimensionCSSRegex = compileRegex(
+    #"(?:^|[;\s{])(?:width|height|max-width|max-height)\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?(?:\s*!\s*important)?(?:\s*;|\s*$|\s*\})"#
+  )
+  private static let darkMediaRegex = compileRegex(
+    #"(?i)@media[^{]*prefers-color-scheme\s*:\s*dark"#
+  )
+  private static let atImportRegex = compileRegex(#"(?i)@import\b[^;]*(?:;|$)"#)
+  private static let atFontFaceRegex = compileRegex(#"(?is)@font-face\s*\{[^}]*\}"#)
+  private static let closingStyleTagRegex = compileRegex(#"(?i)<\s*/\s*style"#)
+  private static let disallowedPositionRegex = compileRegex(
+    #"(?i)((?:^|[;\s{]))position\s*:(?!\s*(?:static|relative)(?:\s*!\s*important)?\s*(?:;|\}|$))[^;\}]+;?"#
+  )
+  private static let zIndexRegex = compileRegex(#"(?i)((?:^|[;\s{]))z-index\s*:[^;\}]+;?"#)
+  private static let behaviorRegex = compileRegex(#"(?i)((?:^|[;\s{]))behavior\s*:[^;\}]+;?"#)
+  private static let expressionRegex = compileRegex(#"(?i)expression\s*\([^)]*\)"#)
+  private static let cssURLRegex = compileRegex(#"(?i)url\s*\(\s*(['"]?)(.*?)\1\s*\)"#)
+  private static let imageSetStartRegex = compileRegex(#"(?i)(?:-webkit-)?image-set\s*\("#)
+  private static let cssTypeCallRegex = compileRegex(#"(?i)type\s*\(\s*(['"]?).*?\1\s*\)"#)
+  private static let quotedStringRegex = compileRegex(#"(['"])(.*?)\1"#)
+  private static let colorSchemeContentRegex = compileRegex(#"^(?i)(?:light|dark|only|\s)+$"#)
 
   // MARK: - Allowlists
 

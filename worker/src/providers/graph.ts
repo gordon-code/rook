@@ -1,6 +1,7 @@
 import {
-  base64UrlDecode,
   base64UrlEncode,
+  CODE_VERIFIER_REGEX,
+  decodeJwtJson,
   logSecurityEvent,
   PayloadTooLargeError,
   readBoundedText,
@@ -18,7 +19,6 @@ const MAX_VALIDATION_TOKEN_LENGTH = 512;
 // eslint-disable-next-line no-control-regex
 const ASCII_CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
 const SUBSCRIPTION_ID_REGEX = /^[A-Za-z0-9\-_]{1,128}$/;
-const CODE_VERIFIER_REGEX = /^[A-Za-z0-9._~-]{43,128}$/;
 
 const MICROSOFT_TOKEN_URL =
   "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
@@ -46,17 +46,6 @@ const ALLOWED_GRAPH_SCOPES = new Set<string>([
   "profile",
   "email",
 ]);
-
-const textDecoder = new TextDecoder();
-
-function decodeJwtJson(b64Url: string): Record<string, unknown> {
-  const bytes = base64UrlDecode(b64Url);
-  const parsed: unknown = JSON.parse(textDecoder.decode(bytes));
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("jwt_segment_not_object");
-  }
-  return parsed as Record<string, unknown>;
-}
 
 export async function handleGraphValidationHandshake(
   request: Request,

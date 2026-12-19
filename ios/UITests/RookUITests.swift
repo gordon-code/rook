@@ -175,6 +175,23 @@ final class RookUITests: XCTestCase {
     sampleAttachBtn.tap()
     XCTAssertTrue(app.staticTexts["sample-report.pdf"].waitForExistence(timeout: 5))
 
+    // Scroll back to top of Compose form so From picker is visible after keyboard/attachment scroll,
+    // then switch From: across accounts (Gmail -> Outlook.com) to verify cross-account attachment migration.
+    if !fromPicker.isHittable {
+      app.collectionViews.firstMatch.swipeDown()
+    }
+    XCTAssertTrue(fromPicker.waitForExistence(timeout: 5))
+    fromPicker.tap()
+    let outlookAccount = app.buttons.matching(
+      NSPredicate(format: "label CONTAINS 'bob@outlook.com'")
+    ).firstMatch
+    XCTAssertTrue(outlookAccount.waitForExistence(timeout: 3))
+    outlookAccount.tap()
+    if !app.staticTexts["sample-report.pdf"].exists {
+      app.collectionViews.firstMatch.swipeUp()
+    }
+    XCTAssertTrue(app.staticTexts["sample-report.pdf"].waitForExistence(timeout: 5))
+
     app.buttons["compose-close-menu"].tap()
     app.buttons["compose-save-close-button"].tap()
 

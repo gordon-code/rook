@@ -838,7 +838,10 @@ public final class GraphProvider: MailProvider, Sendable {
     // Deduplicate messages by messageId, then synthesize deduplicated ThreadSummary by conversationId (ThreadRowID).
     var seenMsgIds = Set<String>()
     let dedupedMessages = allMessages.filter { seenMsgIds.insert($0.messageId).inserted }
-    let threads = synthesizeThreadSummaries(from: dedupedMessages, accountId: account.id)
+    let threads = ProviderHelpers.synthesizeThreadSummaries(
+      from: dedupedMessages,
+      accountId: account.id
+    )
 
     return SearchResultPage(
       threads: threads,
@@ -891,7 +894,7 @@ public final class GraphProvider: MailProvider, Sendable {
     var totalBytes = 0
     var localEntries: [(filename: String, data: Data)] = []
     for path in paths {
-      let entry = try Self.loadLocalAttachment(at: path)
+      let entry = try ProviderHelpers.loadLocalAttachment(at: path)
       totalBytes += entry.data.count
       guard totalBytes <= Self.maxAttachmentBytes else {
         throw MailError.attachmentTooLarge
@@ -948,7 +951,7 @@ public final class GraphProvider: MailProvider, Sendable {
     var totalBytes = 0
 
     for path in paths {
-      let entry = try Self.loadLocalAttachment(at: path)
+      let entry = try ProviderHelpers.loadLocalAttachment(at: path)
       totalBytes += entry.data.count
       guard totalBytes <= Self.maxAttachmentBytes else {
         throw MailError.attachmentTooLarge
@@ -961,36 +964,6 @@ public final class GraphProvider: MailProvider, Sendable {
         fileData: entry.data
       )
     }
-  }
-
-  private static func loadLocalAttachment(at path: String) throws -> (filename: String, data: Data)
-  {
-    guard path.hasPrefix("/") else {
-      throw MailError.decodingError("Unresolved relative draft attachment path: \(path)")
-    }
-    let fileURL = URL(fileURLWithPath: path)
-    let data: Data
-    do {
-      data = try Data(contentsOf: fileURL)
-    } catch {
-      throw MailError.decodingError(
-        "Missing or unreadable draft attachment: \(fileURL.lastPathComponent)"
-      )
-    }
-    return (filename: cleanAttachmentFilename(from: fileURL), data: data)
-  }
-
-  private static func cleanAttachmentFilename(from url: URL) -> String {
-    let name = url.lastPathComponent
-    guard let range = name.range(of: "__") else {
-      return name
-    }
-    let prefix = String(name[..<range.lowerBound])
-    let suffix = String(name[range.upperBound...])
-    if UUID(uuidString: prefix) != nil, !suffix.isEmpty {
-      return suffix
-    }
-    return name
   }
 
   private func uploadSingleAttachment(
@@ -1449,49 +1422,6 @@ public final class GraphProvider: MailProvider, Sendable {
     )
   }
 
-  private func synthesizeThreadSummaries(
-    from messages: [Message],
-    accountId: UUID
-  ) -> [ThreadSummary] {
-    let grouped = Dictionary(grouping: messages, by: \.threadId)
-    return grouped.values.compactMap { threadMessages in
-      let sorted = threadMessages.sorted { $0.date < $1.date }
-      guard let latest = sorted.last else { return nil }
-      var flags: FolderFlags = []
-      var unread = 0
-      var hasAttachments = false
-      var senders: [SenderInfo] = []
-      var seenSenders = Set<String>()
-
-      for msg in sorted {
-        flags.formUnion(msg.folderFlags)
-        if !msg.isRead { unread += 1 }
-        if msg.hasAttachments { hasAttachments = true }
-        let key = msg.fromAddress.lowercased()
-        if !key.isEmpty, seenSenders.insert(key).inserted {
-          senders.append(SenderInfo(name: msg.fromName, address: msg.fromAddress))
-        }
-      }
-      let sendersJson =
-        (try? String(data: JSONEncoder().encode(senders), encoding: .utf8)) ?? "[]"
-      let sortSender = latest.fromName.isEmpty ? latest.fromAddress : latest.fromName
-
-      return ThreadSummary(
-        accountId: accountId,
-        threadId: latest.threadId,
-        subject: latest.subject,
-        snippet: latest.snippet,
-        lastMessageDate: latest.date,
-        sendersJson: sendersJson,
-        sortSender: sortSender,
-        unreadCount: unread,
-        messageCount: sorted.count,
-        folderFlags: flags,
-        hasAttachments: hasAttachments
-      )
-    }.sorted(by: .newest)
-  }
-
   public static func scopeName(forFolder folderName: String) -> String {
     "graph_delta_\(folderName)"
   }
@@ -1530,16 +1460,19 @@ public final class GraphProvider: MailProvider, Sendable {
     return result
   }
 
+  private static let iso8601FractionalFormat = Date.ISO8601FormatStyle(
+    includingFractionalSeconds: true
+  )
+  private static let iso8601BasicFormat = Date.ISO8601FormatStyle(
+    includingFractionalSeconds: false
+  )
+
   private static func parseISO8601Date(_ raw: String?) -> Date? {
     guard let raw, !raw.isEmpty else { return nil }
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = fractional.date(from: raw) {
+    if let date = try? Self.iso8601FractionalFormat.parse(raw) {
       return date
     }
-    let basic = ISO8601DateFormatter()
-    basic.formatOptions = [.withInternetDateTime]
-    return basic.date(from: raw)
+    return try? Self.iso8601BasicFormat.parse(raw)
   }
 }
 

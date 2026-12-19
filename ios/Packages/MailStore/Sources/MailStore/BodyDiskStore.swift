@@ -36,10 +36,15 @@ public struct BodyDiskStore: Sendable {
     let hash = data.sha256Hex()
     let filename = "\(hash).bin"
     let accountDir = rootURL.appendingPathComponent(accountSegment, isDirectory: true)
-    try ensureProtectedDirectory(accountDir)
-
     let fileURL = accountDir.appendingPathComponent(filename, isDirectory: false)
     try verifyInsideRoot(fileURL)
+
+    // Content-addressed: skip redundant directory/atomic write when identical payload already exists
+    if FileManager.default.fileExists(atPath: fileURL.path) {
+      return "\(accountSegment)/\(filename)"
+    }
+
+    try ensureProtectedDirectory(accountDir)
     try writeProtectedFile(data, to: fileURL)
 
     return "\(accountSegment)/\(filename)"

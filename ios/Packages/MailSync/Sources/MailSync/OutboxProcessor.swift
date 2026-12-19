@@ -63,6 +63,12 @@ public actor OutboxProcessor {
   private var onOutboxDrained: (@Sendable (UUID) async -> Void)?
   private var onUnreadCountChanged: (@Sendable () async -> Void)?
 
+  public var isNetworkConnected: Bool {
+    get async {
+      await networkMonitor.isConnected
+    }
+  }
+
   private var accountTasks: [UUID: Task<Void, Never>] = [:]
   private var backoffSleepTasks: [UUID: Task<Void, Error>] = [:]
   private var needsReschedule: Set<UUID> = []

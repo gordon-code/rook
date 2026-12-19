@@ -567,4 +567,185 @@ final class MailStoreTests: XCTestCase {
     let resolved = try store.resolvedURL(forRelativePath: relPath)
     XCTAssertTrue(FileManager.default.fileExists(atPath: resolved.path))
   }
+
+  func testDeleteAccountAndDataCascadesAllChildTablesAndPreservesSibling() async throws {
+    let mailDB = try MailDatabase.openInMemoryQueue()
+    let accountA = Account(
+      provider: .gmail,
+      providerSubject: "sub-del-a",
+      email: "del-a@example.com",
+      displayName: "Delete A"
+    )
+    let accountB = Account(
+      provider: .graph,
+      providerSubject: "sub-del-b",
+      email: "keep-b@example.com",
+      displayName: "Keep B"
+    )
+
+    try await mailDB.upsertAccount(accountA)
+    try await mailDB.upsertAccount(accountB)
+    try await mailDB.replaceAliases(
+      accountId: accountA.id,
+      aliases: [
+        Alias(
+          id: "alias-a",
+          accountId: accountA.id,
+          address: accountA.email,
+          displayName: "Delete A",
+          isDefault: true,
+          sendSupported: true
+        )
+      ]
+    )
+    try await mailDB.replaceAliases(
+      accountId: accountB.id,
+      aliases: [
+        Alias(
+          id: "alias-b",
+          accountId: accountB.id,
+          address: accountB.email,
+          displayName: "Keep B",
+          isDefault: true,
+          sendSupported: true
+        )
+      ]
+    )
+
+    try await mailDB.writer.write { db in
+      try MailDatabase.upsertCursor(
+        SyncCursor(accountId: accountA.id, scope: "gmail_history", cursor: "100"),
+        in: db
+      )
+      try MailDatabase.upsertCursor(
+        SyncCursor(accountId: accountB.id, scope: "inbox", cursor: "delta-b"),
+        in: db
+      )
+
+      let msgA = Message(
+        accountId: accountA.id,
+        messageId: "msg-a-1",
+        threadId: "thr-a-1",
+        fromAddress: "sender@example.com",
+        fromName: "Sender",
+        toAddresses: [accountA.email],
+        date: Date(timeIntervalSince1970: 1_700_000_000),
+        isRead: false,
+        folderFlags: .inbox,
+        subject: "UniqueDeleteTokenAlpha",
+        snippet: "alpha",
+        bodyText: "UniqueDeleteTokenAlpha body",
+        hasAttachments: true
+      )
+      let msgB = Message(
+        accountId: accountB.id,
+        messageId: "msg-b-1",
+        threadId: "thr-b-1",
+        fromAddress: "sender@example.com",
+        fromName: "Sender",
+        toAddresses: [accountB.email],
+        date: Date(timeIntervalSince1970: 1_700_000_010),
+        isRead: false,
+        folderFlags: .inbox,
+        subject: "UniqueKeepTokenBeta",
+        snippet: "beta",
+        bodyText: "UniqueKeepTokenBeta body"
+      )
+      try ThreadMaterializer.upsertMessages(
+        [msgA],
+        attachments: [
+          Attachment(
+            id: "att-a-1",
+            accountId: accountA.id,
+            messageId: "msg-a-1",
+            filename: "doc.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 128,
+            isInline: false
+          )
+        ],
+        in: db
+      )
+      try ThreadMaterializer.upsertMessages([msgB], in: db)
+
+      try MailDatabase.upsertDraft(
+        Draft(accountId: accountA.id, fromAddress: accountA.email, subject: "Draft A"),
+        in: db
+      )
+      try OutboxStore.enqueue(
+        PendingMutation(
+          accountId: accountA.id,
+          targetType: .message,
+          targetId: "msg-a-1",
+          op: .archive
+        ),
+        in: db
+      )
+    }
+
+    try await mailDB.deleteAccountAndData(accountId: accountA.id)
+
+    try await mailDB.writer.read { db in
+      let idA = accountA.id.uuidString
+      for table in [
+        "messages", "threads", "attachments", "drafts", "aliases", "sync_cursors",
+        "pending_mutations",
+      ] {
+        let count =
+          try Int.fetchOne(
+            db,
+            sql: "SELECT COUNT(*) FROM \(table) WHERE accountId = ?",
+            arguments: [idA]
+          )
+          ?? -1
+        XCTAssertEqual(count, 0, "Expected 0 rows in \(table) for deleted account")
+      }
+
+      let ftsDeleted = try SearchStore.searchThreads(
+        accountId: nil,
+        query: "UniqueDeleteTokenAlpha",
+        includeArchiveAndTrash: true,
+        in: db
+      )
+      XCTAssertTrue(ftsDeleted.isEmpty, "Deleted account text must be removed from FTS5")
+
+      let ftsKept = try SearchStore.searchThreads(
+        accountId: nil,
+        query: "UniqueKeepTokenBeta",
+        includeArchiveAndTrash: true,
+        in: db
+      )
+      XCTAssertEqual(ftsKept.count, 1)
+      XCTAssertEqual(ftsKept.first?.accountId, accountB.id)
+    }
+
+    try await mailDB.writer.write { db in
+      try db.execute(sql: "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")
+    }
+  }
+
+  func testBodyDiskStoreWriteBodySkipsRedundantWriteWhenCached() throws {
+    let tempRoot = FileManager.default.temporaryDirectory
+      .appendingPathComponent("MailStoreCacheHit-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+    let store = try BodyDiskStore(rootURL: tempRoot)
+    let accountId = UUID()
+    let payload = Data("<html><body>Cached body</body></html>".utf8)
+
+    let firstRel = try store.writeBody(accountId: accountId, data: payload)
+    let fileURL = try store.resolvedURL(forRelativePath: firstRel)
+    let sentinelDate = Date(timeIntervalSince1970: 1_600_000_000)
+    try FileManager.default.setAttributes(
+      [.modificationDate: sentinelDate],
+      ofItemAtPath: fileURL.path
+    )
+
+    let secondRel = try store.writeBody(accountId: accountId, data: payload)
+    XCTAssertEqual(secondRel, firstRel)
+
+    let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+    let modDate = attrs[.modificationDate] as? Date
+    XCTAssertEqual(modDate, sentinelDate, "writeBody should skip rewriting already-cached content")
+  }
 }

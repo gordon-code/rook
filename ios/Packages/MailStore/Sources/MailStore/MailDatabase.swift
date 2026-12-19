@@ -269,6 +269,13 @@ public final class MailDatabase: Sendable {
 
       try db.execute(
         sql: """
+          CREATE INDEX IF NOT EXISTS idx_pending_mutations_account_target
+          ON pending_mutations(accountId, targetType, targetId, createdAt)
+          """
+      )
+
+      try db.execute(
+        sql: """
           CREATE VIRTUAL TABLE messages_fts USING fts5(
             subject,
             fromAddress,

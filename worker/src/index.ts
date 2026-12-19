@@ -14,6 +14,7 @@ import type { Env } from "./types";
 export { ApnsAuthDO, UserRelayDO };
 
 const DELETE_ACCOUNT_PATH_REGEX = /^\/v1\/accounts\/([A-Za-z0-9_-]{1,128})$/;
+const CRON_DEVICE_BATCH_SIZE = 20;
 
 export async function checkRateLimit(env: Env, key: string): Promise<Response | null> {
   const result = await env.ENROLL_RATE_LIMITER.limit({ key });
@@ -348,17 +349,20 @@ export default {
     const nowSec = Math.floor(Date.now() / 1000);
     const nowMs = nowSec * 1000;
 
-    // 1. Sweep all registered and routed devices for route reconciliation, renewals & uninstall teardown
+    // 1. Sweep registered and routed devices in bounded batches for route reconciliation, renewals & uninstall teardown
     const registeredDevices = await env.DB.prepare(
       "SELECT device_id FROM device_public_keys UNION SELECT DISTINCT device_id FROM webhook_routes",
     ).all<{ device_id: string }>();
 
-    await Promise.allSettled(
-      registeredDevices.results.map(async (row) => {
-        const stub = env.USER_RELAY_DO.get(env.USER_RELAY_DO.idFromName(row.device_id));
-        await stub.runAlarmCycle(nowMs, row.device_id);
-      }),
-    );
+    for (let i = 0; i < registeredDevices.results.length; i += CRON_DEVICE_BATCH_SIZE) {
+      const batch = registeredDevices.results.slice(i, i + CRON_DEVICE_BATCH_SIZE);
+      await Promise.allSettled(
+        batch.map(async (row) => {
+          const stub = env.USER_RELAY_DO.get(env.USER_RELAY_DO.idFromName(row.device_id));
+          await stub.runAlarmCycle(nowMs, row.device_id, true);
+        }),
+      );
+    }
 
     // 2. Prune expired challenges and replay nonces
     await env.DB.prepare("DELETE FROM attest_challenges WHERE expires_at <= ?")
