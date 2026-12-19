@@ -4,7 +4,7 @@ Rook is an iOS 18+ email client (`ios/`) paired with a Cloudflare Worker push-ba
 
 ## Architecture
 
-- **`ios/`**: Swift 6 iOS 18+ app (`Rook`) generated from `ios/project.yml` via XcodeGen, structured around local Swift packages (`MailCore`, `MailStore`, `MailProviders`, `MailSync`, `MailRenderer`, `MailUI`). Local persistence uses GRDB WAL + FTS5 and per-account encrypted disk storage; push-badge relay registration uses App Attest and Secure Enclave P-256 request signing.
+- **`ios/`**: Swift 6 iOS 18+ app (`Rook`) generated from `ios/project.yml` via XcodeGen, structured around six local Swift packages (`MailCore`, `MailStore`, `MailProviders`, `MailSync`, `MailRenderer`, `MailUI`) plus the `RookUITests` XCUITest target. Local persistence uses GRDB WAL + FTS5 and per-account encrypted disk storage; push-badge relay registration uses App Attest and Secure Enclave P-256 request signing.
 - **`worker/`**: Cloudflare Worker (`rook-relay`) with D1 (`DB`), SQLite-backed Durable Objects (`UserRelayDO` per device, `ApnsAuthDO` singleton for APNs ES256 JWT caching), and rate limiting (`ENROLL_RATE_LIMITER`). The Worker handles metadata-only push-badge synchronization and stores zero plaintext email content or addresses.
 
 ## Local Development
@@ -17,6 +17,7 @@ Rook is an iOS 18+ email client (`ios/`) paired with a Cloudflare Worker push-ba
 
 # Run a targeted package or UI test suite
 ./scripts/test-ios.sh MailStore -only-testing:MailStoreTests/MailStoreTests/testMigrationsRunCleanly
+./scripts/test-ios.sh UITests
 
 # Lint Swift formatting
 swift format lint --strict --recursive ios/

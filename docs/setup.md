@@ -55,34 +55,46 @@ Rook strictly separates **iOS full-access OAuth clients** (public PKCE, tokens s
 - **Release / TestFlight builds** (`ios/project.yml` `Release` config): `APS_ENVIRONMENT = production`, `APP_ATTEST_ENVIRONMENT = production`, `WORKER_HOST = relay.example.com`. Apple enforces production App Attest and `api.push.apple.com` on TestFlight builds.
 - Create an APNs Auth Key (`.p8`) in the Apple Developer portal; record `APNS_KEY_ID` and `APNS_TEAM_ID` in `worker/wrangler.toml`. Never commit `.p8` files to git.
 
-## 4. Cloudflare Worker Secrets
+## 4. Cloudflare D1 Database & Migrations
 
-Upload all secrets per environment (`--env dev` or `--env prod`) using `wrangler secret put`:
+Create the `dev` and `prod` D1 databases, record their `database_id` values in `worker/wrangler.toml` (`[[d1_databases]]`, `[[env.dev.d1_databases]]`, `[[env.prod.d1_databases]]`), and apply `worker/migrations/0001_initial.sql` (creates `device_public_keys`, `attest_challenges` + `idx_attest_challenges_expires`, `webhook_routes` + `idx_webhook_routes_lookup`, and `replay_nonces` + `idx_replay_nonces_expires`):
 
 ```bash
-wrangler secret put APNS_AUTH_KEY --env prod
-wrangler secret put TOKEN_ENCRYPTION_KEY_V1 --env prod
-wrangler secret put WEBHOOK_LOOKUP_HMAC_KEY --env prod
-wrangler secret put GOOGLE_WORKER_CLIENT_SECRET --env prod
-wrangler secret put MICROSOFT_WORKER_CLIENT_SECRET --env prod
+npx --prefix worker wrangler d1 create rook-relay-dev -c worker/wrangler.toml
+npx --prefix worker wrangler d1 create rook-relay-prod -c worker/wrangler.toml
+
+npx --prefix worker wrangler d1 migrations apply rook-relay-dev -c worker/wrangler.toml --remote --env dev
+npx --prefix worker wrangler d1 migrations apply rook-relay-prod -c worker/wrangler.toml --remote --env prod
+```
+
+## 5. Cloudflare Worker Secrets
+
+Upload all secrets per environment (`--env dev` or `--env prod`) from the repo root using `-c worker/wrangler.toml`:
+
+```bash
+npx --prefix worker wrangler secret put APNS_AUTH_KEY -c worker/wrangler.toml --env prod
+npx --prefix worker wrangler secret put TOKEN_ENCRYPTION_KEY_V1 -c worker/wrangler.toml --env prod
+npx --prefix worker wrangler secret put WEBHOOK_LOOKUP_HMAC_KEY -c worker/wrangler.toml --env prod
+npx --prefix worker wrangler secret put GOOGLE_WORKER_CLIENT_SECRET -c worker/wrangler.toml --env prod
+npx --prefix worker wrangler secret put MICROSOFT_WORKER_CLIENT_SECRET -c worker/wrangler.toml --env prod
 ```
 
 - `APNS_AUTH_KEY`: Contents of the Apple APNs `.p8` private key.
 - `TOKEN_ENCRYPTION_KEY_V1`: 32-byte random key (Base64 or 64-char hex) for AES-256-GCM refresh-token encryption.
 - `WEBHOOK_LOOKUP_HMAC_KEY`: 32-byte random key for keyed HMAC-SHA256 email lookup hashes in D1/DO.
 
-## 5. Key Rotation Runbooks
+## 6. Key Rotation Runbooks
 
 ### Rotating the APNs `.p8` Key
 
 1. Generate a new APNs `.p8` key in the Apple Developer portal (do not revoke the old key yet).
-2. Update `APNS_KEY_ID` in `worker/wrangler.toml` for the target environment and deploy, OR update `APNS_AUTH_KEY` via `wrangler secret put APNS_AUTH_KEY --env prod` immediately alongside the `APNS_KEY_ID` deploy.
+2. Update `APNS_KEY_ID` in `worker/wrangler.toml` for the target environment and deploy, OR update `APNS_AUTH_KEY` via `npx --prefix worker wrangler secret put APNS_AUTH_KEY -c worker/wrangler.toml --env prod` immediately alongside the `APNS_KEY_ID` deploy.
 3. Verify badge pushes succeed (see `docs/spikes/README.md`).
 4. Revoke the old `.p8` key in the Apple Developer portal.
 
 ### Rotating `TOKEN_ENCRYPTION_KEY_V1` → `TOKEN_ENCRYPTION_KEY_V2`
 
-1. Generate a new 32-byte key and upload it as `TOKEN_ENCRYPTION_KEY_V2` via `wrangler secret put TOKEN_ENCRYPTION_KEY_V2 --env prod` while keeping `TOKEN_ENCRYPTION_KEY_V1` present.
+1. Generate a new 32-byte key and upload it as `TOKEN_ENCRYPTION_KEY_V2` via `npx --prefix worker wrangler secret put TOKEN_ENCRYPTION_KEY_V2 -c worker/wrangler.toml --env prod` while keeping `TOKEN_ENCRYPTION_KEY_V1` present.
 2. Deploy the Worker update that encrypts new/refreshed tokens under `key_version = 2` while decrypting existing rows using `key_version` (`1` or `2`).
 3. Allow active `UserRelayDO` instances to re-encrypt on refresh/cron, or trigger a background re-encryption sweep across `UserRelayDO` records.
-4. Once zero rows remain on `key_version = 1`, delete `TOKEN_ENCRYPTION_KEY_V1` via `wrangler secret delete TOKEN_ENCRYPTION_KEY_V1 --env prod`.
+4. Once zero rows remain on `key_version = 1`, delete `TOKEN_ENCRYPTION_KEY_V1` via `npx --prefix worker wrangler secret delete TOKEN_ENCRYPTION_KEY_V1 -c worker/wrangler.toml --env prod`.
