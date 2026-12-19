@@ -10,6 +10,13 @@ import UniformTypeIdentifiers
 
 // MARK: - Pure Testable Helpers
 
+public func shouldShowQueuedSendBanner(
+  isNetworkConnected: Bool,
+  authState: AuthState?
+) -> Bool {
+  !isNetworkConnected || authState == .needsReauth
+}
+
 public func defaultReplyFromAddress(
   account: Account,
   aliases: [Alias],
@@ -282,6 +289,7 @@ public struct ComposeView: View {
               .font(.caption)
               .buttonStyle(.bordered)
               .controlSize(.mini)
+              .accessibilityIdentifier("compose-show-bcc-button")
             }
           }
 
@@ -830,7 +838,10 @@ public struct ComposeView: View {
     do {
       let isOffline = !(await syncEngine.isNetworkConnected)
       try await syncEngine.sendDraft(draft)
-      if isOffline || selectedAccount?.authState == .needsReauth {
+      if shouldShowQueuedSendBanner(
+        isNetworkConnected: !isOffline,
+        authState: selectedAccount?.authState
+      ) {
         statusBanner = "Queued — will send when online"
         try? await Task.sleep(for: .milliseconds(300))
       }

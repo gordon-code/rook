@@ -307,7 +307,7 @@ public final class MailDatabase: Sendable {
 
       try db.execute(
         sql: """
-          CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+          CREATE TRIGGER messages_au AFTER UPDATE OF subject, fromAddress, toAddressesJson, bodyText ON messages BEGIN
             INSERT INTO messages_fts(messages_fts, rowid, subject, fromAddress, toAddressesJson, bodyText)
             VALUES ('delete', old.rowid, old.subject, old.fromAddress, old.toAddressesJson, old.bodyText);
             INSERT INTO messages_fts(rowid, subject, fromAddress, toAddressesJson, bodyText)

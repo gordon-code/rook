@@ -1048,10 +1048,18 @@ final class SyncEngineTests: XCTestCase {
       providerSubject: account.providerSubject,
       scope: "https://mail.google.com/"
     )
+    let beforeCount = await engine.authStateProcessedCount
     try await tokenManager.storeTokens(bundle, for: account)
-    for _ in 0..<20 {
-      await Task.yield()
+    let deadline = Date().addingTimeInterval(2.0)
+    while await engine.authStateProcessedCount <= beforeCount && Date() < deadline {
+      try await Task.sleep(for: .milliseconds(5))
     }
+    let afterCount = await engine.authStateProcessedCount
+    XCTAssertGreaterThan(
+      afterCount,
+      beforeCount,
+      "Expected authUpdatesTask to process .active event"
+    )
 
     let inFlightAfter = try await env.db.writer.read { db in
       try String.fetchOne(
@@ -2341,5 +2349,150 @@ final class SyncEngineTests: XCTestCase {
       XCTAssertEqual(FolderFlags(rawValue: reenteredFlags ?? 0), .inbox)
       XCTAssertEqual(FolderFlags(rawValue: staleFlags ?? 0), .archive)
     }
+  }
+
+  func testGraphInboxReconciliationTruncationOrphanOverlayAndIntervalGating() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_000_000))
+    let account = Account(
+      provider: .graph,
+      providerSubject: "oid-reconcile-edges",
+      email: "edges@outlook.com",
+      displayName: "Edges"
+    )
+    try await env.db.upsertAccount(account)
+
+    let initialTime = clock.withLock { $0 }
+    let orphanInboxOnly = Message(
+      accountId: account.id,
+      messageId: "imm-orphan",
+      threadId: "conv-orphan",
+      fromAddress: "old@example.com",
+      fromName: "Old",
+      toAddresses: [account.email],
+      date: initialTime,
+      isRead: true,
+      folderFlags: .inbox,
+      subject: "Orphaned Inbox Only",
+      snippet: "orphan"
+    )
+    let overlayProtected = Message(
+      accountId: account.id,
+      messageId: "imm-overlay",
+      threadId: "conv-overlay",
+      fromAddress: "vip@example.com",
+      fromName: "VIP",
+      toAddresses: [account.email],
+      date: initialTime,
+      isRead: false,
+      folderFlags: .inbox,
+      subject: "Overlay Protected",
+      snippet: "overlay"
+    )
+
+    try await env.db.writer.write { db in
+      try ThreadMaterializer.upsertMessages([orphanInboxOnly, overlayProtected], in: db)
+      try MailDatabase.upsertCursor(
+        SyncCursor(
+          accountId: account.id,
+          scope: GraphProvider.scopeName(forFolder: "inbox"),
+          cursor: "delta-inbox-edge",
+          updatedAt: initialTime
+        ),
+        in: db
+      )
+      try OutboxStore.enqueue(
+        PendingMutation(
+          accountId: account.id,
+          targetType: .message,
+          targetId: "imm-overlay",
+          op: .markRead
+        ),
+        in: db
+      )
+    }
+
+    let backfillCalls = OSAllocatedUnfairLock(initialState: 0)
+    let truncateMode = OSAllocatedUnfairLock(initialState: true)
+    let provider = MockSyncMailProvider(kind: .graph)
+    provider.deltaHandler = { _, _, cursor in
+      SyncDeltaPage(
+        upsertedMessages: [],
+        upsertedAttachments: [],
+        removedMessageIds: [],
+        nextCursor: cursor,
+        hasMore: false
+      )
+    }
+    provider.backfillHandler = { _, _, cursor in
+      backfillCalls.withLock { $0 += 1 }
+      if truncateMode.withLock({ $0 }) {
+        let pageNum = Int(cursor ?? "0") ?? 0
+        return FolderBackfillPage(
+          messages: [],
+          attachments: [],
+          nextCursor: "\(pageNum + 1)",
+          hasMore: true
+        )
+      }
+      return FolderBackfillPage(messages: [], attachments: [], nextCursor: nil, hasMore: false)
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.graph: provider],
+      networkMonitor: MockNetworkMonitor(connected: false),
+      now: { clock.withLock { $0 } }
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.graph: provider],
+      outboxProcessor: outbox,
+      graphInboxReconciliationInterval: 600,
+      now: { clock.withLock { $0 } }
+    )
+    await engine.start()
+
+    // 1. Before interval elapses: must NOT call fetchFolderBackfill
+    clock.withLock { $0 = initialTime.addingTimeInterval(300) }
+    try await engine.syncAccount(accountId: account.id)
+    XCTAssertEqual(backfillCalls.withLock { $0 }, 0)
+
+    // 2. Truncated snapshot (10 pages all hasMore=true): must NOT delete orphan or overlay rows
+    clock.withLock { $0 = initialTime.addingTimeInterval(601) }
+    try await engine.syncAccount(accountId: account.id)
+    XCTAssertEqual(backfillCalls.withLock { $0 }, 10)
+    let countAfterTruncated = try await env.db.writer.read { db in
+      try Int.fetchOne(
+        db,
+        sql: "SELECT COUNT(*) FROM messages WHERE accountId = ?",
+        arguments: [account.id.uuidString]
+      )
+    }
+    XCTAssertEqual(countAfterTruncated, 2, "Truncated snapshot must not demote/delete local rows")
+
+    // 3. Immediately after verification, syncing again within interval must NOT re-run backfill
+    clock.withLock { $0 = initialTime.addingTimeInterval(700) }
+    try await engine.syncAccount(accountId: account.id)
+    XCTAssertEqual(backfillCalls.withLock { $0 }, 10)
+
+    // 4. Complete snapshot after interval: orphan inbox-only row deleted, overlay-protected row kept
+    truncateMode.withLock { $0 = false }
+    clock.withLock { $0 = initialTime.addingTimeInterval(1300) }
+    try await engine.syncAccount(accountId: account.id)
+    XCTAssertEqual(backfillCalls.withLock { $0 }, 11)
+
+    let remainingIds = try await env.db.writer.read { db in
+      try String.fetchAll(
+        db,
+        sql: "SELECT messageId FROM messages WHERE accountId = ?",
+        arguments: [account.id.uuidString]
+      )
+    }
+    XCTAssertEqual(remainingIds, ["imm-overlay"])
   }
 }

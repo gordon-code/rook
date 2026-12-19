@@ -666,4 +666,12 @@ final class AutoAdvanceAndSelectionTests: XCTestCase {
     XCTAssertNil(fromSnippet.threadId)
     XCTAssertTrue(fromSnippet.bodyText.contains("Only snippet available"))
   }
+
+  func testShouldShowQueuedSendBannerOfflineAndNeedsReauth() {
+    XCTAssertTrue(shouldShowQueuedSendBanner(isNetworkConnected: false, authState: .active))
+    XCTAssertTrue(shouldShowQueuedSendBanner(isNetworkConnected: true, authState: .needsReauth))
+    XCTAssertTrue(shouldShowQueuedSendBanner(isNetworkConnected: false, authState: .needsReauth))
+    XCTAssertFalse(shouldShowQueuedSendBanner(isNetworkConnected: true, authState: .active))
+    XCTAssertFalse(shouldShowQueuedSendBanner(isNetworkConnected: true, authState: nil))
+  }
 }

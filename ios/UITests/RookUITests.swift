@@ -162,6 +162,14 @@ final class RookUITests: XCTestCase {
     toField.tap()
     toField.typeText("recipient@example.com")
 
+    let showBccBtn = app.buttons["compose-show-bcc-button"]
+    XCTAssertTrue(showBccBtn.waitForExistence(timeout: 3))
+    showBccBtn.tap()
+    let bccField = app.textFields["compose-bcc-field"]
+    XCTAssertTrue(bccField.waitForExistence(timeout: 3))
+    bccField.tap()
+    bccField.typeText("bcc-audit@example.com")
+
     let subjectField = app.textFields["compose-subject-field"]
     subjectField.tap()
     subjectField.typeText("UI Test Draft")
@@ -171,26 +179,20 @@ final class RookUITests: XCTestCase {
     bodyEditor.typeText("Draft body content")
 
     let sampleAttachBtn = app.buttons["compose-attach-sample-button"]
-    XCTAssertTrue(sampleAttachBtn.waitForExistence(timeout: 5))
+    XCTAssertTrue(scrollUntilHittable(sampleAttachBtn, direction: .up))
     sampleAttachBtn.tap()
     XCTAssertTrue(app.staticTexts["sample-report.pdf"].waitForExistence(timeout: 5))
 
-    // Scroll back to top of Compose form so From picker is visible after keyboard/attachment scroll,
+    // Scroll back to top of Compose form so From picker is hittable after keyboard/attachment scroll,
     // then switch From: across accounts (Gmail -> Outlook.com) to verify cross-account attachment migration.
-    if !fromPicker.isHittable {
-      app.collectionViews.firstMatch.swipeDown()
-    }
-    XCTAssertTrue(fromPicker.waitForExistence(timeout: 5))
+    XCTAssertTrue(scrollUntilHittable(fromPicker, direction: .down))
     fromPicker.tap()
     let outlookAccount = app.buttons.matching(
       NSPredicate(format: "label CONTAINS 'bob@outlook.com'")
     ).firstMatch
     XCTAssertTrue(outlookAccount.waitForExistence(timeout: 3))
     outlookAccount.tap()
-    if !app.staticTexts["sample-report.pdf"].exists {
-      app.collectionViews.firstMatch.swipeUp()
-    }
-    XCTAssertTrue(app.staticTexts["sample-report.pdf"].waitForExistence(timeout: 5))
+    XCTAssertTrue(scrollUntilHittable(app.staticTexts["sample-report.pdf"], direction: .up))
 
     app.buttons["compose-close-menu"].tap()
     app.buttons["compose-save-close-button"].tap()
@@ -202,6 +204,11 @@ final class RookUITests: XCTestCase {
     let draftText = app.staticTexts["UI Test Draft"]
     XCTAssertTrue(draftText.waitForExistence(timeout: 5))
     draftText.tap()
+
+    // Verify Bcc recipient persisted across draft save/reopen
+    let reopenedBcc = app.textFields["compose-bcc-field"]
+    XCTAssertTrue(reopenedBcc.waitForExistence(timeout: 5))
+    XCTAssertEqual(reopenedBcc.value as? String, "bcc-audit@example.com")
 
     let sendBtn = app.buttons["compose-send-button"]
     XCTAssertTrue(sendBtn.waitForExistence(timeout: 5))
@@ -233,5 +240,37 @@ final class RookUITests: XCTestCase {
 
     // After overriding for this message, the banner disappears
     XCTAssertTrue(loadRemoteBtn.waitForNonExistence(timeout: 5))
+  }
+
+  private enum ScrollDirection {
+    case up
+    case down
+  }
+
+  private func scrollUntilHittable(
+    _ element: XCUIElement,
+    direction: ScrollDirection,
+    maxSwipes: Int = 5
+  ) -> Bool {
+    if element.waitForExistence(timeout: 2), element.isHittable {
+      return true
+    }
+    let collectionCount = app.collectionViews.count
+    let container: XCUIElement =
+      collectionCount > 0
+      ? app.collectionViews.element(boundBy: collectionCount - 1)
+      : app!
+    for _ in 0..<maxSwipes {
+      switch direction {
+      case .up:
+        container.swipeUp()
+      case .down:
+        container.swipeDown()
+      }
+      if element.waitForExistence(timeout: 1), element.isHittable {
+        return true
+      }
+    }
+    return element.exists && element.isHittable
   }
 }

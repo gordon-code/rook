@@ -50,6 +50,7 @@ public actor SyncEngine {
   private var debouncedDraftSaves: [UUID: DebouncedDraftSave] = [:]
   private var removedAccountIds: Set<UUID> = []
   private var authUpdatesTask: Task<Void, Never>?
+  internal var authStateProcessedCount: Int = 0
 
   public var isNetworkConnected: Bool {
     get async {
@@ -136,6 +137,7 @@ public actor SyncEngine {
     if state == .active, previousAccount?.authState == .needsReauth || wasPaused {
       await outboxProcessor.resumeAfterReauth(accountId: accountId)
     }
+    authStateProcessedCount += 1
   }
 
   // MARK: - Sync Orchestration
@@ -348,16 +350,31 @@ public actor SyncEngine {
               )
             }
 
-            // Handle Graph folder-scoped @removed by clearing ONLY that folder's bit.
-            for removal in page.removedFromFolder {
-              guard !overlayIds.contains(removal.messageId) else { continue }
-              if var existing = try Self.fetchMessage(
+            // Handle Graph folder-scoped @removed by clearing ONLY that folder's bit in one batch.
+            let candidateRemovalIds = Array(
+              Set(page.removedFromFolder.map(\.messageId)).subtracting(overlayIds)
+            )
+            if !candidateRemovalIds.isEmpty {
+              var existingById = try Self.fetchMessages(
                 accountId: account.id,
-                messageId: removal.messageId,
+                messageIds: candidateRemovalIds,
                 in: db
-              ) {
-                existing.folderFlags.remove(removal.folder)
-                try ThreadMaterializer.upsertMessages([existing], in: db)
+              )
+              var updatedRemovals: [Message] = []
+              for removal in page.removedFromFolder
+              where !overlayIds.contains(removal.messageId) {
+                if var existing = existingById[removal.messageId] {
+                  existing.folderFlags.remove(removal.folder)
+                  existingById[removal.messageId] = existing
+                }
+              }
+              for id in candidateRemovalIds {
+                if let updated = existingById[id] {
+                  updatedRemovals.append(updated)
+                }
+              }
+              if !updatedRemovals.isEmpty {
+                try ThreadMaterializer.upsertMessages(updatedRemovals, in: db)
               }
             }
 
@@ -440,10 +457,25 @@ public actor SyncEngine {
         ?? cursors.first(where: { $0.scope == GraphProvider.scopeName(forFolder: "inbox") })?
         .updatedAt
         ?? cursors.map(\.updatedAt).max()
-      if let verificationBaseline,
-        now().timeIntervalSince(verificationBaseline) >= graphInboxReconciliationInterval
-      {
-        try? await reconcileGraphInboxMembership(account: account, provider: provider)
+      if let verificationBaseline {
+        if lastInboxVerifiedAt == nil {
+          // Persist the baseline so subsequent delta cursor updates do not keep pushing
+          // the baseline forward and starving periodic verification.
+          try? await database.writer.write { db in
+            try MailDatabase.upsertCursor(
+              SyncCursor(
+                accountId: account.id,
+                scope: Self.graphInboxVerificationScope,
+                cursor: "baseline",
+                updatedAt: verificationBaseline
+              ),
+              in: db
+            )
+          }
+        }
+        if now().timeIntervalSince(verificationBaseline) >= graphInboxReconciliationInterval {
+          try? await reconcileGraphInboxMembership(account: account, provider: provider)
+        }
       }
     }
 
@@ -514,7 +546,24 @@ public actor SyncEngine {
           overlayIds: overlayIds,
           in: db
         )
-        try ThreadMaterializer.upsertMessages(merged, in: db)
+        // Diff against existing local metadata so unchanged inbox rows avoid unnecessary
+        // SQLite writes and thread recomputations.
+        let existingById = try Self.fetchMessages(
+          accountId: account.id,
+          messageIds: merged.map(\.messageId),
+          in: db
+        )
+        let changed = merged.filter { msg in
+          guard let existing = existingById[msg.messageId] else { return true }
+          return existing.folderFlags != msg.folderFlags
+            || existing.isRead != msg.isRead
+            || existing.subject != msg.subject
+            || existing.snippet != msg.snippet
+            || abs(existing.date.timeIntervalSince(msg.date)) > 0.5
+        }
+        if !changed.isEmpty {
+          try ThreadMaterializer.upsertMessages(changed, in: db)
+        }
       }
 
       if isCompleteSnapshot {
@@ -526,32 +575,37 @@ public actor SyncEngine {
             """,
           arguments: [account.id.uuidString, FolderFlags.inbox.rawValue]
         )
-        var demoted: [Message] = []
-        var orphanedIds: [String] = []
-        for localId in localInboxIds
-        where !finalServerInboxIds.contains(localId) && !overlayIds.contains(localId) {
-          if var existing = try Self.fetchMessage(
-            accountId: account.id,
-            messageId: localId,
-            in: db
-          ) {
-            existing.folderFlags.remove(.inbox)
-            if existing.folderFlags.isEmpty {
-              orphanedIds.append(localId)
-            } else {
-              demoted.append(existing)
-            }
-          }
+        let staleIds = localInboxIds.filter {
+          !finalServerInboxIds.contains($0) && !overlayIds.contains($0)
         }
-        if !demoted.isEmpty {
-          try ThreadMaterializer.upsertMessages(demoted, in: db)
-        }
-        if !orphanedIds.isEmpty {
-          try ThreadMaterializer.deleteMessages(
+        if !staleIds.isEmpty {
+          let existingStale = try Self.fetchMessages(
             accountId: account.id,
-            messageIds: orphanedIds,
+            messageIds: staleIds,
             in: db
           )
+          var demoted: [Message] = []
+          var orphanedIds: [String] = []
+          for localId in staleIds {
+            if var existing = existingStale[localId] {
+              existing.folderFlags.remove(.inbox)
+              if existing.folderFlags.isEmpty {
+                orphanedIds.append(localId)
+              } else {
+                demoted.append(existing)
+              }
+            }
+          }
+          if !demoted.isEmpty {
+            try ThreadMaterializer.upsertMessages(demoted, in: db)
+          }
+          if !orphanedIds.isEmpty {
+            try ThreadMaterializer.deleteMessages(
+              accountId: account.id,
+              messageIds: orphanedIds,
+              in: db
+            )
+          }
         }
       }
 
@@ -744,6 +798,27 @@ public actor SyncEngine {
 
   // MARK: - On-Demand Thread Body & Inline CID Hydration
 
+  public func hydrateThreadMetadata(
+    accountId: UUID,
+    threadId: String
+  ) async throws {
+    try ensureAccountActive(accountId)
+    let account = try await database.writer.read { db in
+      try MailDatabase.fetchAccount(id: accountId, in: db)
+    }
+    guard let account, let provider = providers[account.provider] else {
+      throw MailError.networkUnavailable
+    }
+
+    let fetched = try await provider.fetchThreadMessages(account: account, threadId: threadId)
+    try ensureAccountActive(accountId)
+    _ = try await persistHydratedThread(
+      accountId: accountId,
+      messages: fetched.messages,
+      attachments: fetched.attachments
+    )
+  }
+
   public func loadThreadContent(
     accountId: UUID,
     threadId: String
@@ -766,13 +841,21 @@ public actor SyncEngine {
       accountId: accountId,
       messageIds: messageIds
     )
-    let hydratedMessages = try persistMessageBodies(fetched.messages, accountId: accountId)
+    let bodyStore = self.bodyDiskStore
+    let hydratedMessages = try await Self.persistMessageBodiesOffActor(
+      fetched.messages,
+      accountId: accountId,
+      bodyDiskStore: bodyStore
+    )
+    try ensureAccountActive(accountId)
     var (hydratedAttachments, inlineCIDDataByMessageId, downloadIndices) =
-      try resolveCachedInlineAttachments(
+      try await Self.resolveCachedInlineAttachmentsOffActor(
         fetched.attachments,
         accountId: accountId,
-        cachedPaths: existingLocalPaths
+        cachedPaths: existingLocalPaths,
+        bodyDiskStore: bodyStore
       )
+    try ensureAccountActive(accountId)
 
     if !downloadIndices.isEmpty {
       let downloadedByIndex = await downloadInlineAttachments(
@@ -782,12 +865,15 @@ public actor SyncEngine {
         provider: provider
       )
       try ensureAccountActive(accountId)
-      try storeDownloadedInlineAttachments(
+      let stored = try await Self.storeDownloadedInlineAttachmentsOffActor(
         downloadedByIndex,
         accountId: accountId,
-        attachments: &hydratedAttachments,
-        inlineCIDDataByMessageId: &inlineCIDDataByMessageId
+        attachments: hydratedAttachments,
+        inlineCIDDataByMessageId: inlineCIDDataByMessageId,
+        bodyDiskStore: bodyStore
       )
+      hydratedAttachments = stored.attachments
+      inlineCIDDataByMessageId = stored.inlineCIDDataByMessageId
     }
 
     try ensureAccountActive(accountId)
@@ -814,96 +900,113 @@ public actor SyncEngine {
     accountId: UUID,
     messageIds: [String]
   ) async throws -> [String: String] {
-    try await database.writer.read { db -> [String: String] in
+    guard !messageIds.isEmpty else { return [:] }
+    return try await database.writer.read { db -> [String: String] in
+      let placeholders = Array(repeating: "?", count: messageIds.count).joined(separator: ", ")
+      var args: [any DatabaseValueConvertible] = [accountId.uuidString]
+      args.append(contentsOf: messageIds)
+      let rows = try Row.fetchAll(
+        db,
+        sql: """
+          SELECT messageId, id, localFilePath FROM attachments
+          WHERE accountId = ? AND localFilePath IS NOT NULL AND messageId IN (\(placeholders))
+          """,
+        arguments: StatementArguments(args)
+      )
       var map: [String: String] = [:]
-      for msgId in messageIds {
-        let rows = try MailDatabase.fetchAttachments(
-          accountId: accountId,
-          messageId: msgId,
-          in: db
-        )
-        for row in rows {
-          if let path = row.localFilePath {
-            map["\(row.messageId)|\(row.id)"] = path
-          }
+      map.reserveCapacity(rows.count)
+      for row in rows {
+        let messageId: String = row["messageId"]
+        let id: String = row["id"]
+        if let path: String = row["localFilePath"] {
+          map["\(messageId)|\(id)"] = path
         }
       }
       return map
     }
   }
 
-  private func persistMessageBodies(
+  private nonisolated static func persistMessageBodiesOffActor(
     _ messages: [Message],
-    accountId: UUID
-  ) throws -> [Message] {
-    var hydrated: [Message] = []
-    hydrated.reserveCapacity(messages.count)
-    for var msg in messages {
-      try ensureAccountActive(accountId)
-      if !msg.bodyText.isEmpty {
-        let data = Data(msg.bodyText.utf8)
-        msg.bodyFilePath = try bodyDiskStore.writeBody(accountId: accountId, data: data)
+    accountId: UUID,
+    bodyDiskStore: BodyDiskStore
+  ) async throws -> [Message] {
+    try await Task.detached(priority: .userInitiated) {
+      var hydrated: [Message] = []
+      hydrated.reserveCapacity(messages.count)
+      for var msg in messages {
+        try Task.checkCancellation()
+        if !msg.bodyText.isEmpty {
+          let data = Data(msg.bodyText.utf8)
+          msg.bodyFilePath = try bodyDiskStore.writeBody(accountId: accountId, data: data)
+        }
+        hydrated.append(msg)
       }
-      hydrated.append(msg)
-    }
-    return hydrated
+      return hydrated
+    }.value
   }
 
-  private func resolveCachedInlineAttachments(
+  private nonisolated static func resolveCachedInlineAttachmentsOffActor(
     _ attachments: [Attachment],
     accountId: UUID,
-    cachedPaths: [String: String]
-  ) throws -> (
+    cachedPaths: [String: String],
+    bodyDiskStore: BodyDiskStore
+  ) async throws -> (
     attachments: [Attachment],
     inlineCIDDataByMessageId: [String: [String: Data]],
     downloadIndices: [Int]
   ) {
-    var hydratedAttachments = attachments
-    var inlineCIDDataByMessageId: [String: [String: Data]] = [:]
-    var downloadIndices: [Int] = []
+    try await Task.detached(priority: .userInitiated) {
+      var hydratedAttachments = attachments
+      var inlineCIDDataByMessageId: [String: [String: Data]] = [:]
+      var downloadIndices: [Int] = []
 
-    for index in hydratedAttachments.indices {
-      var attachment = hydratedAttachments[index]
-      if attachment.localFilePath == nil,
-        let cachedPath = cachedPaths["\(attachment.messageId)|\(attachment.id)"]
-      {
-        attachment.localFilePath = cachedPath
-        hydratedAttachments[index] = attachment
+      for index in hydratedAttachments.indices {
+        try Task.checkCancellation()
+        var attachment = hydratedAttachments[index]
+        if attachment.localFilePath == nil,
+          let cachedPath = cachedPaths["\(attachment.messageId)|\(attachment.id)"]
+        {
+          attachment.localFilePath = cachedPath
+          hydratedAttachments[index] = attachment
+        }
+
+        guard attachment.isInline, attachment.sizeBytes <= Self.maxInlineAttachmentBytes else {
+          continue
+        }
+
+        var resolvedData: Data?
+        if let existingPath = attachment.localFilePath {
+          resolvedData = try? bodyDiskStore.readBody(
+            accountId: accountId,
+            relativePath: existingPath
+          )
+        }
+
+        if resolvedData == nil, let embedded = attachment.inlineData,
+          embedded.count <= Self.maxInlineAttachmentBytes
+        {
+          attachment.localFilePath = try bodyDiskStore.writeBody(
+            accountId: accountId,
+            data: embedded
+          )
+          hydratedAttachments[index] = attachment
+          resolvedData = embedded
+        }
+
+        if let data = resolvedData {
+          Self.recordInlineCID(
+            attachment: attachment,
+            data: data,
+            into: &inlineCIDDataByMessageId
+          )
+        } else {
+          downloadIndices.append(index)
+        }
       }
 
-      guard attachment.isInline, attachment.sizeBytes <= Self.maxInlineAttachmentBytes else {
-        continue
-      }
-
-      var resolvedData: Data?
-      if let existingPath = attachment.localFilePath {
-        resolvedData = try? bodyDiskStore.readBody(
-          accountId: accountId,
-          relativePath: existingPath
-        )
-      }
-
-      if resolvedData == nil, let embedded = attachment.inlineData,
-        embedded.count <= Self.maxInlineAttachmentBytes
-      {
-        try ensureAccountActive(accountId)
-        attachment.localFilePath = try bodyDiskStore.writeBody(accountId: accountId, data: embedded)
-        hydratedAttachments[index] = attachment
-        resolvedData = embedded
-      }
-
-      if let data = resolvedData {
-        Self.recordInlineCID(
-          attachment: attachment,
-          data: data,
-          into: &inlineCIDDataByMessageId
-        )
-      } else {
-        downloadIndices.append(index)
-      }
-    }
-
-    return (hydratedAttachments, inlineCIDDataByMessageId, downloadIndices)
+      return (hydratedAttachments, inlineCIDDataByMessageId, downloadIndices)
+    }.value
   }
 
   private func downloadInlineAttachments(
@@ -957,23 +1060,36 @@ public actor SyncEngine {
     return downloadedByIndex
   }
 
-  private func storeDownloadedInlineAttachments(
+  private nonisolated static func storeDownloadedInlineAttachmentsOffActor(
     _ downloadedByIndex: [Int: Data],
     accountId: UUID,
-    attachments: inout [Attachment],
-    inlineCIDDataByMessageId: inout [String: [String: Data]]
-  ) throws {
-    for (idx, downloaded) in downloadedByIndex
-    where downloaded.count <= Self.maxInlineAttachmentBytes {
-      var attachment = attachments[idx]
-      attachment.localFilePath = try bodyDiskStore.writeBody(accountId: accountId, data: downloaded)
-      attachments[idx] = attachment
-      Self.recordInlineCID(
-        attachment: attachment,
-        data: downloaded,
-        into: &inlineCIDDataByMessageId
-      )
-    }
+    attachments: [Attachment],
+    inlineCIDDataByMessageId: [String: [String: Data]],
+    bodyDiskStore: BodyDiskStore
+  ) async throws -> (
+    attachments: [Attachment],
+    inlineCIDDataByMessageId: [String: [String: Data]]
+  ) {
+    try await Task.detached(priority: .userInitiated) {
+      var updatedAttachments = attachments
+      var updatedCIDMap = inlineCIDDataByMessageId
+      for (idx, downloaded) in downloadedByIndex
+      where downloaded.count <= Self.maxInlineAttachmentBytes {
+        try Task.checkCancellation()
+        var attachment = updatedAttachments[idx]
+        attachment.localFilePath = try bodyDiskStore.writeBody(
+          accountId: accountId,
+          data: downloaded
+        )
+        updatedAttachments[idx] = attachment
+        Self.recordInlineCID(
+          attachment: attachment,
+          data: downloaded,
+          into: &updatedCIDMap
+        )
+      }
+      return (updatedAttachments, updatedCIDMap)
+    }.value
   }
 
   private func persistHydratedThread(
@@ -1297,6 +1413,32 @@ public actor SyncEngine {
     return result
   }
 
+  private static func fetchMessages(
+    accountId: UUID,
+    messageIds: [String],
+    in db: Database
+  ) throws -> [String: Message] {
+    guard !messageIds.isEmpty else { return [:] }
+    let placeholders = Array(repeating: "?", count: messageIds.count).joined(separator: ", ")
+    var args: [any DatabaseValueConvertible] = [accountId.uuidString]
+    args.append(contentsOf: messageIds)
+    let rows = try Row.fetchAll(
+      db,
+      sql: """
+        SELECT * FROM messages
+        WHERE accountId = ? AND messageId IN (\(placeholders))
+        """,
+      arguments: StatementArguments(args)
+    )
+    var map: [String: Message] = [:]
+    map.reserveCapacity(rows.count)
+    for row in rows {
+      let msg = messageFromRow(row, accountId: accountId)
+      map[msg.messageId] = msg
+    }
+    return map
+  }
+
   private static func fetchMessage(
     accountId: UUID,
     messageId: String,
@@ -1311,7 +1453,11 @@ public actor SyncEngine {
     else {
       return nil
     }
-    return Message(
+    return messageFromRow(row, accountId: accountId)
+  }
+
+  private static func messageFromRow(_ row: Row, accountId: UUID) -> Message {
+    Message(
       accountId: accountId,
       messageId: row["messageId"],
       threadId: row["threadId"],

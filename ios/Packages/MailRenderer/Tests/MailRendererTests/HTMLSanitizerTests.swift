@@ -488,4 +488,34 @@ final class HTMLSanitizerTests: XCTestCase {
     XCTAssertTrue(result.html.contains("background-position: center"))
     XCTAssertTrue(result.html.contains("position: static"))
   }
+
+  func testUnclosedCSSBlockAtEOFAndUnclosedQuoteBeforeNewlineStillStripHiddenTrackers() {
+    let eofUnclosed = """
+      <style>.t { opacity: 0; background-image: url("https://tracker.example/eof-unclosed")</style>
+      <div class="t"></div>
+      """
+    let eofResult = sanitizer.sanitize(
+      eofUnclosed,
+      policy: .smartTrackersAndPixels,
+      messageNonce: "n-eof"
+    )
+    XCTAssertFalse(eofResult.html.contains("tracker.example/eof-unclosed"))
+
+    let unclosedQuote = """
+      <style>
+        .q {
+          content: "unclosed-line
+          display: none;
+          background-image: url("https://tracker.example/unclosed-quote");
+        }
+      </style>
+      <div class="q"></div>
+      """
+    let quoteResult = sanitizer.sanitize(
+      unclosedQuote,
+      policy: .smartTrackersAndPixels,
+      messageNonce: "n-quote"
+    )
+    XCTAssertFalse(quoteResult.html.contains("tracker.example/unclosed-quote"))
+  }
 }

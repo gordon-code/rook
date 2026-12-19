@@ -1000,8 +1000,18 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
           return Set(rows)
         }) ?? []
 
-      for threadId in threadIDs where !hydratedThreadIDs.contains(threadId) {
-        _ = try? await syncEngine.loadThreadContent(accountId: accountId, threadId: threadId)
+      let missingThreadIDs = threadIDs.filter { !hydratedThreadIDs.contains($0) }
+      if !missingThreadIDs.isEmpty {
+        await withTaskGroup(of: Void.self) { group in
+          for threadId in missingThreadIDs {
+            group.addTask {
+              _ = try? await syncEngine.hydrateThreadMetadata(
+                accountId: accountId,
+                threadId: threadId
+              )
+            }
+          }
+        }
       }
       try? await outboxProcessor.enqueueThreadMutation(
         accountId: accountId,

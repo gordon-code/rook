@@ -426,6 +426,9 @@ public struct HTMLSanitizer: Sendable {
   // MARK: - CSS Hardening
 
   static func normalizeCSS(_ raw: String) -> String {
+    guard raw.contains("/*") || raw.contains("\\") else {
+      return raw
+    }
     var result = raw
     for _ in 0..<8 {
       let next = stripCSSComments(decodeCSSBackslashEscapes(stripCSSComments(result)))
@@ -556,14 +559,16 @@ public struct HTMLSanitizer: Sendable {
     }
 
     // Prevent </style> breakout inside <style> text at the very end after all transformations
-    for _ in 0..<8 {
-      let prev = css
-      css = replacingRegex(in: css, regex: Self.closingStyleTagRegex, with: " ")
-      if css == prev {
-        break
+    if css.contains("<") {
+      for _ in 0..<8 {
+        let prev = css
+        css = replacingRegex(in: css, regex: Self.closingStyleTagRegex, with: " ")
+        if css == prev {
+          break
+        }
       }
+      css = css.replacingOccurrences(of: "<", with: "")
     }
-    css = css.replacingOccurrences(of: "<", with: "")
 
     return (css.trimmingCharacters(in: .whitespacesAndNewlines), hasDarkMedia)
   }
@@ -572,18 +577,24 @@ public struct HTMLSanitizer: Sendable {
     var css = normalizeCSS(rawStyle)
     css = stripDangerousCSSProperties(css)
 
-    let hiddenOrTiny =
-      policy == .smartTrackersAndPixels && containsHiddenOrTinyCSS(css.lowercased())
-    css = sanitizeCSSURLs(css, policy: policy, isRuleHiddenOrTiny: hiddenOrTiny)
-
-    for _ in 0..<8 {
-      let prev = css
-      css = replacingRegex(in: css, regex: Self.closingStyleTagRegex, with: " ")
-      if css == prev {
-        break
-      }
+    if css.localizedCaseInsensitiveContains("url")
+      || css.localizedCaseInsensitiveContains("image-set")
+    {
+      let hiddenOrTiny =
+        policy == .smartTrackersAndPixels && containsHiddenOrTinyCSS(css.lowercased())
+      css = sanitizeCSSURLs(css, policy: policy, isRuleHiddenOrTiny: hiddenOrTiny)
     }
-    css = css.replacingOccurrences(of: "<", with: "")
+
+    if css.contains("<") {
+      for _ in 0..<8 {
+        let prev = css
+        css = replacingRegex(in: css, regex: Self.closingStyleTagRegex, with: " ")
+        if css == prev {
+          break
+        }
+      }
+      css = css.replacingOccurrences(of: "<", with: "")
+    }
 
     return css.trimmingCharacters(in: .whitespacesAndNewlines)
   }
@@ -779,7 +790,9 @@ public struct HTMLSanitizer: Sendable {
 
   private static func stripHiddenRuleCSSImages(_ css: String) -> String {
     // Quote-aware scanner extracting innermost declaration blocks so CSS string literals
-    // containing '}' (e.g. content: "}") cannot prematurely close a rule block.
+    // containing '}' (e.g. content: "}") cannot prematurely close a rule block, unescaped
+    // newlines terminate bad-string tokens per CSS Syntax Level 3, and unclosed blocks at
+    // EOF are auto-closed just as WebKit parses them.
     var blockRanges: [Range<String.Index>] = []
     var braceStack: [(bodyStart: String.Index, hasNestedBlock: Bool)] = []
     var activeQuote: Character?
@@ -788,7 +801,7 @@ public struct HTMLSanitizer: Sendable {
     while idx < css.endIndex {
       let ch = css[idx]
       if let quote = activeQuote {
-        if ch == quote {
+        if ch == quote || ch == "\n" || ch == "\r" || ch == "\u{000C}" {
           activeQuote = nil
         }
       } else {
@@ -806,6 +819,12 @@ public struct HTMLSanitizer: Sendable {
         }
       }
       idx = css.index(after: idx)
+    }
+
+    while let frame = braceStack.popLast() {
+      if !frame.hasNestedBlock {
+        blockRanges.append(frame.bodyStart..<css.endIndex)
+      }
     }
 
     guard !blockRanges.isEmpty else { return css }
