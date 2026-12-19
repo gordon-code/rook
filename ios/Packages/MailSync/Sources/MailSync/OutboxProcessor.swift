@@ -65,6 +65,7 @@ public actor OutboxProcessor {
 
   private var accountTasks: [UUID: Task<Void, Never>] = [:]
   private var backoffSleepTasks: [UUID: Task<Void, Error>] = [:]
+  private var needsReschedule: Set<UUID> = []
   private var pausedAccounts: Set<UUID> = []
   private var lockedDraftIds: Set<UUID> = []
   private var draftWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
@@ -271,7 +272,12 @@ public actor OutboxProcessor {
         updatedAt: currentNow
       )
       try OutboxStore.enqueue(mutation, in: db)
+      try MailDatabase.deleteDraft(localDraftId: localDraftId, in: db)
     }
+    try? bodyDiskStore.deleteDraftAttachments(
+      accountId: accountId,
+      localDraftId: localDraftId
+    )
     scheduleProcessing(for: accountId)
   }
 
@@ -279,35 +285,105 @@ public actor OutboxProcessor {
     accountId: UUID,
     localDraftId: UUID
   ) async throws -> Bool {
-    let currentNow = now()
-    return try await database.writer.write { db in
-      let pending = try OutboxStore.fetchPending(
-        accountId: accountId,
-        targetType: .draft,
-        targetId: localDraftId.uuidString,
-        in: db
-      )
-      let inFlight = pending.contains { $0.op == .sendDraft && $0.state == .inFlight }
-      if inFlight {
-        return false
+    try await withDraftLock(localDraftId: localDraftId) {
+      let currentNow = self.now()
+      return try await self.database.writer.write { db in
+        let pending = try OutboxStore.fetchPending(
+          accountId: accountId,
+          targetType: .draft,
+          targetId: localDraftId.uuidString,
+          in: db
+        )
+        let inFlight = pending.contains { $0.op == .sendDraft && $0.state == .inFlight }
+        if inFlight {
+          return false
+        }
+        try db.execute(
+          sql: """
+            DELETE FROM pending_mutations
+            WHERE accountId = ? AND targetType = 'draft' AND targetId = ? AND op = 'send_draft'
+              AND state IN ('queued', 'failed')
+            """,
+          arguments: [accountId.uuidString, localDraftId.uuidString]
+        )
+        if var draft = try MailDatabase.fetchDraft(localDraftId: localDraftId, in: db),
+          draft.sendState == .queuedToSend
+        {
+          draft.sendState = .editing
+          draft.updatedAt = currentNow
+          try MailDatabase.upsertDraft(draft, in: db)
+        }
+        return true
       }
+    }
+  }
+
+  public func pauseForInvalidGrant(accountId: UUID) {
+    pausedAccounts.insert(accountId)
+    backoffSleepTasks[accountId]?.cancel()
+    backoffSleepTasks.removeValue(forKey: accountId)
+    logger.notice("Paused outbox for account \(accountId.uuidString) due to invalidGrant")
+  }
+
+  public func quiesceForBackground() {
+    networkTask?.cancel()
+    networkTask = nil
+    for task in backoffSleepTasks.values {
+      task.cancel()
+    }
+    backoffSleepTasks.removeAll()
+    for task in accountTasks.values {
+      task.cancel()
+    }
+    accountTasks.removeAll()
+    needsReschedule.removeAll()
+  }
+
+  public func resumeFromForeground() async {
+    let recoveryNow = now()
+    try? await database.writer.write { db in
       try db.execute(
         sql: """
-          DELETE FROM pending_mutations
-          WHERE accountId = ? AND targetType = 'draft' AND targetId = ? AND op = 'send_draft'
-            AND state IN ('queued', 'failed')
+          UPDATE pending_mutations
+          SET state = 'queued', nextAttemptAt = NULL, updatedAt = ?
+          WHERE state = 'in_flight'
           """,
-        arguments: [accountId.uuidString, localDraftId.uuidString]
+        arguments: [recoveryNow.timeIntervalSince1970]
       )
-      if var draft = try MailDatabase.fetchDraft(localDraftId: localDraftId, in: db),
-        draft.sendState == .queuedToSend
-      {
-        draft.sendState = .editing
-        draft.updatedAt = currentNow
-        try MailDatabase.upsertDraft(draft, in: db)
-      }
-      return true
+      try db.execute(
+        sql: """
+          UPDATE drafts
+          SET sendState = ?, updatedAt = ?
+          WHERE sendState = ?
+          """,
+        arguments: [
+          DraftSendState.queuedToSend.rawValue,
+          recoveryNow.timeIntervalSince1970,
+          DraftSendState.sending.rawValue,
+        ]
+      )
     }
+    if networkTask == nil {
+      let updates = networkMonitor.connectivityUpdates
+      networkTask = Task { [weak self] in
+        for await connected in updates {
+          if Task.isCancelled { break }
+          if connected {
+            await self?.wakeAllPendingAccounts()
+          }
+        }
+      }
+    }
+    await wakeAllPendingAccounts()
+  }
+
+  public func cancelAllWork(for accountId: UUID) {
+    pausedAccounts.insert(accountId)
+    needsReschedule.remove(accountId)
+    backoffSleepTasks[accountId]?.cancel()
+    backoffSleepTasks.removeValue(forKey: accountId)
+    accountTasks[accountId]?.cancel()
+    accountTasks.removeValue(forKey: accountId)
   }
 
   public func resumeAfterReauth(accountId: UUID) async {
@@ -402,7 +478,10 @@ public actor OutboxProcessor {
 
   private func scheduleProcessing(for accountId: UUID) {
     guard !pausedAccounts.contains(accountId) else { return }
+    backoffSleepTasks[accountId]?.cancel()
+    backoffSleepTasks.removeValue(forKey: accountId)
     if accountTasks[accountId] != nil {
+      needsReschedule.insert(accountId)
       return
     }
     let task = Task { [weak self] in
@@ -415,11 +494,15 @@ public actor OutboxProcessor {
   private func runQueueLoop(accountId: UUID) async {
     defer {
       accountTasks.removeValue(forKey: accountId)
+      if !Task.isCancelled && needsReschedule.remove(accountId) != nil {
+        scheduleProcessing(for: accountId)
+      }
     }
 
     var processedAny = false
 
     while !Task.isCancelled {
+      needsReschedule.remove(accountId)
       if pausedAccounts.contains(accountId) {
         return
       }
@@ -490,7 +573,12 @@ public actor OutboxProcessor {
           continue
         } else {
           if processedAny {
+            processedAny = false
             await onOutboxDrained?(accountId)
+            continue
+          }
+          if needsReschedule.contains(accountId) {
+            continue
           }
           return
         }
@@ -668,6 +756,17 @@ public actor OutboxProcessor {
     }
   }
 
+  nonisolated private func resolveDraftAttachmentPaths(_ draft: Draft) -> Draft {
+    var resolved = draft
+    resolved.attachmentFilePaths = draft.attachmentFilePaths.map { path in
+      if path.hasPrefix("/") {
+        return path
+      }
+      return (try? bodyDiskStore.resolvedURL(forRelativePath: path).path) ?? path
+    }
+    return resolved
+  }
+
   private func executeDraftMutation(
     account: Account,
     provider: any MailProvider,
@@ -682,29 +781,47 @@ public actor OutboxProcessor {
 
     try? await withDraftLock(localDraftId: localDraftId) {
       let startNow = self.now()
-      try await self.database.writer.write { db in
-        try OutboxStore.markInFlight(ids: [mutation.id], now: startNow, in: db)
+      let claimResult: (claimed: Bool, draft: Draft?) = try await self.database.writer.write {
+        db in
+        try db.execute(
+          sql: """
+            UPDATE pending_mutations
+            SET state = 'in_flight', updatedAt = ?
+            WHERE id = ? AND state IN ('queued', 'failed')
+            """,
+          arguments: [startNow.timeIntervalSince1970, mutation.id.uuidString]
+        )
+        guard db.changesCount == 1 else {
+          return (false, nil)
+        }
+
+        switch mutation.op {
+        case .sendDraft:
+          guard var draft = try MailDatabase.fetchDraft(localDraftId: localDraftId, in: db),
+            draft.sendState == .queuedToSend
+          else {
+            try OutboxStore.markRecentlyConfirmed(ids: [mutation.id], now: startNow, in: db)
+            return (false, nil)
+          }
+          draft.sendState = .sending
+          draft.updatedAt = startNow
+          try MailDatabase.upsertDraft(draft, in: db)
+          return (true, draft)
+
+        case .deleteDraft:
+          return (true, nil)
+
+        default:
+          try OutboxStore.markRecentlyConfirmed(ids: [mutation.id], now: startNow, in: db)
+          return (false, nil)
+        }
       }
+
+      guard claimResult.claimed else { return }
 
       switch mutation.op {
       case .sendDraft:
-        guard
-          var draft = try await self.database.writer.read({ db in
-            try MailDatabase.fetchDraft(localDraftId: localDraftId, in: db)
-          })
-        else {
-          try await self.database.writer.write { db in
-            try OutboxStore.markRecentlyConfirmed(ids: [mutation.id], now: self.now(), in: db)
-          }
-          return
-        }
-
-        draft.sendState = .sending
-        draft.updatedAt = self.now()
-        let sendingDraft = draft
-        try await self.database.writer.write { db in
-          try MailDatabase.upsertDraft(sendingDraft, in: db)
-        }
+        guard var draft = claimResult.draft else { return }
 
         do {
           // Checkpoint serverDraftId and synced draftVersion to GRDB immediately after
@@ -715,7 +832,8 @@ public actor OutboxProcessor {
             && (draft.serverDraftId == nil
               || mutation.payloadJson != "synced_v\(draft.draftVersion)")
           if draft.serverDraftId == nil || needsGraphSave {
-            let saved = try await provider.saveDraft(account: account, draft: draft)
+            let resolvedForSave = self.resolveDraftAttachmentPaths(draft)
+            let saved = try await provider.saveDraft(account: account, draft: resolvedForSave)
             draft.serverDraftId = saved.serverDraftId
             draft.draftVersion = max(draft.draftVersion, saved.draftVersion)
             draft.updatedAt = saved.updatedAt
@@ -730,7 +848,8 @@ public actor OutboxProcessor {
             }
           }
 
-          _ = try await provider.sendMessage(account: account, draft: draft)
+          let resolvedForSend = self.resolveDraftAttachmentPaths(draft)
+          _ = try await provider.sendMessage(account: account, draft: resolvedForSend)
 
           try await self.database.writer.write { db in
             try MailDatabase.deleteDraft(localDraftId: localDraftId, in: db)
@@ -760,9 +879,10 @@ public actor OutboxProcessor {
         let draft = try await self.database.writer.read { db in
           try MailDatabase.fetchDraft(localDraftId: localDraftId, in: db)
         }
+        let serverDraftId = mutation.payloadJson ?? draft?.serverDraftId
 
         do {
-          if let serverDraftId = draft?.serverDraftId {
+          if let serverDraftId, !serverDraftId.isEmpty {
             try await provider.deleteDraft(account: account, serverDraftId: serverDraftId)
           }
           try await self.database.writer.write { db in
@@ -788,9 +908,7 @@ public actor OutboxProcessor {
         }
 
       default:
-        try await self.database.writer.write { db in
-          try OutboxStore.markRecentlyConfirmed(ids: [mutation.id], now: self.now(), in: db)
-        }
+        break
       }
     }
   }

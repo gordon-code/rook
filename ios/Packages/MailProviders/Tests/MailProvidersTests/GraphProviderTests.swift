@@ -783,8 +783,78 @@ final class GraphProviderTests: XCTestCase {
       result.failed.contains(BatchMutationFailure(messageId: "msg-21", error: .serverError(503)))
     )
     XCTAssertTrue(
-      result.failed.contains(BatchMutationFailure(messageId: "msg-22", error: .serverError(503)))
+      result.failed.contains(
+        BatchMutationFailure(messageId: "msg-22", error: .serverError(503))
+      )
     )
+  }
+
+  func testUploadChunkSizeAlignmentInboxScopedSearchAndNonInboxInitialPageCap() async throws {
+    // 1. uploadChunkSize must be an exact multiple of 320 KiB
+    XCTAssertEqual(GraphProvider.uploadChunkSize % (320 * 1024), 0)
+
+    let (provider, account) = try makeGraphProvider()
+    let seenPaths = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let sentDeltaPages = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+    GraphMockURLProtocol.setHandler { request in
+      let url = request.url!
+      seenPaths.withLock { $0.append(url.path) }
+
+      if url.path == "/v1.0/me/mailFolders/inbox/messages" {
+        return (200, [:], Data(#"{"value":[]}"#.utf8))
+      }
+      if url.path == "/v1.0/me/mailFolders/delta" {
+        let json = """
+          {
+            "value": [
+              {"id": "folder-inbox", "displayName": "Inbox", "unreadItemCount": 0},
+              {"id": "folder-sent", "displayName": "Sent Items", "unreadItemCount": 0}
+            ]
+          }
+          """
+        return (200, [:], Data(json.utf8))
+      }
+      if url.path == "/v1.0/me/mailFolders/folder-sent/messages/delta" {
+        let page = sentDeltaPages.withLock { count -> Int in
+          count += 1
+          return count
+        }
+        let json = """
+          {
+            "value": [],
+            "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders/folder-sent/messages/delta?$skiptoken=sent-\(page + 1)"
+          }
+          """
+        return (200, [:], Data(json.utf8))
+      }
+      if url.path.hasSuffix("/messages/delta") {
+        let json = """
+          {
+            "value": [],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=done"
+          }
+          """
+        return (200, [:], Data(json.utf8))
+      }
+      return (404, [:], Data())
+    }
+
+    // 2. includeArchiveAndTrash == false queries /v1.0/me/mailFolders/inbox/messages
+    _ = try await provider.searchMessages(
+      account: account,
+      query: "quarterly",
+      includeArchiveAndTrash: false
+    )
+    XCTAssertTrue(seenPaths.withLock { $0 }.contains("/v1.0/me/mailFolders/inbox/messages"))
+
+    // 3. Initial sync caps non-inbox folder delta pages at 2 and preserves nextLink cursor
+    let initial = try await provider.fetchInitialSync(account: account)
+    XCTAssertEqual(sentDeltaPages.withLock { $0 }, 2)
+    let sentCursor = try XCTUnwrap(
+      initial.cursors.first { $0.scope == "graph_delta_sentitems" }
+    )
+    XCTAssertTrue(sentCursor.cursor.contains("skiptoken=sent-3"))
   }
 
   // MARK: - Helpers

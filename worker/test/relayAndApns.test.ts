@@ -360,6 +360,70 @@ describe("UserRelayDO badge aggregation, single-alarm multiplexing & teardown", 
       .all();
     expect(remainingRoutes.results).toHaveLength(0);
   });
+
+  it("does not clear a concurrently rotated apns_token when an in-flight push receives a stale 410", async () => {
+    const deviceId = `dev-rotate-${crypto.randomUUID()}`;
+    const stub = typedEnv.USER_RELAY_DO.get(
+      typedEnv.USER_RELAY_DO.idFromName(deviceId),
+    );
+    const oldToken = "a".repeat(64);
+    const newToken = "b".repeat(64);
+
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(deviceId);
+
+      let releaseStalePush!: () => void;
+      let signalPushStarted!: () => void;
+      const pushStarted = new Promise<void>((resolve) => {
+        signalPushStarted = resolve;
+      });
+      const pushGate = new Promise<void>((resolve) => {
+        releaseStalePush = resolve;
+      });
+
+      const pushedTokens: string[] = [];
+      instance.setApnsClientForTest({
+        async sendBadgePush(params: ApnsPushParams) {
+          pushedTokens.push(params.apnsToken);
+          if (params.apnsToken === oldToken) {
+            signalPushStarted();
+            await pushGate;
+            return { status: "invalid_token", reason: "Unregistered" };
+          }
+          return { status: "ok" };
+        },
+      });
+
+      // Set initial token before seeding account so setApnsToken does not push yet
+      await instance.setApnsToken(oldToken);
+      instance.seedAccountForTest({
+        accountId: "acct-rot",
+        provider: "gmail",
+        providerSubject: "sub-rot",
+        lookupKey: "lk-rot",
+        encRefreshToken: "enc-rot",
+        keyVersion: 1,
+        unreadCount: 3,
+        status: "active",
+      });
+
+      // Start in-flight push with oldToken
+      const inFlightPush = instance.pushBadgeIfNeeded({ reason: "force" });
+      await pushStarted;
+
+      // Concurrently rotate apns_token to newToken while oldToken push is still in-flight
+      await instance.setApnsToken(newToken);
+
+      // Release stale 410 response for oldToken
+      releaseStalePush();
+      await inFlightPush;
+
+      const state = instance.getDeviceState();
+      expect(state.apns_token).toBe(newToken);
+      expect(state.apns_token_cleared_at).toBeNull();
+      expect(pushedTokens).toEqual([oldToken]);
+    });
+  });
 });
 
 describe("Worker HTTP routes (AASA, OAuth hygiene, rate limiting, /v1/devices/me/apns-token)", () => {

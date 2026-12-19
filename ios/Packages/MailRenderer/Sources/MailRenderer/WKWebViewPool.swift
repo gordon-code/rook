@@ -240,12 +240,19 @@ public final class PooledWebView: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     let effectivePolicy: RemoteImagePolicy = allowRemoteImagesOverride ? .loadAll : policy
-    let sanitized = sanitizer.sanitize(
-      rawHTML,
-      policy: policy,
-      messageNonce: normalizedNonce,
-      allowRemoteImagesOverride: allowRemoteImagesOverride
-    )
+    let sanitizer = self.sanitizer
+    let sanitized = await Task.detached(priority: .userInitiated) {
+      sanitizer.sanitize(
+        rawHTML,
+        policy: policy,
+        messageNonce: normalizedNonce,
+        allowRemoteImagesOverride: allowRemoteImagesOverride
+      )
+    }.value
+
+    guard !Task.isCancelled, generation == loadGeneration else {
+      return sanitized
+    }
     currentSanitized = sanitized
 
     webView.overrideUserInterfaceStyle = isForcedLight ? .light : .unspecified
@@ -497,12 +504,21 @@ private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
   }
 }
 
+private final class WeakPooledWebViewBox {
+  weak var value: PooledWebView?
+
+  init(_ value: PooledWebView) {
+    self.value = value
+  }
+}
+
 @MainActor
 public final class WKWebViewPool {
   public static let shared = WKWebViewPool()
 
   public let maxIdleCount: Int
   private var idlePool: [PooledWebView] = []
+  private var checkedOutBoxes: [ObjectIdentifier: WeakPooledWebViewBox] = [:]
   private var checkedOutCount = 0
 
   public init(maxIdleCount: Int = 3) {
@@ -525,16 +541,23 @@ public final class WKWebViewPool {
   }
 
   public func checkout() async -> PooledWebView {
-    checkedOutCount += 1
+    let instance: PooledWebView
     if let reused = idlePool.popLast() {
-      await reused.resetForPool()
-      return reused
+      instance = reused
+    } else {
+      instance = PooledWebView()
     }
-    return PooledWebView()
+    checkedOutBoxes[ObjectIdentifier(instance)] = WeakPooledWebViewBox(instance)
+    checkedOutCount += 1
+    return instance
   }
 
   public func returnWebView(_ pooled: PooledWebView) async {
     guard !idlePool.contains(where: { $0 === pooled }) else {
+      return
+    }
+    let id = ObjectIdentifier(pooled)
+    guard checkedOutBoxes.removeValue(forKey: id) != nil else {
       return
     }
     checkedOutCount = max(0, checkedOutCount - 1)
@@ -545,11 +568,26 @@ public final class WKWebViewPool {
   }
 
   public func clearAll() async {
-    for pooled in idlePool {
+    let idleToReset = idlePool
+    idlePool.removeAll()
+
+    var activeToReset: [PooledWebView] = []
+    for (id, box) in checkedOutBoxes {
+      if let instance = box.value {
+        activeToReset.append(instance)
+      } else {
+        checkedOutBoxes.removeValue(forKey: id)
+        checkedOutCount = max(0, checkedOutCount - 1)
+      }
+    }
+
+    for pooled in idleToReset {
       await pooled.resetForPool()
     }
-    idlePool.removeAll()
-    checkedOutCount = 0
+    for pooled in activeToReset {
+      await pooled.resetForPool()
+    }
+
     let dataStore = WKWebsiteDataStore.default()
     let types = WKWebsiteDataStore.allWebsiteDataTypes()
     await dataStore.removeData(ofTypes: types, modifiedSince: .distantPast)

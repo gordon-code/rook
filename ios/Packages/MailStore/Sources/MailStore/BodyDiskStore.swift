@@ -68,11 +68,20 @@ public struct BodyDiskStore: Sendable {
   public func writeDraftAttachment(
     accountId: UUID,
     localDraftId: UUID,
-    data: Data
+    data: Data,
+    fileExtension: String = "bin",
+    originalFilename: String? = nil
   ) throws -> String {
     let accountSegment = try validateSegment(accountId.uuidString)
     let draftSegment = try validateSegment(localDraftId.uuidString)
-    let filename = "\(UUID().uuidString).bin"
+    let filename: String
+    if let originalFilename {
+      let sanitized = Self.sanitizeAttachmentFilename(originalFilename)
+      filename = try validateSegment("\(UUID().uuidString)__\(sanitized)")
+    } else {
+      let sanitizedExt = Self.sanitizeFileExtension(fileExtension)
+      filename = try validateSegment("\(UUID().uuidString).\(sanitizedExt)")
+    }
 
     let draftDir =
       rootURL
@@ -86,6 +95,19 @@ public struct BodyDiskStore: Sendable {
     try writeProtectedFile(data, to: fileURL)
 
     return "\(accountSegment)/drafts/\(draftSegment)/\(filename)"
+  }
+
+  public static func displayFilename(forRelativePath relativePath: String) -> String {
+    let lastComponent = (relativePath as NSString).lastPathComponent
+    guard let range = lastComponent.range(of: "__") else {
+      return lastComponent
+    }
+    let prefix = String(lastComponent[..<range.lowerBound])
+    let suffix = String(lastComponent[range.upperBound...])
+    if UUID(uuidString: prefix) != nil, !suffix.isEmpty {
+      return suffix
+    }
+    return lastComponent
   }
 
   public func readFile(atRelativePath relativePath: String) throws -> Data {
@@ -128,7 +150,7 @@ public struct BodyDiskStore: Sendable {
 
   // MARK: - Path Validation & File Protection
 
-  private func resolvedURL(forRelativePath relativePath: String) throws -> URL {
+  public func resolvedURL(forRelativePath relativePath: String) throws -> URL {
     let segments =
       relativePath
       .split(separator: "/", omittingEmptySubsequences: false)
@@ -144,6 +166,45 @@ public struct BodyDiskStore: Sendable {
     }
     try verifyInsideRoot(current)
     return current
+  }
+
+  private static func sanitizeAttachmentFilename(_ raw: String) -> String {
+    var scalars = String.UnicodeScalarView()
+    for scalar in raw.unicodeScalars {
+      if scalar.value < 0x20 || scalar.value == 0x7F {
+        continue
+      }
+      if scalar == "/" || scalar == "\\" || scalar == "\0" {
+        continue
+      }
+      scalars.append(scalar)
+    }
+    var cleaned = String(scalars)
+      .replacingOccurrences(of: "..", with: "")
+      .replacingOccurrences(of: "%2f", with: "", options: .caseInsensitive)
+      .replacingOccurrences(of: "%5c", with: "", options: .caseInsensitive)
+      .replacingOccurrences(of: "%00", with: "", options: .caseInsensitive)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleaned.isEmpty || cleaned == "." {
+      cleaned = "attachment"
+    }
+    return cleaned
+  }
+
+  private static func sanitizeFileExtension(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
+    var scalars = String.UnicodeScalarView()
+    for scalar in trimmed.unicodeScalars {
+      let isAlphaNum =
+        (scalar.value >= 0x30 && scalar.value <= 0x39)
+        || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+        || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+      if isAlphaNum {
+        scalars.append(scalar)
+      }
+    }
+    let result = String(scalars)
+    return result.isEmpty ? "bin" : result
   }
 
   private func validateSegment(_ segment: String) throws -> String {

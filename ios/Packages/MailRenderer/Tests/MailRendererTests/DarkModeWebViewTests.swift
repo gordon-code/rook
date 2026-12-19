@@ -1,14 +1,13 @@
 import Foundation
 import MailCore
-import Testing
 import UIKit
 import WebKit
+import XCTest
 
 @testable import MailRenderer
 
-@Suite("DarkMode & WKWebViewPool Offscreen Integration Tests")
 @MainActor
-struct DarkModeWebViewTests {
+final class DarkModeWebViewTests: XCTestCase {
   private func makeHostWindow(
     containing webView: WKWebView,
     userInterfaceStyle: UIUserInterfaceStyle = .dark
@@ -48,13 +47,27 @@ struct DarkModeWebViewTests {
         )
       }
     }
-    try? await Task.sleep(for: .milliseconds(100))
     return sanitizedResult
       ?? SanitizedHTML(html: "", blockedImageCount: 0, hasNativeDarkMode: false)
   }
 
   private func evalDefaultClient(_ webView: WKWebView, _ script: String) async throws -> Any? {
     try await webView.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient)
+  }
+
+  private func waitUntil(
+    timeout: Duration = .seconds(2),
+    pollInterval: Duration = .milliseconds(10),
+    condition: () async throws -> Bool
+  ) async throws -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+      if try await condition() {
+        return true
+      }
+      try await Task.sleep(for: pollInterval)
+    }
+    return try await condition()
   }
 
   private static func contrastRatio(rgb1: [Double], rgb2: [Double]) -> Double {
@@ -72,10 +85,7 @@ struct DarkModeWebViewTests {
     return (lighter + 0.05) / (darker + 0.05)
   }
 
-  @Test(
-    "Tier 1 dark mode remaps inline light styles and bgcolor to WCAG AA >= 4.5:1 and restores on Light Mode toggle"
-  )
-  func tier1DarkModeContrastAndToggle() async throws {
+  func testTier1DarkModeContrastAndToggle() async throws {
     let pool = WKWebViewPool(maxIdleCount: 2)
     let pooled = await pool.checkout()
     let window = makeHostWindow(containing: pooled.webView)
@@ -88,6 +98,16 @@ struct DarkModeWebViewTests {
       """
 
     _ = await loadAndWait(pooled, rawHTML: rawHTML, policy: .blockAll, messageNonce: "t1")
+
+    let darkReady = try await waitUntil {
+      let flag =
+        try await self.evalDefaultClient(
+          pooled.webView,
+          "document.documentElement.classList.contains('data-mail-dark');"
+        ) as? Bool
+      return flag == true
+    }
+    XCTAssertTrue(darkReady)
 
     let darkResult =
       try await evalDefaultClient(
@@ -105,17 +125,26 @@ struct DarkModeWebViewTests {
     let darkBg = (darkResult?[1] as? String) ?? ""
     let hasDarkClass = (darkResult?[2] as? Bool) ?? false
 
-    #expect(hasDarkClass == true)
+    XCTAssertTrue(hasDarkClass)
     let textRGB = Self.parseRGBString(darkText)
     let bgRGB = Self.parseRGBString(darkBg)
-    #expect(textRGB != nil && bgRGB != nil)
+    XCTAssertNotNil(textRGB)
+    XCTAssertNotNil(bgRGB)
     if let textRGB, let bgRGB {
-      #expect(Self.contrastRatio(rgb1: textRGB, rgb2: bgRGB) >= 4.5)
+      XCTAssertGreaterThanOrEqual(Self.contrastRatio(rgb1: textRGB, rgb2: bgRGB), 4.5)
     }
 
     // Toggle Light Mode instantaneously without reload
     pooled.setForcedLightMode(true)
-    try? await Task.sleep(for: .milliseconds(30))
+    let lightRestored = try await waitUntil {
+      let flag =
+        try await self.evalDefaultClient(
+          pooled.webView,
+          "document.documentElement.classList.contains('data-mail-dark');"
+        ) as? Bool
+      return flag == false
+    }
+    XCTAssertTrue(lightRestored)
 
     let lightResult =
       try await evalDefaultClient(
@@ -133,17 +162,14 @@ struct DarkModeWebViewTests {
     let restoredBg = (lightResult?[1] as? String) ?? ""
     let stillHasDarkClass = (lightResult?[2] as? Bool) ?? true
 
-    #expect(stillHasDarkClass == false)
-    #expect(restoredText.contains("0, 0, 0"))
-    #expect(restoredBg.contains("255, 255, 255"))
+    XCTAssertFalse(stillHasDarkClass)
+    XCTAssertTrue(restoredText.contains("0, 0, 0"))
+    XCTAssertTrue(restoredBg.contains("255, 255, 255"))
 
     await pool.returnWebView(pooled)
   }
 
-  @Test(
-    "Tier 0 preserves native @media (prefers-color-scheme: dark) emails and toggles overrideUserInterfaceStyle"
-  )
-  func tier0NativeDarkModeAndLightToggle() async throws {
+  func testTier0NativeDarkModeAndLightToggle() async throws {
     let pool = WKWebViewPool(maxIdleCount: 2)
     let pooled = await pool.checkout()
     let window = makeHostWindow(containing: pooled.webView)
@@ -168,34 +194,32 @@ struct DarkModeWebViewTests {
       messageNonce: "t0"
     )
 
-    #expect(sanitized.hasNativeDarkMode == true)
+    XCTAssertTrue(sanitized.hasNativeDarkMode)
     let jsNativeFlag =
       try await evalDefaultClient(pooled.webView, "window.__rookHasNativeDarkMode;") as? Bool
-    #expect(jsNativeFlag == true)
+    XCTAssertEqual(jsNativeFlag, true)
     let hasForcedClass =
       try await evalDefaultClient(
         pooled.webView,
         "document.documentElement.classList.contains('data-mail-dark');"
       ) as? Bool
-    #expect(hasForcedClass == false)
+    XCTAssertEqual(hasForcedClass, false)
 
     pooled.setForcedLightMode(true)
-    #expect(pooled.webView.overrideUserInterfaceStyle == .light)
+    XCTAssertEqual(pooled.webView.overrideUserInterfaceStyle, .light)
 
     pooled.setForcedLightMode(false)
-    #expect(pooled.webView.overrideUserInterfaceStyle == .unspecified)
+    XCTAssertEqual(pooled.webView.overrideUserInterfaceStyle, .unspecified)
 
     await pool.returnWebView(pooled)
   }
 
-  @Test("Leaves <img> filters untouched, scales 600px tables, and blocks <script> execution")
-  func imageFiltersTableScalingAndScriptBlocking() async throws {
+  func testImageFiltersTableScalingAndScriptBlocking() async throws {
     let pool = WKWebViewPool(maxIdleCount: 2)
     let pooled = await pool.checkout()
     let window = makeHostWindow(containing: pooled.webView)
     defer { window.isHidden = true }
 
-    // 1x1 transparent PNG
     let pngData = Data(
       base64Encoded:
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
@@ -215,37 +239,33 @@ struct DarkModeWebViewTests {
       inlineAttachments: ["dot1": pngData]
     )
 
-    // Wait briefly for CID image decode + layout measure
-    try? await Task.sleep(for: .milliseconds(100))
+    let checkScript = """
+      (function() {
+        var img = document.getElementById('pic');
+        var imgFilter = window.getComputedStyle(img).filter;
+        var rect = document.getElementById('wide').getBoundingClientRect();
+        var docClientW = document.documentElement.clientWidth;
+        var docScrollW = document.documentElement.scrollWidth;
+        return [
+          window.__pwned === undefined,
+          imgFilter === 'none' || imgFilter === '',
+          img.complete && img.naturalWidth === 1,
+          rect.width <= docClientW + 1,
+          docScrollW <= docClientW + 1
+        ];
+      })();
+      """
 
-    let checks =
-      try await evalDefaultClient(
-        pooled.webView,
-        """
-        (function() {
-          var img = document.getElementById('pic');
-          var imgFilter = window.getComputedStyle(img).filter;
-          var rect = document.getElementById('wide').getBoundingClientRect();
-          var docClientW = document.documentElement.clientWidth;
-          var docScrollW = document.documentElement.scrollWidth;
-          return [
-            window.__pwned === undefined,
-            imgFilter === 'none' || imgFilter === '',
-            img.complete && img.naturalWidth === 1,
-            rect.width <= docClientW + 1,
-            docScrollW <= docClientW + 1
-          ];
-        })();
-        """
-      ) as? [Bool]
-
-    #expect(checks == [true, true, true, true, true])
+    let ready = try await waitUntil {
+      let checks = try await self.evalDefaultClient(pooled.webView, checkScript) as? [Bool]
+      return checks == [true, true, true, true, true]
+    }
+    XCTAssertTrue(ready)
 
     await pool.returnWebView(pooled)
   }
 
-  @Test("WKUIDelegate intercepts target=_blank links and returns nil")
-  func uiDelegateInterceptsCreateWebView() async {
+  func testUIDelegateInterceptsCreateWebView() async {
     let pool = WKWebViewPool(maxIdleCount: 2)
     let pooled = await pool.checkout()
 
@@ -263,27 +283,26 @@ struct DarkModeWebViewTests {
       windowFeatures: WKWindowFeatures()
     )
 
-    #expect(created == nil)
-    #expect(
-      captured
-        == .openExternal(URL(string: "https://xn--pple-43d.com/verify")!, requiresWarning: true)
+    XCTAssertNil(created)
+    XCTAssertEqual(
+      captured,
+      .openExternal(URL(string: "https://xn--pple-43d.com/verify")!, requiresWarning: true)
     )
 
     await pool.returnWebView(pooled)
   }
 
-  @Test("Pool recycle cleans up rule lists/CIDs and allocates overflow beyond 3 instances")
-  func poolOverflowAndRecycleCleanup() async {
+  func testPoolOverflowAndRecycleCleanup() async {
     let pool = WKWebViewPool(maxIdleCount: 3)
     pool.prewarm(count: 2)
-    #expect(pool.idleCount == 2)
+    XCTAssertEqual(pool.idleCount, 2)
 
     var checkedOut: [PooledWebView] = []
     for _ in 0..<5 {
       checkedOut.append(await pool.checkout())
     }
-    #expect(pool.activeCount == 5)
-    #expect(pool.idleCount == 0)
+    XCTAssertEqual(pool.activeCount, 5)
+    XCTAssertEqual(pool.idleCount, 0)
 
     let pngData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
     let first = checkedOut[0]
@@ -296,21 +315,20 @@ struct DarkModeWebViewTests {
       allowRemoteImagesOverride: true
     )
 
-    // Return all 5; pool caps idle at 3 and evicts overflow
     for item in checkedOut {
       await pool.returnWebView(item)
     }
-    #expect(pool.activeCount == 0)
-    #expect(pool.idleCount == 3)
-    #expect(first.webView.overrideUserInterfaceStyle == .unspecified)
-    #expect(
-      first.cidHandler.resolve(url: URL(string: "mail-cid://msg-a/a")!) == .failure(.notFound)
+    XCTAssertEqual(pool.activeCount, 0)
+    XCTAssertEqual(pool.idleCount, 3)
+    XCTAssertEqual(first.webView.overrideUserInterfaceStyle, .unspecified)
+    XCTAssertEqual(
+      first.cidHandler.resolve(url: URL(string: "mail-cid://msg-a/a")!),
+      .failure(.notFound)
     )
-    #expect(first.activeContentRuleListIdentifier == nil)
+    XCTAssertNil(first.activeContentRuleListIdentifier)
   }
 
-  @Test("Tier 1 dark mode respects Light Mode and preserves elements with CSS background-image")
-  func tier1RespectsLightModeAndPreservesBackgroundImage() async throws {
+  func testTier1RespectsLightModeAndPreservesBackgroundImage() async throws {
     let pool = WKWebViewPool(maxIdleCount: 2)
 
     // 1. Light Mode: Tier 1 must NOT invert colors
@@ -331,13 +349,13 @@ struct DarkModeWebViewTests {
         lightPooled.webView,
         "document.documentElement.classList.contains('data-mail-dark');"
       ) as? Bool
-    #expect(lightHasDarkClass == false)
+    XCTAssertEqual(lightHasDarkClass, false)
     let lightBoxBg =
       try await evalDefaultClient(
         lightPooled.webView,
         "window.getComputedStyle(document.getElementById('box')).backgroundColor;"
       ) as? String
-    #expect(lightBoxBg?.contains("255, 255, 255") == true)
+    XCTAssertEqual(lightBoxBg?.contains("255, 255, 255"), true)
     await pool.returnWebView(lightPooled)
 
     // 2. Dark Mode: Tier 1 activates on #box, but preserves #hero with background-image
@@ -346,6 +364,16 @@ struct DarkModeWebViewTests {
     defer { darkWindow.isHidden = true }
 
     _ = await loadAndWait(darkPooled, rawHTML: rawHTML, policy: .blockAll, messageNonce: "dm1")
+    let darkReady = try await waitUntil {
+      let flag =
+        try await self.evalDefaultClient(
+          darkPooled.webView,
+          "document.documentElement.classList.contains('data-mail-dark');"
+        ) as? Bool
+      return flag == true
+    }
+    XCTAssertTrue(darkReady)
+
     let darkChecks =
       try await evalDefaultClient(
         darkPooled.webView,
@@ -364,30 +392,72 @@ struct DarkModeWebViewTests {
         """
       ) as? [Any]
 
-    #expect((darkChecks?[0] as? Bool) == true)
-    #expect(((darkChecks?[1] as? String) ?? "").contains("28, 28, 30"))
-    #expect(((darkChecks?[2] as? String) ?? "").contains("17, 17, 17"))
-    #expect(((darkChecks?[3] as? String) ?? "").contains("238, 238, 238"))
+    XCTAssertEqual(darkChecks?[0] as? Bool, true)
+    XCTAssertTrue(((darkChecks?[1] as? String) ?? "").contains("28, 28, 30"))
+    XCTAssertTrue(((darkChecks?[2] as? String) ?? "").contains("17, 17, 17"))
+    XCTAssertTrue(((darkChecks?[3] as? String) ?? "").contains("238, 238, 238"))
 
     await pool.returnWebView(darkPooled)
   }
 
-  @Test("WKWebViewPool.returnWebView deduplicates double-returns")
-  func poolDeduplicatesDoubleReturn() async {
+  func testPoolDeduplicatesDoubleReturn() async {
     let pool = WKWebViewPool(maxIdleCount: 3)
     let p1 = await pool.checkout()
     let p2 = await pool.checkout()
-    #expect(pool.activeCount == 2)
-    #expect(pool.idleCount == 0)
+    XCTAssertEqual(pool.activeCount, 2)
+    XCTAssertEqual(pool.idleCount, 0)
 
     await pool.returnWebView(p1)
     await pool.returnWebView(p1)
-    #expect(pool.activeCount == 1)
-    #expect(pool.idleCount == 1)
+    XCTAssertEqual(pool.activeCount, 1)
+    XCTAssertEqual(pool.idleCount, 1)
 
     await pool.returnWebView(p2)
-    #expect(pool.activeCount == 0)
-    #expect(pool.idleCount == 2)
+    XCTAssertEqual(pool.activeCount, 0)
+    XCTAssertEqual(pool.idleCount, 2)
+  }
+
+  func testClearAllRevokesCIDNoncesAndResetsCheckedOutWebViewWithoutCorruptingActiveCount() async {
+    let pool = WKWebViewPool(maxIdleCount: 3)
+    pool.prewarm(count: 1)
+    let idlePeer = await pool.checkout()
+    await pool.returnWebView(idlePeer)
+    XCTAssertEqual(pool.idleCount, 1)
+
+    let active = await pool.checkout()
+    let second = await pool.checkout()
+    XCTAssertEqual(pool.activeCount, 2)
+
+    let pngData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+    _ = await active.load(
+      rawHTML: "<img src='cid:secret'>",
+      policy: .blockAll,
+      messageNonce: "active-nonce",
+      inlineAttachments: ["secret": pngData],
+      isForcedLight: true
+    )
+
+    let preClear = active.cidHandler.resolve(url: URL(string: "mail-cid://active-nonce/secret")!)
+    XCTAssertEqual(try? preClear.get().mimeType, "image/png")
+
+    await pool.clearAll()
+
+    // Active count must remain 2 while checked-out instances are still held by callers
+    XCTAssertEqual(pool.activeCount, 2)
+    XCTAssertEqual(pool.idleCount, 0)
+    // Checked-out instance was reset: CID nonces revoked, style/rules cleared
+    XCTAssertEqual(
+      active.cidHandler.resolve(url: URL(string: "mail-cid://active-nonce/secret")!),
+      .failure(.notFound)
+    )
+    XCTAssertEqual(active.webView.overrideUserInterfaceStyle, .unspecified)
+    XCTAssertNil(active.activeContentRuleListIdentifier)
+
+    // Returning both checked-out instances brings activeCount cleanly back to 0
+    await pool.returnWebView(active)
+    await pool.returnWebView(second)
+    XCTAssertEqual(pool.activeCount, 0)
+    XCTAssertEqual(pool.idleCount, 2)
   }
 
   private static func parseRGBString(_ str: String) -> [Double]? {

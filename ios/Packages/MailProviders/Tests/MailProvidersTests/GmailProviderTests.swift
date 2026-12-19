@@ -206,7 +206,9 @@ final class GmailProviderTests: XCTestCase {
       let path = request.url!.path
       if path == "/gmail/v1/users/me/messages/batchModify" {
         let bodyStr = Self.bodyString(from: request) ?? ""
-        if bodyStr.contains("INBOX") && bodyStr.contains("TRASH") {
+        if bodyStr.contains(#""addLabelIds":["INBOX"]"#)
+          && bodyStr.contains(#""removeLabelIds":["TRASH"]"#)
+        {
           capturedMoveBody.withLock { $0 = bodyStr }
           return (204, [:], Data())
         }
@@ -576,6 +578,134 @@ final class GmailProviderTests: XCTestCase {
       XCTFail("Expected invalidGrant")
     } catch let error as MailError {
       XCTAssertEqual(error, .invalidGrant)
+    }
+  }
+
+  func testArchiveRemovesTrashSearchScopesInbox404ThreadAndMIMEBodyFallbacks() async throws {
+    let (provider, account) = try makeGmailProvider()
+    let archiveBody = OSAllocatedUnfairLock<String?>(initialState: nil)
+    let searchQuery = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    // Windows-1252 smart quote/euro bytes: 0x93 "Hello" 0x94 + 0x80 (€)
+    let cp1252Data = Data([0x93, 0x48, 0x69, 0x94, 0x20, 0x80])
+    let cp1252B64 = cp1252Data.base64URLEncodedString()
+    let inlineImgB64 = Data([0x89, 0x50, 0x4E, 0x47]).base64URLEncodedString()
+
+    GmailMockURLProtocol.setHandler { request in
+      let url = request.url!
+      let path = url.path
+
+      if path == "/gmail/v1/users/me/messages/batchModify" {
+        archiveBody.withLock { $0 = Self.bodyString(from: request) }
+        return (204, [:], Data())
+      }
+      if path == "/gmail/v1/users/me/messages" {
+        searchQuery.withLock { $0 = url.query }
+        return (200, [:], Data(#"{"messages":[]}"#.utf8))
+      }
+      if path == "/gmail/v1/users/me/threads" {
+        return (200, [:], Data(#"{"threads":[{"id":"t-ok"},{"id":"t-404"}]}"#.utf8))
+      }
+      if path == "/gmail/v1/users/me/threads/t-404" {
+        return (404, [:], Data(#"{"error":{"code":404}}"#.utf8))
+      }
+      if path == "/gmail/v1/users/me/threads/t-ok" {
+        let json = """
+          {
+            "id": "t-ok",
+            "messages": [
+              {
+                "id": "m-ok",
+                "threadId": "t-ok",
+                "labelIds": ["INBOX"],
+                "internalDate": "1800000000000",
+                "payload": {
+                  "mimeType": "multipart/mixed",
+                  "headers": [
+                    {"name": "From", "value": "Alice <alice@example.com>"},
+                    {"name": "To", "value": "\\"Doe, John\\" <john@example.com>, \\"Smith, Jane\\" <jane@example.com>"},
+                    {"name": "Subject", "value": "CP1252 + Inline"}
+                  ],
+                  "parts": [
+                    {
+                      "mimeType": "text/plain",
+                      "body": {"data": "\(cp1252B64)"}
+                    },
+                    {
+                      "mimeType": "image/png",
+                      "filename": "pixel.png",
+                      "headers": [
+                        {"name": "Content-Disposition", "value": "inline"},
+                        {"name": "Content-ID", "value": "<cid-pixel>"}
+                      ],
+                      "body": {"size": 4, "data": "\(inlineImgB64)"}
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+          """
+        return (200, [:], Data(json.utf8))
+      }
+      if path == "/gmail/v1/users/me/labels/INBOX" {
+        return (200, [:], Data(#"{"id":"INBOX","messagesUnread":1}"#.utf8))
+      }
+      if path == "/gmail/v1/users/me/profile" {
+        return (200, [:], Data(#"{"historyId":"500"}"#.utf8))
+      }
+      return (404, [:], Data())
+    }
+
+    // 1. Archive removes both INBOX and TRASH
+    let archiveResult = try await provider.applyBatchMutations(
+      account: account,
+      request: BatchMutationRequest(accountId: account.id, op: .archive, messageIds: ["m1"])
+    )
+    XCTAssertEqual(archiveResult.succeededIds, ["m1"])
+    let archStr = try XCTUnwrap(archiveBody.withLock { $0 })
+    XCTAssertTrue(archStr.contains(#""removeLabelIds":["INBOX","TRASH"]"#))
+
+    // 2. Search with includeArchiveAndTrash == false scopes to in:inbox
+    _ = try await provider.searchMessages(
+      account: account,
+      query: "budget",
+      includeArchiveAndTrash: false
+    )
+    let q = try XCTUnwrap(searchQuery.withLock { $0 }?.removingPercentEncoding)
+    XCTAssertTrue(q.contains("q=in:inbox budget"))
+    XCTAssertFalse(q.contains("includeSpamTrash"))
+
+    // 3. Initial sync tolerates 404 thread and parses quoted-comma addresses
+    let initial = try await provider.fetchInitialSync(account: account)
+    XCTAssertEqual(initial.messages.count, 1)
+    XCTAssertEqual(initial.messages[0].toAddresses, ["john@example.com", "jane@example.com"])
+
+    // 4. fetchThreadMessages decodes Windows-1252 body and embedded inlineData
+    let full = try await provider.fetchThreadMessages(account: account, threadId: "t-ok")
+    XCTAssertEqual(full.messages[0].bodyText, "\u{201C}Hi\u{201D} \u{20AC}")
+    XCTAssertEqual(full.attachments.count, 1)
+    XCTAssertEqual(full.attachments[0].inlineData, Data([0x89, 0x50, 0x4E, 0x47]))
+    XCTAssertEqual(full.attachments[0].contentId, "cid-pixel")
+
+    // 5. Unresolved relative draft attachment path throws decodingError (non-retryable)
+    let badDraft = Draft(
+      accountId: account.id,
+      fromAddress: "user@gmail.com",
+      to: ["bob@example.com"],
+      subject: "Bad Path",
+      htmlBody: "<p>Hi</p>",
+      attachmentFilePaths: ["relative/path/file.bin"]
+    )
+    do {
+      _ = try await provider.sendMessage(account: account, draft: badDraft)
+      XCTFail("Expected decodingError for unresolved relative path")
+    } catch let error as MailError {
+      if case .decodingError = error {
+        XCTAssertFalse(error.isRetryable)
+      } else {
+        XCTFail("Expected decodingError, got \(error)")
+      }
     }
   }
 

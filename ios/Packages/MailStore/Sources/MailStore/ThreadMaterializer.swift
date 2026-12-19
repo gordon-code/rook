@@ -256,7 +256,7 @@ public enum ThreadMaterializer {
     threadId: String,
     in db: Database
   ) throws {
-    let messages = try MailDatabase.fetchThreadMessages(
+    let messages = try MailDatabase.fetchThreadMessagesMetadata(
       accountId: accountId,
       threadId: threadId,
       in: db

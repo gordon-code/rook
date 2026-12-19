@@ -1869,4 +1869,229 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     expect(stopCalls).toHaveLength(1);
     expect(revokedTokens.some((b) => b.includes("token=rt-un-b"))).toBe(true);
   });
+
+  it("rejects POST /webhooks/graph with > 50 notifications using HTTP 400", async () => {
+    const items = Array.from({ length: 51 }, (_, i) => ({
+      subscriptionId: `sub-${String(i)}`,
+      clientState: "secret",
+      resource: "me/mailFolders('inbox')/messages/1",
+    }));
+
+    const res = await worker.fetch(
+      new Request("https://dev-relay.example.com/webhooks/graph", {
+        method: "POST",
+        body: JSON.stringify({ value: items }),
+      }),
+      typedEnv,
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "too_many_notifications" });
+  });
+
+  it("renews Graph subscription via PATCH and falls back to recreate on 404 GraphSubscriptionNotFoundError", async () => {
+    const dev = await createSignedDeviceContext(`devRenew-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const encToken = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: dev.deviceId,
+        accountId: "acc-graph-renew",
+        provider: "graph",
+        providerSubject: "oid-graph-renew",
+      },
+      "ms-rt-renew",
+    );
+
+    let patchStatus = 200;
+    const patchUrls: string[] = [];
+    let recreatedCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://login.microsoftonline.com/consumers/oauth2/v2.0/token") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "ms-at-renew",
+              scope: "Mail.ReadBasic offline_access openid profile email",
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (
+        url.startsWith("https://graph.microsoft.com/v1.0/subscriptions/") &&
+        init?.method === "PATCH"
+      ) {
+        patchUrls.push(url);
+        return Promise.resolve(new Response("{}", { status: patchStatus }));
+      }
+      if (url === "https://graph.microsoft.com/v1.0/subscriptions" && init?.method === "POST") {
+        recreatedCount += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ id: "sub-recreated-after-404" }), { status: 201 }),
+        );
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(dev.deviceId);
+      instance.setApnsClientForTest({
+        sendBadgePush() {
+          return Promise.resolve({ status: "ok" });
+        },
+      });
+      await instance.setApnsToken("a".repeat(64), nowSec, dev.deviceId);
+      instance.seedAccountForTest({
+        accountId: "acc-graph-renew",
+        provider: "graph",
+        providerSubject: "oid-graph-renew",
+        lookupKey: "sub-orig-1",
+        encRefreshToken: encToken.ciphertext,
+        keyVersion: encToken.keyVersion,
+        unreadCount: 2,
+        watchExpiresAt: nowSec + 100, // within 24h renewal lead
+        subscriptionId: "sub-orig-1",
+        clientStateHash: "hash-orig-1",
+        status: "active",
+      });
+
+      // 1. PATCH succeeds -> subscription_id preserved, watch_expires_at extended
+      await instance.runAlarmCycle(nowSec * 1000, dev.deviceId);
+      expect(patchUrls).toContain("https://graph.microsoft.com/v1.0/subscriptions/sub-orig-1");
+      const afterPatch = instance.getAccountForTest("acc-graph-renew");
+      expect(afterPatch?.subscription_id).toBe("sub-orig-1");
+      expect(afterPatch?.watch_expires_at).toBe(nowSec + 4 * 86_400);
+
+      // 2. Next renewal hits 404 -> GraphSubscriptionNotFoundError -> recreates subscription
+      patchStatus = 404;
+      const laterSec = nowSec + 3 * 86_400 + 100; // within 24h of expiry
+      await instance.runAlarmCycle(laterSec * 1000, dev.deviceId);
+      expect(recreatedCount).toBe(1);
+      const afterRecreate = instance.getAccountForTest("acc-graph-renew");
+      expect(afterRecreate?.subscription_id).toBe("sub-recreated-after-404");
+      expect(afterRecreate?.lookup_key).toBe("sub-recreated-after-404");
+    });
+  });
+
+  it("handles Graph lifecycle 'reauthorizationRequired', 'missed', and transient 5xx recovery on 'subscriptionRemoved'", async () => {
+    const dev = await createSignedDeviceContext(`devLife-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const encToken = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: dev.deviceId,
+        accountId: "acc-life",
+        provider: "graph",
+        providerSubject: "oid-life",
+      },
+      "ms-rt-life",
+    );
+
+    let failCreateWith500 = false;
+    const pushedBadges: number[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://login.microsoftonline.com/consumers/oauth2/v2.0/token") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "ms-at-life",
+              scope: "Mail.ReadBasic offline_access openid profile email",
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (
+        url === "https://graph.microsoft.com/v1.0/subscriptions/sub-life-1" &&
+        init?.method === "PATCH"
+      ) {
+        return Promise.resolve(new Response("{}", { status: 200 }));
+      }
+      if (url === "https://graph.microsoft.com/v1.0/subscriptions" && init?.method === "POST") {
+        if (failCreateWith500) {
+          return Promise.resolve(new Response("upstream error", { status: 500 }));
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ id: "sub-life-recovered" }), { status: 201 }),
+        );
+      }
+      if (url === "https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=unreadItemCount") {
+        return Promise.resolve(new Response(JSON.stringify({ unreadItemCount: 6 }), { status: 200 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+    await runInDurableObject(stub, async (instance: UserRelayDO, state: DurableObjectState) => {
+      instance.setDeviceIdForTest(dev.deviceId);
+      instance.setApnsClientForTest({
+        sendBadgePush(params: ApnsPushParams) {
+          pushedBadges.push(params.badge);
+          return Promise.resolve({ status: "ok" });
+        },
+      });
+      await instance.setApnsToken("a".repeat(64), nowSec, dev.deviceId);
+      instance.seedAccountForTest({
+        accountId: "acc-life",
+        provider: "graph",
+        providerSubject: "oid-life",
+        lookupKey: "sub-life-1",
+        encRefreshToken: encToken.ciphertext,
+        keyVersion: encToken.keyVersion,
+        unreadCount: 1,
+        watchExpiresAt: nowSec + 2 * 86_400,
+        subscriptionId: "sub-life-1",
+        clientStateHash: "hash-life-1",
+        status: "active",
+      });
+
+      // 1. reauthorizationRequired -> renews via PATCH and updates watch_expires_at
+      await instance.handleGraphLifecycle(
+        "acc-life",
+        "reauthorizationRequired",
+        "sub-life-1",
+        nowSec,
+        dev.deviceId,
+      );
+      expect(instance.getAccountForTest("acc-life")?.watch_expires_at).toBe(nowSec + 4 * 86_400);
+
+      // 2. missed -> refreshes unread count and pushes badge
+      await instance.handleGraphLifecycle(
+        "acc-life",
+        "missed",
+        "sub-life-1",
+        nowSec,
+        dev.deviceId,
+      );
+      expect(instance.getAccountForTest("acc-life")?.unread_count).toBe(6);
+      expect(pushedBadges).toContain(6);
+
+      // 3. subscriptionRemoved with transient 5xx -> does not throw, schedules alarm retry at +900s
+      failCreateWith500 = true;
+      await instance.handleGraphLifecycle(
+        "acc-life",
+        "subscriptionRemoved",
+        "sub-life-1",
+        nowSec,
+        dev.deviceId,
+      );
+      const afterFail = instance.getAccountForTest("acc-life");
+      expect(afterFail?.subscription_id).toBeNull();
+      expect(afterFail?.watch_expires_at).toBe(nowSec);
+      expect(afterFail?.renewal_retry_after).toBe(nowSec + 900);
+      expect(await state.storage.getAlarm()).toBe((nowSec + 900) * 1000);
+
+      // 4. Alarm runs at nowSec + 900 when upstream recovers -> recreates subscription
+      failCreateWith500 = false;
+      await instance.runAlarmCycle((nowSec + 900) * 1000, dev.deviceId);
+      const recovered = instance.getAccountForTest("acc-life");
+      expect(recovered?.subscription_id).toBe("sub-life-recovered");
+      expect(recovered?.renewal_retry_after).toBeNull();
+    });
+  });
 });

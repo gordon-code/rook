@@ -636,41 +636,182 @@ public struct HTMLSanitizer: Sendable {
     policy: RemoteImagePolicy,
     isRuleHiddenOrTiny: Bool
   ) -> String {
+    let afterImageSets = sanitizeCSSImageSets(
+      css,
+      policy: policy,
+      isRuleHiddenOrTiny: isRuleHiddenOrTiny
+    )
+
     guard
       let regex = try? NSRegularExpression(
         pattern: #"(?i)url\s*\(\s*(['"]?)(.*?)\1\s*\)"#
+      )
+    else {
+      return afterImageSets
+    }
+
+    let nsString = afterImageSets as NSString
+    let matches = regex.matches(
+      in: afterImageSets,
+      range: NSRange(location: 0, length: nsString.length)
+    )
+    guard !matches.isEmpty else { return afterImageSets }
+
+    var output = afterImageSets as NSString
+    for match in matches.reversed() {
+      let urlRange = match.range(at: 2)
+      let rawURL = nsString.substring(with: urlRange)
+      if !isAllowedCSSImageURI(rawURL, policy: policy, isRuleHiddenOrTiny: isRuleHiddenOrTiny) {
+        output = output.replacingCharacters(in: match.range, with: "none") as NSString
+      }
+    }
+    return output as String
+  }
+
+  private static func sanitizeCSSImageSets(
+    _ css: String,
+    policy: RemoteImagePolicy,
+    isRuleHiddenOrTiny: Bool
+  ) -> String {
+    guard
+      let startRegex = try? NSRegularExpression(
+        pattern: #"(?i)(?:-webkit-)?image-set\s*\("#
       )
     else {
       return css
     }
 
     let nsString = css as NSString
-    let matches = regex.matches(in: css, range: NSRange(location: 0, length: nsString.length))
+    let matches = startRegex.matches(
+      in: css,
+      range: NSRange(location: 0, length: nsString.length)
+    )
     guard !matches.isEmpty else { return css }
 
-    var output = css as NSString
-    for match in matches.reversed() {
-      let urlRange = match.range(at: 2)
-      let rawURL = nsString.substring(with: urlRange)
-      let cleaned = stripControlCharacters(rawURL).trimmingCharacters(in: .whitespacesAndNewlines)
-      let lower = cleaned.lowercased()
+    var rangesToReplace: [NSRange] = []
+    for match in matches {
+      guard let matchRange = Range(match.range, in: css) else { continue }
+      let callStart = matchRange.lowerBound
+      let afterOpenParen = matchRange.upperBound
 
-      let allowed: Bool
-      if isRuleHiddenOrTiny {
-        allowed = false
-      } else if lower.hasPrefix("https://") {
-        allowed = policy != .blockAll
-      } else if lower.hasPrefix("data:") {
-        allowed = isSafeRasterDataURI(lower)
-      } else {
-        allowed = false
+      var idx = afterOpenParen
+      var depth = 1
+      var activeQuote: Character?
+      while idx < css.endIndex && depth > 0 {
+        let ch = css[idx]
+        if let quote = activeQuote {
+          if ch == quote {
+            activeQuote = nil
+          }
+        } else {
+          if ch == "\"" || ch == "'" {
+            activeQuote = ch
+          } else if ch == "(" {
+            depth += 1
+          } else if ch == ")" {
+            depth -= 1
+            if depth == 0 {
+              break
+            }
+          }
+        }
+        idx = css.index(after: idx)
       }
 
-      if !allowed {
-        output = output.replacingCharacters(in: match.range, with: "none") as NSString
+      let callEnd = idx < css.endIndex ? css.index(after: idx) : css.endIndex
+      let innerEnd = idx < css.endIndex ? idx : css.endIndex
+      let inner = String(css[afterOpenParen..<innerEnd])
+
+      if isImageSetDisallowed(
+        inner,
+        policy: policy,
+        isRuleHiddenOrTiny: isRuleHiddenOrTiny
+      ) {
+        rangesToReplace.append(NSRange(callStart..<callEnd, in: css))
       }
     }
+
+    guard !rangesToReplace.isEmpty else { return css }
+
+    var output = css as NSString
+    for range in rangesToReplace.reversed() {
+      output = output.replacingCharacters(in: range, with: "none") as NSString
+    }
     return output as String
+  }
+
+  private static func isImageSetDisallowed(
+    _ inner: String,
+    policy: RemoteImagePolicy,
+    isRuleHiddenOrTiny: Bool
+  ) -> Bool {
+    if isRuleHiddenOrTiny {
+      return true
+    }
+
+    // Validate any nested url(...) arguments inside image-set(...)
+    if let urlRegex = try? NSRegularExpression(
+      pattern: #"(?i)url\s*\(\s*(['"]?)(.*?)\1\s*\)"#
+    ) {
+      let nsInner = inner as NSString
+      let urlMatches = urlRegex.matches(
+        in: inner,
+        range: NSRange(location: 0, length: nsInner.length)
+      )
+      for match in urlMatches {
+        let rawURL = nsInner.substring(with: match.range(at: 2))
+        if !isAllowedCSSImageURI(rawURL, policy: policy, isRuleHiddenOrTiny: false) {
+          return true
+        }
+      }
+    }
+
+    // Strip url(...) and type(...) calls so only bare string arguments remain
+    var bareOnly = replacingRegex(
+      in: inner,
+      pattern: #"(?i)url\s*\(\s*(['"]?).*?\1\s*\)"#,
+      with: " "
+    )
+    bareOnly = replacingRegex(
+      in: bareOnly,
+      pattern: #"(?i)type\s*\(\s*(['"]?).*?\1\s*\)"#,
+      with: " "
+    )
+
+    if let quotedRegex = try? NSRegularExpression(pattern: #"(['"])(.*?)\1"#) {
+      let nsBare = bareOnly as NSString
+      let quotedMatches = quotedRegex.matches(
+        in: bareOnly,
+        range: NSRange(location: 0, length: nsBare.length)
+      )
+      for match in quotedMatches {
+        let rawURI = nsBare.substring(with: match.range(at: 2))
+        if !isAllowedCSSImageURI(rawURI, policy: policy, isRuleHiddenOrTiny: false) {
+          return true
+        }
+      }
+    }
+
+    return false
+  }
+
+  private static func isAllowedCSSImageURI(
+    _ rawURI: String,
+    policy: RemoteImagePolicy,
+    isRuleHiddenOrTiny: Bool
+  ) -> Bool {
+    if isRuleHiddenOrTiny {
+      return false
+    }
+    let cleaned = stripControlCharacters(rawURI).trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = cleaned.lowercased()
+    if lower.hasPrefix("https://") {
+      return policy != .blockAll
+    }
+    if lower.hasPrefix("data:") {
+      return isSafeRasterDataURI(lower)
+    }
+    return false
   }
 
   private static func stripHiddenRuleCSSImages(_ css: String) -> String {

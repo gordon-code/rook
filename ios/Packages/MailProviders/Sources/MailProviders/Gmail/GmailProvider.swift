@@ -568,8 +568,21 @@ public final class GmailProvider: MailProvider, Sendable {
     query: String,
     includeArchiveAndTrash: Bool
   ) async throws -> SearchResultPage {
+    let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let effectiveQuery: String
+    if !includeArchiveAndTrash,
+      trimmedQuery.range(
+        of: #"(?:^|\s)(?:in|label):"#,
+        options: [.regularExpression, .caseInsensitive]
+      ) == nil
+    {
+      effectiveQuery = trimmedQuery.isEmpty ? "in:inbox" : "in:inbox \(trimmedQuery)"
+    } else {
+      effectiveQuery = query
+    }
+
     var queryItems = [
-      URLQueryItem(name: "q", value: query),
+      URLQueryItem(name: "q", value: effectiveQuery),
       URLQueryItem(name: "maxResults", value: "25"),
     ]
     if includeArchiveAndTrash {
@@ -741,14 +754,26 @@ public final class GmailProvider: MailProvider, Sendable {
 
       for _ in 0..<Self.maxConcurrentHydrations {
         if let tid = iterator.next() {
-          group.addTask { try await self.fetchThreadMetadata(account: account, threadId: tid) }
+          group.addTask {
+            do {
+              return try await self.fetchThreadMetadata(account: account, threadId: tid)
+            } catch MailError.serverError(404) {
+              return []
+            }
+          }
         }
       }
 
       while let threadMessages = try await group.next() {
         allMessages.append(contentsOf: threadMessages)
         if let tid = iterator.next() {
-          group.addTask { try await self.fetchThreadMetadata(account: account, threadId: tid) }
+          group.addTask {
+            do {
+              return try await self.fetchThreadMetadata(account: account, threadId: tid)
+            } catch MailError.serverError(404) {
+              return []
+            }
+          }
         }
       }
       return allMessages
@@ -1003,7 +1028,19 @@ public final class GmailProvider: MailProvider, Sendable {
         || (disposition.hasPrefix("inline") && contentId != nil)
 
       if isAttachment, !mime.hasPrefix("multipart/") {
-        let attachmentId = part.body?.attachmentId ?? contentId ?? UUID().uuidString
+        let inlinePayload: Data?
+        if part.body?.attachmentId == nil,
+          let rawData = part.body?.data,
+          !rawData.isEmpty
+        {
+          inlinePayload = Data(base64URLEncoded: rawData)
+        } else {
+          inlinePayload = nil
+        }
+        let attachmentId =
+          part.body?.attachmentId
+          ?? contentId
+          ?? "inline-\(messageId)-\(result.attachments.count)"
         let resolvedName = filename.isEmpty ? (contentId ?? "attachment") : filename
         let isInline =
           disposition.hasPrefix("inline")
@@ -1016,23 +1053,22 @@ public final class GmailProvider: MailProvider, Sendable {
             contentId: contentId,
             filename: resolvedName,
             mimeType: mime.isEmpty ? "application/octet-stream" : mime,
-            sizeBytes: part.body?.size ?? 0,
-            isInline: isInline
+            sizeBytes: part.body?.size ?? inlinePayload?.count ?? 0,
+            isInline: isInline,
+            inlineData: inlinePayload
           )
         )
       } else if mime == "text/html", let encoded = part.body?.data,
-        let decoded = Data(base64URLEncoded: encoded),
-        let text = String(data: decoded, encoding: .utf8)
+        let decoded = Data(base64URLEncoded: encoded)
       {
         if result.htmlBody == nil {
-          result.htmlBody = text
+          result.htmlBody = Self.decodeTextData(decoded)
         }
       } else if mime == "text/plain", let encoded = part.body?.data,
-        let decoded = Data(base64URLEncoded: encoded),
-        let text = String(data: decoded, encoding: .utf8)
+        let decoded = Data(base64URLEncoded: encoded)
       {
         if result.plainBody == nil {
-          result.plainBody = text
+          result.plainBody = Self.decodeTextData(decoded)
         }
       }
 
@@ -1076,7 +1112,7 @@ public final class GmailProvider: MailProvider, Sendable {
   private func labelsForMutation(_ op: MutationOp) -> (add: [String], remove: [String]) {
     switch op {
     case .archive:
-      return ([], ["INBOX"])
+      return ([], ["INBOX", "TRASH"])
     case .delete:
       return (["TRASH"], ["INBOX"])
     case .moveToInbox:
@@ -1148,18 +1184,54 @@ public final class GmailProvider: MailProvider, Sendable {
   private func loadDraftAttachments(from paths: [String]) throws -> [MIMEAttachment] {
     var totalBytes = 0
     return try paths.map { path in
+      guard path.hasPrefix("/") else {
+        throw MailError.decodingError("Unresolved relative draft attachment path: \(path)")
+      }
       let url = URL(fileURLWithPath: path)
-      let data = try Data(contentsOf: url)
+      let data: Data
+      do {
+        data = try Data(contentsOf: url)
+      } catch {
+        throw MailError.decodingError(
+          "Missing or unreadable draft attachment: \(url.lastPathComponent)"
+        )
+      }
       totalBytes += data.count
       guard totalBytes <= Self.maxAttachmentBytes else {
         throw MailError.attachmentTooLarge
       }
       return MIMEAttachment(
-        filename: url.lastPathComponent,
+        filename: Self.cleanAttachmentFilename(from: url),
         mimeType: "application/octet-stream",
         data: data
       )
     }
+  }
+
+  private static func cleanAttachmentFilename(from url: URL) -> String {
+    let name = url.lastPathComponent
+    guard let range = name.range(of: "__") else {
+      return name
+    }
+    let prefix = String(name[..<range.lowerBound])
+    let suffix = String(name[range.upperBound...])
+    if UUID(uuidString: prefix) != nil, !suffix.isEmpty {
+      return suffix
+    }
+    return name
+  }
+
+  private static func decodeTextData(_ data: Data) -> String {
+    if let utf8 = String(data: data, encoding: .utf8) {
+      return utf8
+    }
+    if let cp1252 = String(data: data, encoding: .windowsCP1252) {
+      return cp1252
+    }
+    if let latin1 = String(data: data, encoding: .isoLatin1) {
+      return latin1
+    }
+    return String(decoding: data, as: UTF8.self)
   }
 
   private func buildMIMEData(
@@ -1248,9 +1320,51 @@ public final class GmailProvider: MailProvider, Sendable {
   }
 
   static func parseAddressList(_ raw: String) -> [String] {
-    guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
-    return raw.split(separator: ",")
-      .map { parseSingleAddress(String($0)).address }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+
+    var parts: [String] = []
+    var current = ""
+    var inQuotes = false
+    var angleDepth = 0
+    var escaped = false
+
+    for ch in trimmed {
+      if escaped {
+        current.append(ch)
+        escaped = false
+        continue
+      }
+      if ch == "\\" && inQuotes {
+        current.append(ch)
+        escaped = true
+        continue
+      }
+      if ch == "\"" {
+        inQuotes.toggle()
+        current.append(ch)
+        continue
+      }
+      if !inQuotes {
+        if ch == "<" {
+          angleDepth += 1
+        } else if ch == ">" && angleDepth > 0 {
+          angleDepth -= 1
+        } else if ch == "," && angleDepth == 0 {
+          parts.append(current)
+          current = ""
+          continue
+        }
+      }
+      current.append(ch)
+    }
+    if !current.isEmpty {
+      parts.append(current)
+    }
+
+    return
+      parts
+      .map { parseSingleAddress($0).address }
       .filter { !$0.isEmpty }
   }
 

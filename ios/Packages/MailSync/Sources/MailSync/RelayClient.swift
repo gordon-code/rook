@@ -75,6 +75,7 @@ public actor RelayClient {
   private let logger = MailLogger(category: "RelayClient")
 
   private var pendingAPNsToken: String?
+  private var inFlightAPNsFlush: Task<Void, Error>?
   private var inFlightRegistration: Task<String, Error>?
   private var inFlightHintSyncs: [UUID: Task<Void, Never>] = [:]
   private var recentHintTimestamps: [String: Date] = [:]
@@ -192,26 +193,42 @@ public actor RelayClient {
   }
 
   public func flushPendingAPNsTokenIfNeeded() async throws {
-    guard let hexToken = pendingAPNsToken, !hexToken.isEmpty else { return }
-    guard settingsProvider().pushBadgesEnabled else { return }
-    guard let deviceId = try deviceSigner.loadDeviceId(), !deviceId.isEmpty else { return }
-
-    let url = baseURL.appendingPathComponent("v1/devices/me/apns-token")
-    let bodyData = try JSONEncoder().encode(UpdateAPNsTokenRequest(apnsToken: hexToken))
-
-    var req = URLRequest(url: url)
-    req.httpMethod = "PUT"
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    let signed = try deviceSigner.signRequest(req, bodyData: bodyData)
-
-    let (_, resp) = try await urlSession.data(for: signed)
-    guard let http = resp as? HTTPURLResponse else {
-      throw RelayClientError.invalidResponse
+    if let inFlight = inFlightAPNsFlush {
+      return try await inFlight.value
     }
-    guard http.statusCode == 200 else {
-      throw RelayClientError.httpError(http.statusCode)
+    let task = Task<Void, Error> { [self] in
+      try await self.performAPNsTokenFlushLoop()
     }
-    pendingAPNsToken = nil
+    inFlightAPNsFlush = task
+    defer { inFlightAPNsFlush = nil }
+    try await task.value
+  }
+
+  private func performAPNsTokenFlushLoop() async throws {
+    while let hexToken = pendingAPNsToken, !hexToken.isEmpty {
+      guard settingsProvider().pushBadgesEnabled else { return }
+      guard let deviceId = try deviceSigner.loadDeviceId(), !deviceId.isEmpty else { return }
+
+      let tokenBeingSent = hexToken
+      let url = baseURL.appendingPathComponent("v1/devices/me/apns-token")
+      let bodyData = try JSONEncoder().encode(UpdateAPNsTokenRequest(apnsToken: tokenBeingSent))
+
+      var req = URLRequest(url: url)
+      req.httpMethod = "PUT"
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      let signed = try deviceSigner.signRequest(req, bodyData: bodyData)
+
+      let (_, resp) = try await urlSession.data(for: signed)
+      guard let http = resp as? HTTPURLResponse else {
+        throw RelayClientError.invalidResponse
+      }
+      guard http.statusCode == 200 else {
+        throw RelayClientError.httpError(http.statusCode)
+      }
+      if pendingAPNsToken == tokenBeingSent {
+        pendingAPNsToken = nil
+      }
+    }
   }
 
   // MARK: - Account Push Registration & Status

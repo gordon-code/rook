@@ -1,15 +1,13 @@
 import Foundation
 import MailCore
-import Testing
+import XCTest
 
 @testable import MailRenderer
 
-@Suite("HTMLSanitizer, CIDSchemeHandler, TrackerRuleList, and LinkGuard Tests")
-struct HTMLSanitizerTests {
+final class HTMLSanitizerTests: XCTestCase {
   private let sanitizer = HTMLSanitizer()
 
-  @Test("Strips dangerous tags, event handlers, untrusted data-mail-* and unsafe URI schemes")
-  func stripsXSSAndUnsafeAttributes() {
+  func testStripsXSSAndUnsafeAttributes() {
     let raw = """
       <html>
       <head>
@@ -39,34 +37,33 @@ struct HTMLSanitizerTests {
     let result = sanitizer.sanitize(raw, policy: .loadAll, messageNonce: "ABC-123")
     let html = result.html
 
-    #expect(!html.contains("<script"))
-    #expect(!html.contains("<iframe"))
-    #expect(!html.contains("<object"))
-    #expect(!html.contains("<embed"))
-    #expect(!html.contains("<form"))
-    #expect(!html.contains("<input"))
-    #expect(!html.contains("<button"))
-    #expect(!html.contains("<base"))
-    #expect(!html.contains("<link"))
-    #expect(!html.contains("<audio"))
-    #expect(!html.contains("<video"))
-    #expect(!html.contains("<source"))
-    #expect(!html.contains("onclick"))
-    #expect(!html.contains("data-mail-"))
-    #expect(!html.contains("javascript:"))
-    #expect(!html.contains("vbscript:"))
-    #expect(!html.contains("data:text/html"))
-    #expect(!html.contains("target="))
-    #expect(!html.contains("srcset="))
-    #expect(!html.contains("lowsrc="))
-    #expect(!html.contains("background="))
-    #expect(!html.contains("http-equiv=\"refresh\""))
-    #expect(html.contains("https://example.com/safe"))
-    #expect(html.contains("https://example.com/pic.png"))
+    XCTAssertFalse(html.contains("<script"))
+    XCTAssertFalse(html.contains("<iframe"))
+    XCTAssertFalse(html.contains("<object"))
+    XCTAssertFalse(html.contains("<embed"))
+    XCTAssertFalse(html.contains("<form"))
+    XCTAssertFalse(html.contains("<input"))
+    XCTAssertFalse(html.contains("<button"))
+    XCTAssertFalse(html.contains("<base"))
+    XCTAssertFalse(html.contains("<link"))
+    XCTAssertFalse(html.contains("<audio"))
+    XCTAssertFalse(html.contains("<video"))
+    XCTAssertFalse(html.contains("<source"))
+    XCTAssertFalse(html.contains("onclick"))
+    XCTAssertFalse(html.contains("data-mail-"))
+    XCTAssertFalse(html.contains("javascript:"))
+    XCTAssertFalse(html.contains("vbscript:"))
+    XCTAssertFalse(html.contains("data:text/html"))
+    XCTAssertFalse(html.contains("target="))
+    XCTAssertFalse(html.contains("srcset="))
+    XCTAssertFalse(html.contains("lowsrc="))
+    XCTAssertFalse(html.contains("background="))
+    XCTAssertFalse(html.contains("http-equiv=\"refresh\""))
+    XCTAssertTrue(html.contains("https://example.com/safe"))
+    XCTAssertTrue(html.contains("https://example.com/pic.png"))
   }
 
-  @Test("Strips active SVG elements, SVG hrefs, and data:image/svg+xml")
-  func stripsActiveSVGAndSVGDataURI() {
+  func testStripsActiveSVGAndSVGDataURI() {
     let raw = """
       <svg viewBox="0 0 100 100" href="https://evil.example/x">
         <foreignObject><body onload="alert(1)"></body></foreignObject>
@@ -84,23 +81,20 @@ struct HTMLSanitizerTests {
     let result = sanitizer.sanitize(raw, policy: .loadAll, messageNonce: "nonce1")
     let html = result.html
 
-    #expect(!html.contains("foreignobject"))
-    #expect(!html.contains("foreignObject"))
-    #expect(!html.contains("<use"))
-    #expect(!html.contains("<image"))
-    #expect(!html.contains("feimage"))
-    #expect(!html.contains("feImage"))
-    #expect(!html.contains("<animate"))
-    #expect(!html.contains("<set"))
-    #expect(!html.contains("xlink:href"))
-    #expect(!html.contains("data:image/svg+xml"))
-    #expect(html.contains("<circle"))
+    XCTAssertFalse(html.contains("foreignobject"))
+    XCTAssertFalse(html.contains("foreignObject"))
+    XCTAssertFalse(html.contains("<use"))
+    XCTAssertFalse(html.contains("<image"))
+    XCTAssertFalse(html.contains("feimage"))
+    XCTAssertFalse(html.contains("feImage"))
+    XCTAssertFalse(html.contains("<animate"))
+    XCTAssertFalse(html.contains("<set"))
+    XCTAssertFalse(html.contains("xlink:href"))
+    XCTAssertFalse(html.contains("data:image/svg+xml"))
+    XCTAssertTrue(html.contains("<circle"))
   }
 
-  @Test(
-    "Hardens CSS against comments, backslash escapes, @import, @font-face, and </style breakout"
-  )
-  func hardensCSSCommentsEscapesAndBreakout() {
+  func testHardensCSSCommentsEscapesAndBreakout() {
     let raw = """
       <style>
         @import url("https://evil.example/evil.css");
@@ -116,22 +110,19 @@ struct HTMLSanitizerTests {
     let result = sanitizer.sanitize(raw, policy: .smartTrackersAndPixels, messageNonce: "n1")
     let html = result.html
 
-    #expect(!html.contains("@import"))
-    #expect(!html.contains("@font-face"))
-    #expect(!html.contains("fixed"))
-    #expect(!html.contains("absolute"))
-    #expect(!html.contains("z-index"))
-    #expect(!html.contains("javascript:"))
-    #expect(!html.contains("alert(2)"))
-    #expect(!html.contains("track.example/pixel.png"))
-    #expect(html.contains("color: red"))
-    #expect(html.contains("color: black"))
+    XCTAssertFalse(html.contains("@import"))
+    XCTAssertFalse(html.contains("@font-face"))
+    XCTAssertFalse(html.contains("fixed"))
+    XCTAssertFalse(html.contains("absolute"))
+    XCTAssertFalse(html.contains("z-index"))
+    XCTAssertFalse(html.contains("javascript:"))
+    XCTAssertFalse(html.contains("alert(2)"))
+    XCTAssertFalse(html.contains("track.example/pixel.png"))
+    XCTAssertTrue(html.contains("color: red"))
+    XCTAssertTrue(html.contains("color: black"))
   }
 
-  @Test(
-    "Places strict app-owned CSP meta as first child of <head> and preserves validated color-scheme"
-  )
-  func injectsFirstChildCSPAndPreservesColorScheme() {
+  func testInjectsFirstChildCSPAndPreservesColorScheme() {
     let raw = """
       <html>
       <head>
@@ -146,22 +137,19 @@ struct HTMLSanitizerTests {
     let headStart = blockResult.html.range(of: "<head>")!.upperBound
     let afterHead = blockResult.html[headStart...].trimmingCharacters(in: .whitespacesAndNewlines)
 
-    #expect(afterHead.hasPrefix("<meta http-equiv=\"Content-Security-Policy\""))
-    #expect(blockResult.html.contains("font-src 'none'"))
-    #expect(blockResult.html.contains("script-src 'none'"))
-    #expect(blockResult.html.contains("img-src mail-cid: data:;"))
-    #expect(blockResult.html.contains("<meta name=\"color-scheme\" content=\"light dark\">"))
-    #expect(!blockResult.html.contains("supported-color-schemes"))
-    #expect(blockResult.hasNativeDarkMode == true)
+    XCTAssertTrue(afterHead.hasPrefix("<meta http-equiv=\"Content-Security-Policy\""))
+    XCTAssertTrue(blockResult.html.contains("font-src 'none'"))
+    XCTAssertTrue(blockResult.html.contains("script-src 'none'"))
+    XCTAssertTrue(blockResult.html.contains("img-src mail-cid: data:;"))
+    XCTAssertTrue(blockResult.html.contains("<meta name=\"color-scheme\" content=\"light dark\">"))
+    XCTAssertFalse(blockResult.html.contains("supported-color-schemes"))
+    XCTAssertTrue(blockResult.hasNativeDarkMode)
 
     let smartResult = sanitizer.sanitize(raw, policy: .smartTrackersAndPixels, messageNonce: "n1")
-    #expect(smartResult.html.contains("img-src https: mail-cid: data:;"))
+    XCTAssertTrue(smartResult.html.contains("img-src https: mail-cid: data:;"))
   }
 
-  @Test(
-    "Strips <=3px and hidden tracking pixels under smartTrackersAndPixels and all remote images under blockAll"
-  )
-  func stripsTrackingPixelsAndCountsBlockedImages() {
+  func testStripsTrackingPixelsAndCountsBlockedImages() {
     let raw = """
       <img src="https://example.com/pixel1.png" width="1" height="1">
       <img src="https://example.com/pixel2.png" style="width: 3px; height: 3px;">
@@ -176,41 +164,38 @@ struct HTMLSanitizerTests {
       policy: .smartTrackersAndPixels,
       messageNonce: "UPPER-Nonce"
     )
-    #expect(smart.blockedImageCount == 4)
-    #expect(!smart.html.contains("pixel1.png"))
-    #expect(!smart.html.contains("pixel2.png"))
-    #expect(!smart.html.contains("pixel3.png"))
-    #expect(!smart.html.contains("pixel4.png"))
-    #expect(smart.html.contains("https://example.com/photo.jpg"))
-    #expect(smart.html.contains("mail-cid://upper-nonce/INLINE-1@example.com"))
+    XCTAssertEqual(smart.blockedImageCount, 4)
+    XCTAssertFalse(smart.html.contains("pixel1.png"))
+    XCTAssertFalse(smart.html.contains("pixel2.png"))
+    XCTAssertFalse(smart.html.contains("pixel3.png"))
+    XCTAssertFalse(smart.html.contains("pixel4.png"))
+    XCTAssertTrue(smart.html.contains("https://example.com/photo.jpg"))
+    XCTAssertTrue(smart.html.contains("mail-cid://upper-nonce/INLINE-1@example.com"))
 
     let blocked = sanitizer.sanitize(raw, policy: .blockAll, messageNonce: "UPPER-Nonce")
-    #expect(blocked.blockedImageCount == 5)
-    #expect(!blocked.html.contains("https://example.com/photo.jpg"))
-    #expect(blocked.html.contains("mail-cid://upper-nonce/INLINE-1@example.com"))
+    XCTAssertEqual(blocked.blockedImageCount, 5)
+    XCTAssertFalse(blocked.html.contains("https://example.com/photo.jpg"))
+    XCTAssertTrue(blocked.html.contains("mail-cid://upper-nonce/INLINE-1@example.com"))
   }
 
-  @Test("Rewrites cid: to lowercase mail-cid:// and strips pre-existing mail-cid://")
-  func rewritesCIDAndStripsUntrustedMailCID() {
+  func testRewritesCIDAndStripsUntrustedMailCID() {
     let raw = """
       <img src="cid:<logo+1@Rook.Mail>">
       <img src="mail-cid://other-nonce/secret.png">
       """
     let result = sanitizer.sanitize(raw, policy: .blockAll, messageNonce: "AbCdEf")
-    #expect(result.html.contains("mail-cid://abcdef/logo+1@Rook.Mail"))
-    #expect(!result.html.contains("other-nonce"))
+    XCTAssertTrue(result.html.contains("mail-cid://abcdef/logo+1@Rook.Mail"))
+    XCTAssertFalse(result.html.contains("other-nonce"))
   }
 
-  @Test("wrapPlainTextAsHTML escapes HTML entities inside <pre>")
-  func wrapsPlainTextSafely() {
+  func testWrapsPlainTextSafely() {
     let wrapped = sanitizer.wrapPlainTextAsHTML("Hello <script> & \"world\"")
-    #expect(wrapped.contains("<pre "))
-    #expect(wrapped.contains("&lt;script&gt; &amp; &quot;world&quot;"))
-    #expect(!wrapped.contains("<script>"))
+    XCTAssertTrue(wrapped.contains("<pre "))
+    XCTAssertTrue(wrapped.contains("&lt;script&gt; &amp; &quot;world&quot;"))
+    XCTAssertFalse(wrapped.contains("<script>"))
   }
 
-  @Test("CIDSchemeHandler validates raster magic bytes, nonces, and 25 MB limit")
-  func cidSchemeHandlerMagicBytesAndLimits() {
+  func testCIDSchemeHandlerMagicBytesAndLimits() {
     let handler = CIDSchemeHandler()
     let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
     let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xE0])
@@ -234,82 +219,83 @@ struct HTMLSanitizerTests {
     )
 
     let pngRes = handler.resolve(url: URL(string: "mail-cid://nonce-1/img.png")!)
-    #expect((try? pngRes.get().mimeType) == "image/png")
+    XCTAssertEqual(try? pngRes.get().mimeType, "image/png")
 
     let jpegRes = handler.resolve(url: URL(string: "mail-cid://nonce-1/img.jpg")!)
-    #expect((try? jpegRes.get().mimeType) == "image/jpeg")
+    XCTAssertEqual(try? jpegRes.get().mimeType, "image/jpeg")
 
     let gifRes = handler.resolve(url: URL(string: "mail-cid://nonce-1/img.gif")!)
-    #expect((try? gifRes.get().mimeType) == "image/gif")
+    XCTAssertEqual(try? gifRes.get().mimeType, "image/gif")
 
     let webpRes = handler.resolve(url: URL(string: "mail-cid://nonce-1/img.webp")!)
-    #expect((try? webpRes.get().mimeType) == "image/webp")
+    XCTAssertEqual(try? webpRes.get().mimeType, "image/webp")
 
     let heicRes = handler.resolve(url: URL(string: "mail-cid://nonce-1/img.heic")!)
-    #expect((try? heicRes.get().mimeType) == "image/heic")
+    XCTAssertEqual(try? heicRes.get().mimeType, "image/heic")
 
-    #expect(
-      handler.resolve(url: URL(string: "mail-cid://nonce-1/bad.svg")!)
-        == .failure(.unsupportedContentType)
+    XCTAssertEqual(
+      handler.resolve(url: URL(string: "mail-cid://nonce-1/bad.svg")!),
+      .failure(.unsupportedContentType)
     )
-    #expect(
-      handler.resolve(url: URL(string: "mail-cid://nonce-1/bad.html")!)
-        == .failure(.unsupportedContentType)
+    XCTAssertEqual(
+      handler.resolve(url: URL(string: "mail-cid://nonce-1/bad.html")!),
+      .failure(.unsupportedContentType)
     )
-    #expect(
-      handler.resolve(url: URL(string: "mail-cid://wrong-nonce/img.png")!) == .failure(.notFound)
+    XCTAssertEqual(
+      handler.resolve(url: URL(string: "mail-cid://wrong-nonce/img.png")!),
+      .failure(.notFound)
     )
 
     let oversized =
       Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
       + Data(repeating: 0, count: CIDSchemeHandler.maxDecodedByteCount)
     handler.registerAttachments(["big.png": oversized], forMessageNonce: "nonce-1")
-    #expect(
-      handler.resolve(url: URL(string: "mail-cid://nonce-1/big.png")!) == .failure(.payloadTooLarge)
+    XCTAssertEqual(
+      handler.resolve(url: URL(string: "mail-cid://nonce-1/big.png")!),
+      .failure(.payloadTooLarge)
     )
   }
 
-  @Test("TrackerRuleListStore compiles WKContentRuleList for blockAll and smartTrackersAndPixels")
   @MainActor
-  func trackerRuleListsCompile() async throws {
+  func testTrackerRuleListsCompile() async throws {
     let store = TrackerRuleListStore()
     let blockAll = try await store.ruleList(for: .blockAll)
-    #expect(blockAll != nil)
+    XCTAssertNotNil(blockAll)
 
     let smart = try await store.ruleList(for: .smartTrackersAndPixels)
-    #expect(smart != nil)
+    XCTAssertNotNil(smart)
 
     let loadAll = try await store.ruleList(for: .loadAll)
-    #expect(loadAll == nil)
+    XCTAssertNil(loadAll)
   }
 
-  @Test("LinkGuard detects IDN homographs, visible host mismatch, and sanitizes mailto:")
-  func linkGuardAndMailtoSanitization() {
-    #expect(LinkGuard.evaluate(URL(string: "javascript:alert(1)")!) == .blocked)
-    #expect(LinkGuard.evaluate(URL(string: "file:///etc/passwd")!) == .blocked)
-    #expect(LinkGuard.evaluate(URL(string: "shortcuts://run-shortcut")!) == .blocked)
+  func testLinkGuardAndMailtoSanitization() {
+    XCTAssertEqual(LinkGuard.evaluate(URL(string: "javascript:alert(1)")!), .blocked)
+    XCTAssertEqual(LinkGuard.evaluate(URL(string: "file:///etc/passwd")!), .blocked)
+    XCTAssertEqual(LinkGuard.evaluate(URL(string: "shortcuts://run-shortcut")!), .blocked)
 
     let punycode = LinkGuard.evaluate(URL(string: "https://xn--pple-43d.com/login")!)
-    #expect(
-      punycode
-        == .openExternal(URL(string: "https://xn--pple-43d.com/login")!, requiresWarning: true)
+    XCTAssertEqual(
+      punycode,
+      .openExternal(URL(string: "https://xn--pple-43d.com/login")!, requiresWarning: true)
     )
 
     let mismatch = LinkGuard.evaluate(
       URL(string: "https://phishing.example/login")!,
       visibleText: "https://bank.example.com"
     )
-    #expect(
-      mismatch
-        == .openExternal(URL(string: "https://phishing.example/login")!, requiresWarning: true)
+    XCTAssertEqual(
+      mismatch,
+      .openExternal(URL(string: "https://phishing.example/login")!, requiresWarning: true)
     )
 
     let clean = LinkGuard.evaluate(
       URL(string: "https://www.example.com/path")!,
       visibleText: "https://example.com/other"
     )
-    #expect(
-      clean == .openExternal(URL(string: "https://www.example.com/path")!, requiresWarning: false)
+    XCTAssertEqual(
+      clean,
+      .openExternal(URL(string: "https://www.example.com/path")!, requiresWarning: false)
     )
 
     let mailtoURL = URL(
@@ -317,24 +303,21 @@ struct HTMLSanitizerTests {
         "mailto:alice@example.com?cc=bob@example.com&subject=Hello%0D%0ABcc:evil@example.com&body=Hi&attach=/etc/passwd&from=spoof@example.com&x-custom=1"
     )!
     let mailtoDecision = LinkGuard.evaluate(mailtoURL)
-    #expect(
-      mailtoDecision
-        == .openMailto(
-          MailtoDraft(
-            to: ["alice@example.com"],
-            cc: ["bob@example.com"],
-            bcc: [],
-            subject: "HelloBcc:evil@example.com",
-            body: "Hi"
-          )
+    XCTAssertEqual(
+      mailtoDecision,
+      .openMailto(
+        MailtoDraft(
+          to: ["alice@example.com"],
+          cc: ["bob@example.com"],
+          bcc: [],
+          subject: "HelloBcc:evil@example.com",
+          body: "Hi"
         )
+      )
     )
   }
 
-  @Test(
-    "Neutralizes nested </style> breakouts, double-backslash escapes, and property-fusion bypasses"
-  )
-  func neutralizesStyleBreakoutsDoubleEscapesAndPropertyFusion() {
+  func testNeutralizesStyleBreakoutsDoubleEscapesAndPropertyFusion() {
     let raw = """
       <style>
         .a { color: red; } </st</\\73tyleyle><script>alert(1)</script><style>
@@ -348,33 +331,29 @@ struct HTMLSanitizerTests {
     let result = sanitizer.sanitize(raw, policy: .smartTrackersAndPixels, messageNonce: "n1")
     let html = result.html
 
-    // Extract every <style>...</style> block and verify zero raw '<' and zero raw '\' inside
     let styleRegex = try! NSRegularExpression(pattern: #"(?is)<style>(.*?)</style>"#)
     let nsHTML = html as NSString
     let matches = styleRegex.matches(
       in: html,
       range: NSRange(location: 0, length: nsHTML.length)
     )
-    #expect(!matches.isEmpty)
+    XCTAssertFalse(matches.isEmpty)
     for match in matches {
       let cssText = nsHTML.substring(with: match.range(at: 1))
-      #expect(!cssText.contains("<"))
-      #expect(!cssText.contains("\\"))
+      XCTAssertFalse(cssText.contains("<"))
+      XCTAssertFalse(cssText.contains("\\"))
     }
 
-    #expect(!html.contains("<script"))
-    #expect(!html.contains("<img"))
-    #expect(!html.contains("position: fixed"))
-    #expect(!html.contains("behavior:"))
-    #expect(!html.contains("@import"))
-    #expect(html.contains("color: blue"))
-    #expect(html.contains("color: navy"))
+    XCTAssertFalse(html.contains("<script"))
+    XCTAssertFalse(html.contains("<img"))
+    XCTAssertFalse(html.contains("position: fixed"))
+    XCTAssertFalse(html.contains("behavior:"))
+    XCTAssertFalse(html.contains("@import"))
+    XCTAssertTrue(html.contains("color: blue"))
+    XCTAssertTrue(html.contains("color: navy"))
   }
 
-  @Test(
-    "Strips !important tracking pixels and hidden content/mask-image URLs under smartTrackersAndPixels"
-  )
-  func stripsImportantPixelsAndHiddenMaskContentURLs() {
+  func testStripsImportantPixelsAndHiddenMaskContentURLs() {
     let raw = """
       <style>
         .px { width: 1px !important; opacity: 0 !important; content: url("https://track.example/c.png"); mask-image: url("https://track.example/m.png"); -webkit-mask-image: url("https://track.example/wm.png"); }
@@ -383,15 +362,49 @@ struct HTMLSanitizerTests {
       """
 
     let result = sanitizer.sanitize(raw, policy: .smartTrackersAndPixels, messageNonce: "n1")
-    #expect(result.blockedImageCount == 1)
-    #expect(!result.html.contains("track.example/px.png"))
-    #expect(!result.html.contains("track.example/c.png"))
-    #expect(!result.html.contains("track.example/m.png"))
-    #expect(!result.html.contains("track.example/wm.png"))
+    XCTAssertEqual(result.blockedImageCount, 1)
+    XCTAssertFalse(result.html.contains("track.example/px.png"))
+    XCTAssertFalse(result.html.contains("track.example/c.png"))
+    XCTAssertFalse(result.html.contains("track.example/m.png"))
+    XCTAssertFalse(result.html.contains("track.example/wm.png"))
   }
 
-  @Test("Resolves non-alphanumeric messageNonce and CID containing literal % end-to-end")
-  func resolvesNonAlphanumericNonceAndPercentCID() {
+  func testNeutralizesDisallowedImageSetCalls() {
+    let raw = """
+      <style>
+        .svgset { background-image: image-set("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" 1x); }
+        .cidset { background-image: -webkit-image-set("mail-cid://other-nonce/secret.png" 1x); }
+        .hidden { display: none; background-image: image-set("https://tracker.example/open" 1x); }
+        .tiny { width: 1px; background-image: -webkit-image-set(url("https://tracker.example/nested") 1x, "https://tracker.example/bare" 2x); }
+        .hero { background-image: image-set("https://example.com/hero.png" 1x, "https://example.com/hero@2x.png" 2x); }
+        .raster { background-image: image-set("data:image/png;base64,iVBORw0KGgo=" 1x); }
+      </style>
+      <div style="width: 1px; background-image: image-set('https://tracker.example/inline-open' 1x);"></div>
+      """
+
+    let blockAll = sanitizer.sanitize(raw, policy: .blockAll, messageNonce: "n1")
+    XCTAssertFalse(blockAll.html.contains("data:image/svg+xml"))
+    XCTAssertFalse(blockAll.html.contains("mail-cid://other-nonce"))
+    XCTAssertFalse(blockAll.html.contains("tracker.example/open"))
+    XCTAssertFalse(blockAll.html.contains("tracker.example/nested"))
+    XCTAssertFalse(blockAll.html.contains("tracker.example/bare"))
+    XCTAssertFalse(blockAll.html.contains("tracker.example/inline-open"))
+    XCTAssertFalse(blockAll.html.contains("example.com/hero.png"))
+    XCTAssertTrue(blockAll.html.contains("data:image/png;base64,iVBORw0KGgo="))
+
+    let smart = sanitizer.sanitize(raw, policy: .smartTrackersAndPixels, messageNonce: "n1")
+    XCTAssertFalse(smart.html.contains("data:image/svg+xml"))
+    XCTAssertFalse(smart.html.contains("mail-cid://other-nonce"))
+    XCTAssertFalse(smart.html.contains("tracker.example/open"))
+    XCTAssertFalse(smart.html.contains("tracker.example/nested"))
+    XCTAssertFalse(smart.html.contains("tracker.example/bare"))
+    XCTAssertFalse(smart.html.contains("tracker.example/inline-open"))
+    XCTAssertTrue(smart.html.contains("example.com/hero.png"))
+    XCTAssertTrue(smart.html.contains("example.com/hero@2x.png"))
+    XCTAssertTrue(smart.html.contains("data:image/png;base64,iVBORw0KGgo="))
+  }
+
+  func testResolvesNonAlphanumericNonceAndPercentCID() {
     let rawNonce = "acct_1:msg_2"
     let rawCID = "logo%20v1.png"
     let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02])
@@ -402,14 +415,13 @@ struct HTMLSanitizerTests {
       messageNonce: rawNonce
     )
 
-    // Extract the rewritten mail-cid:// URL from sanitized HTML
     let urlRegex = try! NSRegularExpression(pattern: #"mail-cid://[^"'\s>]+"#)
     let nsHTML = sanitized.html as NSString
     let match = urlRegex.firstMatch(
       in: sanitized.html,
       range: NSRange(location: 0, length: nsHTML.length)
     )
-    #expect(match != nil)
+    XCTAssertNotNil(match)
     let rewrittenURLString = nsHTML.substring(with: match!.range)
     let rewrittenURL = URL(string: rewrittenURLString)!
 
@@ -417,6 +429,6 @@ struct HTMLSanitizerTests {
     handler.registerAttachments([rawCID: pngBytes], forMessageNonce: rawNonce)
 
     let resolved = handler.resolve(url: rewrittenURL)
-    #expect((try? resolved.get()) == CIDResolvedResource(data: pngBytes, mimeType: "image/png"))
+    XCTAssertEqual(try? resolved.get(), CIDResolvedResource(data: pngBytes, mimeType: "image/png"))
   }
 }

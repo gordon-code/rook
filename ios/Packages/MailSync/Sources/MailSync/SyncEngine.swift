@@ -7,21 +7,29 @@ import MailStore
 public struct LoadedThreadContent: Sendable, Equatable {
   public let messages: [Message]
   public let attachments: [Attachment]
-  public let inlineCIDData: [String: Data]
+  public let inlineCIDDataByMessageId: [String: [String: Data]]
 
   public init(
     messages: [Message],
     attachments: [Attachment],
-    inlineCIDData: [String: Data]
+    inlineCIDDataByMessageId: [String: [String: Data]]
   ) {
     self.messages = messages
     self.attachments = attachments
-    self.inlineCIDData = inlineCIDData
+    self.inlineCIDDataByMessageId = inlineCIDDataByMessageId
   }
 }
 
 public actor SyncEngine {
   private static let maxInlineAttachmentBytes = 25 * 1024 * 1024
+  private static let maxBackfillPagesPerFolder = 5
+  private static let maxConcurrentInlineDownloads = 4
+
+  private struct DebouncedDraftSave {
+    let token: UUID
+    let accountId: UUID
+    let task: Task<Void, Never>
+  }
 
   private let database: MailDatabase
   private let bodyDiskStore: BodyDiskStore
@@ -36,7 +44,8 @@ public actor SyncEngine {
   private var onUnreadCountChanged: (@Sendable () async -> Void)?
   private var inFlightSyncs: [UUID: Task<Void, Error>] = [:]
   private var backfillTasks: [UUID: Task<Void, Never>] = [:]
-  private var debouncedDraftSaves: [UUID: Task<Void, Never>] = [:]
+  private var debouncedDraftSaves: [UUID: DebouncedDraftSave] = [:]
+  private var removedAccountIds: Set<UUID> = []
   private var authUpdatesTask: Task<Void, Never>?
 
   public init(
@@ -65,7 +74,19 @@ public actor SyncEngine {
     authUpdatesTask?.cancel()
     for task in inFlightSyncs.values { task.cancel() }
     for task in backfillTasks.values { task.cancel() }
-    for task in debouncedDraftSaves.values { task.cancel() }
+    for save in debouncedDraftSaves.values { save.task.cancel() }
+  }
+
+  public func cancelAllWork(for accountId: UUID) {
+    removedAccountIds.insert(accountId)
+    inFlightSyncs[accountId]?.cancel()
+    inFlightSyncs.removeValue(forKey: accountId)
+    backfillTasks[accountId]?.cancel()
+    backfillTasks.removeValue(forKey: accountId)
+    for (draftId, save) in debouncedDraftSaves where save.accountId == accountId {
+      save.task.cancel()
+      debouncedDraftSaves.removeValue(forKey: draftId)
+    }
   }
 
   public func start(
@@ -134,7 +155,32 @@ public actor SyncEngine {
     try await task.value
   }
 
+  public func persistRemoteSearchMessages(
+    _ messages: [Message],
+    accountId: UUID
+  ) async throws {
+    guard !messages.isEmpty, !removedAccountIds.contains(accountId) else { return }
+    let currentNow = now()
+    try await database.writer.write { db in
+      guard try MailDatabase.fetchAccount(id: accountId, in: db) != nil else { return }
+      let overlayIds = try OutboxStore.activeOverlayMessageIds(
+        accountId: accountId,
+        now: currentNow,
+        tombstoneTTL: tombstoneTTL,
+        in: db
+      )
+      let merged = try Self.applyOverlayGuard(
+        incoming: messages,
+        accountId: accountId,
+        overlayIds: overlayIds,
+        in: db
+      )
+      try ThreadMaterializer.upsertMessages(merged, in: db)
+    }
+  }
+
   private func performSync(accountId: UUID) async throws {
+    guard !removedAccountIds.contains(accountId) else { return }
     let account = try await database.writer.read { db in
       try MailDatabase.fetchAccount(id: accountId, in: db)
     }
@@ -164,14 +210,20 @@ public actor SyncEngine {
       }
     }
 
-    if existingCursors.isEmpty {
-      try await performInitialSync(account: account, provider: provider)
-    } else {
-      try await performDeltaSync(
-        account: account,
-        provider: provider,
-        cursors: existingCursors
-      )
+    do {
+      if existingCursors.isEmpty {
+        try await performInitialSync(account: account, provider: provider)
+      } else {
+        try await performDeltaSync(
+          account: account,
+          provider: provider,
+          cursors: existingCursors
+        )
+      }
+    } catch MailError.invalidGrant {
+      try? await database.updateAuthState(accountId: accountId, authState: .needsReauth)
+      await outboxProcessor.pauseForInvalidGrant(accountId: accountId)
+      throw MailError.invalidGrant
     }
 
     await onUnreadCountChanged?()
@@ -465,50 +517,72 @@ public actor SyncEngine {
     account: Account,
     provider: any MailProvider
   ) {
-    guard backfillTasks[account.id] == nil else { return }
-    backfillTasks[account.id] = Task { [weak self] in
+    let accountId = account.id
+    guard !removedAccountIds.contains(accountId), backfillTasks[accountId] == nil else { return }
+    backfillTasks[accountId] = Task { [weak self] in
       guard let self else { return }
       let folders: [FolderFlags] = [.archive, .trash, .sent]
       for folder in folders {
         if Task.isCancelled { break }
+        if await self.isAccountRemoved(accountId) { break }
         var cursor: String?
         var hasMore = true
-        while hasMore && !Task.isCancelled {
-          guard
-            let page = try? await provider.fetchFolderBackfill(
+        var pageCount = 0
+        while hasMore && !Task.isCancelled && pageCount < Self.maxBackfillPagesPerFolder {
+          pageCount += 1
+          let page: FolderBackfillPage
+          do {
+            page = try await provider.fetchFolderBackfill(
               account: account,
               folder: folder,
               cursor: cursor
             )
-          else {
+          } catch {
+            self.logger.notice(
+              "Folder backfill failed for account \(accountId.uuidString) folder \(folder.rawValue): \(error.localizedDescription)"
+            )
             break
           }
+          if Task.isCancelled { break }
+          if await self.isAccountRemoved(accountId) { break }
           let currentNow = self.now()
-          try? await self.database.writer.write { db in
-            let overlayIds = try OutboxStore.activeOverlayMessageIds(
-              accountId: account.id,
-              now: currentNow,
-              tombstoneTTL: self.tombstoneTTL,
-              in: db
+          do {
+            try await self.database.writer.write { db in
+              guard try MailDatabase.fetchAccount(id: accountId, in: db) != nil else { return }
+              let overlayIds = try OutboxStore.activeOverlayMessageIds(
+                accountId: accountId,
+                now: currentNow,
+                tombstoneTTL: self.tombstoneTTL,
+                in: db
+              )
+              let merged = try Self.applyOverlayGuard(
+                incoming: page.messages,
+                accountId: accountId,
+                overlayIds: overlayIds,
+                in: db
+              )
+              try ThreadMaterializer.upsertMessages(
+                merged,
+                attachments: page.attachments,
+                in: db
+              )
+            }
+          } catch {
+            self.logger.notice(
+              "Folder backfill DB write failed for account \(accountId.uuidString) folder \(folder.rawValue): \(error.localizedDescription)"
             )
-            let merged = try Self.applyOverlayGuard(
-              incoming: page.messages,
-              accountId: account.id,
-              overlayIds: overlayIds,
-              in: db
-            )
-            try ThreadMaterializer.upsertMessages(
-              merged,
-              attachments: page.attachments,
-              in: db
-            )
+            break
           }
           cursor = page.nextCursor
           hasMore = page.hasMore
         }
       }
-      await self.clearBackfillTask(accountId: account.id)
+      await self.clearBackfillTask(accountId: accountId)
     }
+  }
+
+  private func isAccountRemoved(_ accountId: UUID) -> Bool {
+    removedAccountIds.contains(accountId)
   }
 
   private func clearBackfillTask(accountId: UUID) {
@@ -521,6 +595,9 @@ public actor SyncEngine {
     accountId: UUID,
     threadId: String
   ) async throws -> LoadedThreadContent {
+    guard !removedAccountIds.contains(accountId) else {
+      throw CancellationError()
+    }
     let account = try await database.writer.read { db in
       try MailDatabase.fetchAccount(id: accountId, in: db)
     }
@@ -529,10 +606,37 @@ public actor SyncEngine {
     }
 
     let fetched = try await provider.fetchThreadMessages(account: account, threadId: threadId)
+    guard !removedAccountIds.contains(accountId), !Task.isCancelled else {
+      throw CancellationError()
+    }
+
+    let messageIds = Array(
+      Set(fetched.messages.map(\.messageId) + fetched.attachments.map(\.messageId))
+    )
+    let existingLocalPaths = try await database.writer.read { db -> [String: String] in
+      var map: [String: String] = [:]
+      for msgId in messageIds {
+        let rows = try MailDatabase.fetchAttachments(
+          accountId: accountId,
+          messageId: msgId,
+          in: db
+        )
+        for row in rows {
+          if let path = row.localFilePath {
+            map["\(row.messageId)|\(row.id)"] = path
+          }
+        }
+      }
+      return map
+    }
+
     var hydratedMessages: [Message] = []
     hydratedMessages.reserveCapacity(fetched.messages.count)
 
     for var msg in fetched.messages {
+      guard !removedAccountIds.contains(accountId), !Task.isCancelled else {
+        throw CancellationError()
+      }
       if !msg.bodyText.isEmpty {
         let data = Data(msg.bodyText.utf8)
         let path = try bodyDiskStore.writeBody(accountId: accountId, data: data)
@@ -541,44 +645,142 @@ public actor SyncEngine {
       hydratedMessages.append(msg)
     }
 
-    var hydratedAttachments: [Attachment] = []
-    hydratedAttachments.reserveCapacity(fetched.attachments.count)
-    var inlineCIDData: [String: Data] = [:]
+    var hydratedAttachments = fetched.attachments
+    var inlineCIDDataByMessageId: [String: [String: Data]] = [:]
+    var downloadIndices: [Int] = []
 
-    for var attachment in fetched.attachments {
-      if attachment.isInline,
-        attachment.sizeBytes <= Self.maxInlineAttachmentBytes
+    for index in hydratedAttachments.indices {
+      var attachment = hydratedAttachments[index]
+      if attachment.localFilePath == nil,
+        let cachedPath = existingLocalPaths["\(attachment.messageId)|\(attachment.id)"]
       {
-        var data: Data?
-        if let existingPath = attachment.localFilePath {
-          data = try? bodyDiskStore.readBody(accountId: accountId, relativePath: existingPath)
+        attachment.localFilePath = cachedPath
+        hydratedAttachments[index] = attachment
+      }
+
+      guard attachment.isInline, attachment.sizeBytes <= Self.maxInlineAttachmentBytes else {
+        continue
+      }
+
+      var resolvedData: Data?
+      if let existingPath = attachment.localFilePath {
+        resolvedData = try? bodyDiskStore.readBody(
+          accountId: accountId,
+          relativePath: existingPath
+        )
+      }
+
+      if resolvedData == nil, let embedded = attachment.inlineData,
+        embedded.count <= Self.maxInlineAttachmentBytes
+      {
+        guard !removedAccountIds.contains(accountId), !Task.isCancelled else {
+          throw CancellationError()
         }
-        if data == nil {
-          let downloaded = try await provider.downloadAttachment(
-            account: account,
-            messageId: attachment.messageId,
-            attachmentId: attachment.id
-          )
-          if downloaded.count <= Self.maxInlineAttachmentBytes {
-            let path = try bodyDiskStore.writeBody(accountId: accountId, data: downloaded)
-            attachment.localFilePath = path
-            data = downloaded
-          }
-        }
-        if let data, let cid = attachment.contentId {
+        let path = try bodyDiskStore.writeBody(accountId: accountId, data: embedded)
+        attachment.localFilePath = path
+        hydratedAttachments[index] = attachment
+        resolvedData = embedded
+      }
+
+      if let data = resolvedData {
+        if let cid = attachment.contentId {
           let normalizedCID = cid.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
           if !normalizedCID.isEmpty {
-            inlineCIDData[normalizedCID] = data
+            inlineCIDDataByMessageId[attachment.messageId, default: [:]][normalizedCID] = data
+          }
+        }
+      } else {
+        downloadIndices.append(index)
+      }
+    }
+
+    if !downloadIndices.isEmpty {
+      let bodyStore = self.bodyDiskStore
+      let logger = self.logger
+      var downloadedByIndex: [Int: Data] = [:]
+
+      await withTaskGroup(of: (Int, Data?).self) { group in
+        var nextPos = 0
+        let initialBatch = min(Self.maxConcurrentInlineDownloads, downloadIndices.count)
+        for _ in 0..<initialBatch {
+          let idx = downloadIndices[nextPos]
+          nextPos += 1
+          let att = hydratedAttachments[idx]
+          group.addTask {
+            do {
+              let data = try await provider.downloadAttachment(
+                account: account,
+                messageId: att.messageId,
+                attachmentId: att.id
+              )
+              return (idx, data)
+            } catch {
+              logger.notice(
+                "Inline attachment download failed (messageId=\(att.messageId), attachmentId=\(att.id)): \(error.localizedDescription)"
+              )
+              return (idx, nil)
+            }
+          }
+        }
+
+        while let (idx, maybeData) = await group.next() {
+          if let maybeData {
+            downloadedByIndex[idx] = maybeData
+          }
+          if nextPos < downloadIndices.count, !Task.isCancelled {
+            let nextIdx = downloadIndices[nextPos]
+            nextPos += 1
+            let att = hydratedAttachments[nextIdx]
+            group.addTask {
+              do {
+                let data = try await provider.downloadAttachment(
+                  account: account,
+                  messageId: att.messageId,
+                  attachmentId: att.id
+                )
+                return (nextIdx, data)
+              } catch {
+                logger.notice(
+                  "Inline attachment download failed (messageId=\(att.messageId), attachmentId=\(att.id)): \(error.localizedDescription)"
+                )
+                return (nextIdx, nil)
+              }
+            }
           }
         }
       }
-      hydratedAttachments.append(attachment)
+
+      guard !removedAccountIds.contains(accountId), !Task.isCancelled else {
+        throw CancellationError()
+      }
+
+      for (idx, downloaded) in downloadedByIndex
+      where downloaded.count <= Self.maxInlineAttachmentBytes {
+        var attachment = hydratedAttachments[idx]
+        let path = try bodyStore.writeBody(accountId: accountId, data: downloaded)
+        attachment.localFilePath = path
+        hydratedAttachments[idx] = attachment
+        if let cid = attachment.contentId {
+          let normalizedCID = cid.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+          if !normalizedCID.isEmpty {
+            inlineCIDDataByMessageId[attachment.messageId, default: [:]][normalizedCID] =
+              downloaded
+          }
+        }
+      }
+    }
+
+    guard !removedAccountIds.contains(accountId), !Task.isCancelled else {
+      throw CancellationError()
     }
 
     let currentNow = now()
     let finalMessages = hydratedMessages
     let finalAttachments = hydratedAttachments
     let guardedMessages = try await database.writer.write { db -> [Message] in
+      guard try MailDatabase.fetchAccount(id: accountId, in: db) != nil else {
+        return finalMessages
+      }
       let overlayIds = try OutboxStore.activeOverlayMessageIds(
         accountId: accountId,
         now: currentNow,
@@ -598,27 +800,41 @@ public actor SyncEngine {
     return LoadedThreadContent(
       messages: guardedMessages,
       attachments: finalAttachments,
-      inlineCIDData: inlineCIDData
+      inlineCIDDataByMessageId: inlineCIDDataByMessageId
     )
   }
 
   // MARK: - Coalesced Draft Sync, Send & Delete
 
+  private func resolveDraftAttachmentPaths(_ draft: Draft) -> Draft {
+    var resolved = draft
+    resolved.attachmentFilePaths = draft.attachmentFilePaths.map { path in
+      if path.hasPrefix("/") {
+        return path
+      }
+      return (try? bodyDiskStore.resolvedURL(forRelativePath: path).path) ?? path
+    }
+    return resolved
+  }
+
   public func saveDraftDebounced(
     _ draft: Draft,
     delay: Duration = .milliseconds(800)
   ) async throws {
+    guard !removedAccountIds.contains(draft.accountId) else { return }
     var localDraft = draft
     localDraft.draftVersion += 1
     localDraft.updatedAt = now()
     let persistedDraft = localDraft
 
     try await database.writer.write { db in
+      guard try MailDatabase.fetchAccount(id: draft.accountId, in: db) != nil else { return }
       try MailDatabase.upsertDraft(persistedDraft, in: db)
     }
 
-    debouncedDraftSaves[draft.localDraftId]?.cancel()
-    debouncedDraftSaves[draft.localDraftId] = Task { [weak self] in
+    let token = UUID()
+    debouncedDraftSaves[draft.localDraftId]?.task.cancel()
+    let task = Task { [weak self] in
       guard let self else { return }
       do {
         try await self.sleep(delay)
@@ -626,26 +842,60 @@ public actor SyncEngine {
         return
       }
       if Task.isCancelled { return }
-      await self.flushDebouncedDraftSave(localDraftId: draft.localDraftId)
+      await self.flushDebouncedDraftSave(localDraftId: draft.localDraftId, token: token)
     }
+    debouncedDraftSaves[draft.localDraftId] = DebouncedDraftSave(
+      token: token,
+      accountId: draft.accountId,
+      task: task
+    )
   }
 
-  private func flushDebouncedDraftSave(localDraftId: UUID) async {
+  private func flushDebouncedDraftSave(localDraftId: UUID, token: UUID) async {
     defer {
-      debouncedDraftSaves.removeValue(forKey: localDraftId)
+      if debouncedDraftSaves[localDraftId]?.token == token {
+        debouncedDraftSaves.removeValue(forKey: localDraftId)
+      }
     }
     try? await outboxProcessor.withDraftLock(localDraftId: localDraftId) {
-      let snapshot = try await self.database.writer.read { db in
-        try MailDatabase.fetchDraft(localDraftId: localDraftId, in: db)
+      guard !Task.isCancelled else { return }
+      let snapshotAndDeleteCheck = try await self.database.writer.read {
+        db -> (Draft?, Bool) in
+        let draft = try MailDatabase.fetchDraft(localDraftId: localDraftId, in: db)
+        guard let draft else { return (nil, false) }
+        let pending = try OutboxStore.fetchPending(
+          accountId: draft.accountId,
+          targetType: .draft,
+          targetId: localDraftId.uuidString,
+          in: db
+        )
+        let hasActiveDelete = pending.contains {
+          $0.op == .deleteDraft
+            && ($0.state == .queued || $0.state == .inFlight || $0.state == .failed)
+        }
+        return (draft, hasActiveDelete)
       }
-      guard var current = snapshot, current.sendState == .editing else { return }
+      guard var current = snapshotAndDeleteCheck.0,
+        !snapshotAndDeleteCheck.1,
+        current.sendState == .editing
+      else {
+        return
+      }
+      if await self.isAccountRemoved(current.accountId) {
+        return
+      }
+
       let draftAccountId = current.accountId
       let account = try await self.database.writer.read { db in
         try MailDatabase.fetchAccount(id: draftAccountId, in: db)
       }
       guard let account, let provider = self.providers[account.provider] else { return }
 
-      let saved = try await provider.saveDraft(account: account, draft: current)
+      let resolvedDraft = await self.resolveDraftAttachmentPaths(current)
+      let saved = try await provider.saveDraft(account: account, draft: resolvedDraft)
+      let removedAfterSave = await self.isAccountRemoved(draftAccountId)
+      guard !Task.isCancelled, !removedAfterSave else { return }
+
       current.serverDraftId = saved.serverDraftId
       current.draftVersion = max(current.draftVersion, saved.draftVersion)
       current.updatedAt = saved.updatedAt
@@ -671,7 +921,7 @@ public actor SyncEngine {
   }
 
   public func sendDraft(_ draft: Draft) async throws {
-    debouncedDraftSaves[draft.localDraftId]?.cancel()
+    debouncedDraftSaves[draft.localDraftId]?.task.cancel()
     debouncedDraftSaves.removeValue(forKey: draft.localDraftId)
 
     var updated = draft
@@ -687,7 +937,7 @@ public actor SyncEngine {
   }
 
   public func deleteDraft(_ draft: Draft) async throws {
-    debouncedDraftSaves[draft.localDraftId]?.cancel()
+    debouncedDraftSaves[draft.localDraftId]?.task.cancel()
     debouncedDraftSaves.removeValue(forKey: draft.localDraftId)
 
     try await outboxProcessor.enqueueDraftDelete(
@@ -714,6 +964,7 @@ public actor SyncEngine {
     accountId: UUID
   ) async throws {
     let currentNow = now()
+    let activeDebouncedDraftIds = Set(debouncedDraftSaves.keys)
     try await database.writer.write { db in
       let existingLocal = try MailDatabase.fetchDrafts(accountId: accountId, in: db)
       let cutoff = currentNow.addingTimeInterval(-tombstoneTTL).timeIntervalSince1970
@@ -765,11 +1016,25 @@ public actor SyncEngine {
           if local.sendState == .queuedToSend || local.sendState == .sending {
             continue
           }
-          if local.draftVersion > remote.draftVersion {
+          if activeDebouncedDraftIds.contains(local.localDraftId) {
             continue
           }
-          var merged = remote
-          merged = Draft(
+          let pendingDraftMutations = try OutboxStore.fetchPending(
+            accountId: accountId,
+            targetType: .draft,
+            targetId: local.localDraftId.uuidString,
+            in: db
+          )
+          let hasActiveDraftMutation = pendingDraftMutations.contains {
+            $0.state == .queued || $0.state == .inFlight || $0.state == .failed
+          }
+          if hasActiveDraftMutation {
+            continue
+          }
+          if remote.updatedAt <= local.updatedAt && local.draftVersion > remote.draftVersion {
+            continue
+          }
+          let merged = Draft(
             localDraftId: local.localDraftId,
             serverDraftId: remote.serverDraftId,
             draftVersion: remote.draftVersion,

@@ -15,6 +15,7 @@ export class ApnsAuthDO extends DurableObject<Env> {
   private cachedJwt: string | null = null;
   private mintedAtSec = 0;
   private signingKey: CryptoKey | null = null;
+  private mintInFlight: Promise<string> | null = null;
 
   private async getSigningKey(): Promise<CryptoKey> {
     if (this.signingKey) {
@@ -40,6 +41,19 @@ export class ApnsAuthDO extends DurableObject<Env> {
       return this.cachedJwt;
     }
 
+    if (this.mintInFlight) {
+      return this.mintInFlight;
+    }
+
+    this.mintInFlight = this.mintOrLoadProviderToken(nowSec);
+    try {
+      return await this.mintInFlight;
+    } finally {
+      this.mintInFlight = null;
+    }
+  }
+
+  private async mintOrLoadProviderToken(nowSec: number): Promise<string> {
     const stored = await this.ctx.storage.get<ApnsJwtCacheEntry>(APNS_JWT_CACHE_KEY);
     if (
       stored &&

@@ -298,6 +298,19 @@ public struct Attachment: Codable, Hashable, Sendable, Identifiable {
   public let sizeBytes: Int
   public let isInline: Bool
   public var localFilePath: String?
+  public var inlineData: Data?
+
+  enum CodingKeys: String, CodingKey {
+    case id
+    case accountId
+    case messageId
+    case contentId
+    case filename
+    case mimeType
+    case sizeBytes
+    case isInline
+    case localFilePath
+  }
 
   public init(
     id: String,
@@ -308,7 +321,8 @@ public struct Attachment: Codable, Hashable, Sendable, Identifiable {
     mimeType: String,
     sizeBytes: Int,
     isInline: Bool,
-    localFilePath: String? = nil
+    localFilePath: String? = nil,
+    inlineData: Data? = nil
   ) {
     self.id = id
     self.accountId = accountId
@@ -319,6 +333,7 @@ public struct Attachment: Codable, Hashable, Sendable, Identifiable {
     self.sizeBytes = sizeBytes
     self.isInline = isInline
     self.localFilePath = localFilePath
+    self.inlineData = inlineData
   }
 }
 

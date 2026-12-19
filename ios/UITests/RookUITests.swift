@@ -192,6 +192,7 @@ final class RookUITests: XCTestCase {
     sendBtn.tap()
 
     XCTAssertFalse(sendBtn.waitForExistence(timeout: 3))
+    XCTAssertFalse(app.staticTexts["UI Test Draft"].waitForExistence(timeout: 3))
   }
 
   // MARK: - Flow 5: HTML Dark Mode, Light Mode Toggle & Remote Image Banner Override

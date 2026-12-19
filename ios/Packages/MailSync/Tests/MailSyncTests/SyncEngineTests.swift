@@ -309,8 +309,8 @@ struct SyncEngineTests {
     )
 
     try await outbox.enqueueThreadMutation(accountId: account.id, threadIds: ["t1"], op: .archive)
-    // Wait for first and second attempts to settle into .needsReauth pause.
-    try await Task.sleep(for: .milliseconds(150))
+    // Wait deterministically for first and second attempts to settle into .needsReauth pause.
+    await outbox.flushAccount(accountId: account.id)
 
     // Verify isDraft message was NEVER sent to batchModify.
     let allBatchIds = provider.recordedBatchRequests.flatMap(\.messageIds)
@@ -720,7 +720,7 @@ struct SyncEngineTests {
 
     let loaded = try await engine.loadThreadContent(accountId: account.id, threadId: "t-hyd")
     #expect(loaded.messages.first?.bodyFilePath != nil)
-    #expect(loaded.inlineCIDData["logo1"] == inlineData)
+    #expect(loaded.inlineCIDDataByMessageId["m-hyd"]?["logo1"] == inlineData)
   }
 
   @Test("Coalesced draft save, serverDraftId checkpoint before send, and cancelQueuedSend")
@@ -749,6 +749,16 @@ struct SyncEngineTests {
       return draft.serverDraftId ?? "unexpected"
     }
 
+    let (saveStream, saveContinuation) = AsyncStream.makeStream(of: Void.self)
+    provider.saveDraftHandler = { _, draft in
+      saveContinuation.yield()
+      return DraftSaveResult(
+        serverDraftId: draft.serverDraftId ?? "srv-draft-1",
+        draftVersion: draft.draftVersion + 1,
+        updatedAt: Date()
+      )
+    }
+
     let outbox = OutboxProcessor(
       database: env.db,
       bodyDiskStore: env.bodyStore,
@@ -761,7 +771,7 @@ struct SyncEngineTests {
       bodyDiskStore: env.bodyStore,
       providers: [.graph: provider],
       outboxProcessor: outbox,
-      sleep: { _ in try await Task.sleep(for: .milliseconds(20)) }
+      sleep: { _ in await Task.yield() }
     )
 
     let localDraftId = UUID()
@@ -784,7 +794,10 @@ struct SyncEngineTests {
     try await engine.saveDraftDebounced(draft, delay: .milliseconds(20))
     draft.subject = "V2"
     try await engine.saveDraftDebounced(draft, delay: .milliseconds(20))
-    try await Task.sleep(for: .milliseconds(60))
+    var saveIter = saveStream.makeAsyncIterator()
+    _ = await saveIter.next()
+    // Reset saveDraftHandler so subsequent sendDraft doesn't block or alter recordedSaveDrafts unexpectedly
+    provider.saveDraftHandler = nil
 
     #expect(provider.recordedSaveDrafts.count == 1)
     #expect(provider.recordedSaveDrafts.first?.subject == "V2")
@@ -1046,7 +1059,9 @@ struct SyncEngineTests {
       scope: "https://mail.google.com/"
     )
     try await tokenManager.storeTokens(bundle, for: account)
-    try await Task.sleep(for: .milliseconds(50))
+    for _ in 0..<20 {
+      await Task.yield()
+    }
 
     let inFlightAfter = try await env.db.writer.read { db in
       try String.fetchOne(
@@ -1315,5 +1330,532 @@ struct SyncEngineTests {
     }
     #expect(!drafts.contains { $0.serverDraftId == "srv-del-confirmed" })
     #expect(drafts.filter { $0.serverDraftId == "srv-del-queued" }.count == 1)
+  }
+
+  @Test("deleteDraft immediately removes local draft row and deletes server draft via outbox")
+  func testDeleteDraftEndToEnd() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-del-e2e",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await env.db.upsertAccount(account)
+
+    let localDraftId = UUID()
+    let attachPath = try env.bodyStore.writeDraftAttachment(
+      accountId: account.id,
+      localDraftId: localDraftId,
+      data: Data("attachment".utf8),
+      originalFilename: "notes.txt"
+    )
+    let draft = Draft(
+      localDraftId: localDraftId,
+      serverDraftId: "srv-draft-del-1",
+      accountId: account.id,
+      fromAddress: "user@example.com",
+      to: ["to@example.com"],
+      subject: "Discard Me",
+      attachmentFilePaths: [attachPath]
+    )
+    try await env.db.writer.write { db in
+      try MailDatabase.upsertDraft(draft, in: db)
+    }
+
+    let provider = MockSyncMailProvider(kind: .gmail)
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: false)
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      outboxProcessor: outbox
+    )
+
+    try await engine.deleteDraft(draft)
+
+    // Local draft row and attachments are removed immediately even while offline.
+    let localAfterDelete = try await env.db.writer.read { db in
+      try MailDatabase.fetchDraft(localDraftId: localDraftId, in: db)
+    }
+    #expect(localAfterDelete == nil)
+    #expect(throws: Error.self) {
+      _ = try env.bodyStore.readFile(atRelativePath: attachPath)
+    }
+
+    // Once flushed, provider.deleteDraft receives the serverDraftId from payloadJson.
+    let onlineOutbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    await onlineOutbox.flushAccount(accountId: account.id)
+    #expect(provider.recordedDeletedDraftIds == ["srv-draft-del-1"])
+  }
+
+  @Test("MockNetworkMonitor offline to online transition wakes pending outbox")
+  func testOfflineToOnlineWake() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-wake",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await env.db.upsertAccount(account)
+    let msg = Message(
+      accountId: account.id,
+      messageId: "m-wake",
+      threadId: "t-wake",
+      fromAddress: "a@example.com",
+      fromName: "A",
+      toAddresses: ["user@example.com"],
+      date: Date(timeIntervalSince1970: 100),
+      isRead: false,
+      folderFlags: .inbox,
+      subject: "Wake",
+      snippet: "Wake"
+    )
+    try await env.db.writer.write { db in
+      try ThreadMaterializer.upsertMessages([msg], in: db)
+    }
+
+    let network = MockNetworkMonitor(connected: false)
+    let provider = MockSyncMailProvider(kind: .gmail)
+    let (batchStream, batchContinuation) = AsyncStream.makeStream(of: Void.self)
+    provider.batchMutationHandler = { _, req in
+      batchContinuation.yield()
+      return BatchMutationResult(succeededIds: req.messageIds, failed: [])
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: network
+    )
+    await outbox.start()
+    try await outbox.enqueueThreadMutation(
+      accountId: account.id,
+      threadIds: ["t-wake"],
+      op: .archive
+    )
+    #expect(provider.recordedBatchRequests.isEmpty)
+
+    network.setConnected(true)
+    var iter = batchStream.makeAsyncIterator()
+    _ = await iter.next()
+    #expect(provider.recordedBatchRequests.count == 1)
+    #expect(provider.recordedBatchRequests.first?.messageIds == ["m-wake"])
+  }
+
+  @Test("cancelQueuedDraftSend serializes with withDraftLock during in-flight send")
+  func testCancelQueuedDraftSendLockSafety() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-cancel-lock",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await env.db.upsertAccount(account)
+
+    let draftId = UUID()
+    let draft = Draft(
+      localDraftId: draftId,
+      serverDraftId: "srv-lock-1",
+      sendState: .editing,
+      accountId: account.id,
+      fromAddress: "user@example.com",
+      to: ["to@example.com"],
+      subject: "Lock Test"
+    )
+    try await env.db.writer.write { db in
+      try MailDatabase.upsertDraft(draft, in: db)
+    }
+
+    let (sendStartedStream, sendStartedCont) = AsyncStream.makeStream(of: Void.self)
+    let (releaseSendStream, releaseSendCont) = AsyncStream.makeStream(of: Void.self)
+
+    let provider = MockSyncMailProvider(kind: .gmail)
+    provider.sendMessageHandler = { _, _ in
+      sendStartedCont.yield()
+      var iter = releaseSendStream.makeAsyncIterator()
+      _ = await iter.next()
+      return "sent-1"
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    try await outbox.enqueueDraftSend(accountId: account.id, localDraftId: draftId)
+
+    var startedIter = sendStartedStream.makeAsyncIterator()
+    _ = await startedIter.next()
+
+    // While sendMessage is in-flight holding the draft lock, cancelQueuedDraftSend must wait
+    // and then return false (or not revert a sent/sending draft).
+    let cancelTask = Task {
+      try await outbox.cancelQueuedDraftSend(accountId: account.id, localDraftId: draftId)
+    }
+    releaseSendCont.yield()
+    _ = try await cancelTask.value
+    await outbox.flushAccount(accountId: account.id)
+
+    let finalDraft = try await env.db.writer.read { db in
+      try MailDatabase.fetchDraft(localDraftId: draftId, in: db)
+    }
+    #expect(finalDraft == nil)
+    #expect(provider.recordedSentDrafts.count == 1)
+  }
+
+  @Test(
+    "loadThreadContent isolates inline CIDs per message, reuses cached files, and tolerates 404"
+  )
+  func testInlineCIDIsolationCacheReuseAnd404Tolerance() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-cid-iso",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await env.db.upsertAccount(account)
+
+    let imgA = Data([0x89, 0x50, 0x4E, 0x47, 0x01])
+    let imgB = Data([0x89, 0x50, 0x4E, 0x47, 0x02])
+    let embeddedData = Data([0x89, 0x50, 0x4E, 0x47, 0x03])
+    let downloadCalls = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    let provider = MockSyncMailProvider(kind: .gmail)
+    provider.threadMessagesHandler = { _, _ in
+      let m1 = Message(
+        accountId: account.id,
+        messageId: "m1",
+        threadId: "t-cid",
+        fromAddress: "a@example.com",
+        fromName: "A",
+        toAddresses: ["user@example.com"],
+        date: Date(timeIntervalSince1970: 100),
+        isRead: false,
+        folderFlags: .inbox,
+        subject: "CID Isolation",
+        snippet: "Hi",
+        bodyText: "<img src=\"cid:shared\">",
+        hasAttachments: true
+      )
+      let m2 = Message(
+        accountId: account.id,
+        messageId: "m2",
+        threadId: "t-cid",
+        fromAddress: "b@example.com",
+        fromName: "B",
+        toAddresses: ["user@example.com"],
+        date: Date(timeIntervalSince1970: 200),
+        isRead: false,
+        folderFlags: .inbox,
+        subject: "CID Isolation",
+        snippet: "Re",
+        bodyText: "<img src=\"cid:shared\"><img src=\"cid:embedded\"><img src=\"cid:missing\">",
+        hasAttachments: true
+      )
+      let att1 = MailCore.Attachment(
+        id: "att-1",
+        accountId: account.id,
+        messageId: "m1",
+        contentId: "shared",
+        filename: "a.png",
+        mimeType: "image/png",
+        sizeBytes: imgA.count,
+        isInline: true
+      )
+      let att2 = MailCore.Attachment(
+        id: "att-2",
+        accountId: account.id,
+        messageId: "m2",
+        contentId: "shared",
+        filename: "b.png",
+        mimeType: "image/png",
+        sizeBytes: imgB.count,
+        isInline: true
+      )
+      let attEmbedded = MailCore.Attachment(
+        id: "att-emb",
+        accountId: account.id,
+        messageId: "m2",
+        contentId: "embedded",
+        filename: "emb.png",
+        mimeType: "image/png",
+        sizeBytes: embeddedData.count,
+        isInline: true,
+        inlineData: embeddedData
+      )
+      let att404 = MailCore.Attachment(
+        id: "att-404",
+        accountId: account.id,
+        messageId: "m2",
+        contentId: "missing",
+        filename: "missing.png",
+        mimeType: "image/png",
+        sizeBytes: 100,
+        isInline: true
+      )
+      return ([m1, m2], [att1, att2, attEmbedded, att404])
+    }
+    provider.downloadAttachmentHandler = { _, msgId, attId in
+      downloadCalls.withLock { $0.append("\(msgId)|\(attId)") }
+      if attId == "att-1" { return imgA }
+      if attId == "att-2" { return imgB }
+      throw MailError.serverError(404)
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      outboxProcessor: outbox
+    )
+
+    let first = try await engine.loadThreadContent(accountId: account.id, threadId: "t-cid")
+    #expect(first.messages.count == 2)
+    #expect(first.inlineCIDDataByMessageId["m1"]?["shared"] == imgA)
+    #expect(first.inlineCIDDataByMessageId["m2"]?["shared"] == imgB)
+    #expect(first.inlineCIDDataByMessageId["m2"]?["embedded"] == embeddedData)
+    #expect(first.inlineCIDDataByMessageId["m2"]?["missing"] == nil)
+    // Embedded attachment must not trigger downloadAttachment.
+    #expect(!downloadCalls.withLock { $0.contains("m2|att-emb") })
+
+    // Second open: att-1 and att-2 are cached on disk and reused without re-downloading.
+    downloadCalls.withLock { $0.removeAll() }
+    let second = try await engine.loadThreadContent(accountId: account.id, threadId: "t-cid")
+    #expect(second.inlineCIDDataByMessageId["m1"]?["shared"] == imgA)
+    #expect(second.inlineCIDDataByMessageId["m2"]?["shared"] == imgB)
+    #expect(!downloadCalls.withLock { $0.contains("m1|att-1") })
+    #expect(!downloadCalls.withLock { $0.contains("m2|att-2") })
+  }
+
+  @Test("performSync catches invalidGrant, sets needsReauth, and pauses outbox")
+  func testPerformSyncInvalidGrantSetsNeedsReauth() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-ig",
+      email: "user@example.com",
+      displayName: "User",
+      authState: .active
+    )
+    try await env.db.upsertAccount(account)
+
+    let provider = MockSyncMailProvider(kind: .gmail)
+    provider.initialSyncHandler = { _ in throw MailError.invalidGrant }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      outboxProcessor: outbox
+    )
+
+    await #expect(throws: MailError.invalidGrant) {
+      try await engine.syncAccount(accountId: account.id)
+    }
+    let updatedAccount = try await env.db.writer.read { db in
+      try MailDatabase.fetchAccount(id: account.id, in: db)
+    }
+    #expect(updatedAccount?.authState == .needsReauth)
+    #expect(await outbox.isPaused(accountId: account.id))
+  }
+
+  @Test("Relative BodyDiskStore draft attachment paths are resolved before provider sendMessage")
+  func testRelativeDraftAttachmentPathResolution() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-rel-path",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await env.db.upsertAccount(account)
+
+    let localDraftId = UUID()
+    let relPath = try env.bodyStore.writeDraftAttachment(
+      accountId: account.id,
+      localDraftId: localDraftId,
+      data: Data("hello".utf8),
+      originalFilename: "hello.txt"
+    )
+    #expect(!relPath.hasPrefix("/"))
+
+    let draft = Draft(
+      localDraftId: localDraftId,
+      serverDraftId: "srv-1",
+      accountId: account.id,
+      fromAddress: "user@example.com",
+      to: ["to@example.com"],
+      subject: "Rel Path",
+      attachmentFilePaths: [relPath]
+    )
+
+    let provider = MockSyncMailProvider(kind: .gmail)
+    let fileExistedDuringSend = OSAllocatedUnfairLock<Bool>(initialState: false)
+    provider.sendMessageHandler = { _, sentDraft in
+      if let path = sentDraft.attachmentFilePaths.first {
+        fileExistedDuringSend.withLock {
+          $0 = FileManager.default.fileExists(atPath: path)
+        }
+      }
+      return "sent-rel-1"
+    }
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      outboxProcessor: outbox
+    )
+
+    try await engine.sendDraft(draft)
+    await outbox.flushAccount(accountId: account.id)
+
+    let sent = try #require(provider.recordedSentDrafts.first)
+    #expect(sent.attachmentFilePaths.count == 1)
+    #expect(sent.attachmentFilePaths[0].hasPrefix("/"))
+    #expect(fileExistedDuringSend.withLock { $0 })
+  }
+
+  @Test("persistRemoteSearchMessages stores hits with overlay guard without clobbering bodies")
+  func testPersistRemoteSearchMessages() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-remote-search",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await env.db.upsertAccount(account)
+
+    let existing = Message(
+      accountId: account.id,
+      messageId: "m-search-1",
+      threadId: "t-search-1",
+      fromAddress: "a@example.com",
+      fromName: "A",
+      toAddresses: ["user@example.com"],
+      date: Date(timeIntervalSince1970: 100),
+      isRead: true,
+      folderFlags: .archive,
+      subject: "Existing",
+      snippet: "Snippet",
+      bodyText: "ExistingBody",
+      bodyFilePath: "\(account.id.uuidString)/cached.bin"
+    )
+    try await env.db.writer.write { db in
+      try ThreadMaterializer.upsertMessages([existing], in: db)
+      try OutboxStore.enqueue(
+        PendingMutation(
+          accountId: account.id,
+          targetType: .message,
+          targetId: "m-search-1",
+          op: .archive,
+          state: .queued
+        ),
+        in: db
+      )
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: MockSyncMailProvider(kind: .gmail)],
+      networkMonitor: MockNetworkMonitor(connected: false)
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: MockSyncMailProvider(kind: .gmail)],
+      outboxProcessor: outbox
+    )
+
+    let remoteStale = Message(
+      accountId: account.id,
+      messageId: "m-search-1",
+      threadId: "t-search-1",
+      fromAddress: "a@example.com",
+      fromName: "A",
+      toAddresses: ["user@example.com"],
+      date: Date(timeIntervalSince1970: 100),
+      isRead: false,
+      folderFlags: .inbox,
+      subject: "Existing",
+      snippet: "Snippet",
+      bodyText: ""
+    )
+    let remoteNew = Message(
+      accountId: account.id,
+      messageId: "m-search-2",
+      threadId: "t-search-2",
+      fromAddress: "b@example.com",
+      fromName: "B",
+      toAddresses: ["user@example.com"],
+      date: Date(timeIntervalSince1970: 200),
+      isRead: false,
+      folderFlags: .archive,
+      subject: "Remote Search Hit",
+      snippet: "Remote hit"
+    )
+
+    try await engine.persistRemoteSearchMessages([remoteStale, remoteNew], accountId: account.id)
+
+    let msg1 = try await env.db.writer.read { db in
+      try MailDatabase.fetchThreadMessages(accountId: account.id, threadId: "t-search-1", in: db)
+        .first
+    }
+    let msg2 = try await env.db.writer.read { db in
+      try MailDatabase.fetchThreadMessages(accountId: account.id, threadId: "t-search-2", in: db)
+        .first
+    }
+    #expect(msg1?.folderFlags == .archive)
+    #expect(msg1?.bodyFilePath == "\(account.id.uuidString)/cached.bin")
+    #expect(msg2?.subject == "Remote Search Hit")
   }
 }

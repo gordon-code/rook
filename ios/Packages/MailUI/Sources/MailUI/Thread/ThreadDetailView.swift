@@ -21,9 +21,14 @@ public struct ThreadDetailView: View {
   private let onComposeAction: (ComposeContext) -> Void
   private let onDownloadAttachment: @Sendable (Attachment) async throws -> Data
 
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.scenePhase) private var scenePhase
+
   @State private var messages: [Message] = []
   @State private var attachmentsByMessageId: [String: [Attachment]] = [:]
-  @State private var inlineCIDData: [String: Data] = [:]
+  @State private var htmlByMessageId: [String: String] = [:]
+  @State private var inlineCIDDataByMessageId: [String: [String: Data]] = [:]
+  @State private var renderNonceByMessageId: [String: String] = [:]
   @State private var expandedMessageIds: Set<String> = []
   @State private var forcedLightMessageIds: Set<String> = []
   @State private var allowRemoteImagesMessageIds: Set<String> = []
@@ -108,6 +113,12 @@ public struct ThreadDetailView: View {
     }
     .onDisappear {
       attachmentCoordinator.dismissPreview()
+    }
+    .onChange(of: scenePhase) { _, newPhase in
+      if newPhase == .background {
+        attachmentCoordinator.cancelActiveDownload()
+        attachmentCoordinator.dismissPreview()
+      }
     }
     .sheet(item: $safariURL) { item in
       SafariView(url: item.url)
@@ -267,7 +278,9 @@ public struct ThreadDetailView: View {
         }
       } label: {
         Image(systemName: "ellipsis.circle")
+          .accessibilityLabel("More actions")
       }
+      .accessibilityLabel("More actions")
       .accessibilityIdentifier("thread-more-actions-menu")
     }
   }
@@ -336,23 +349,37 @@ public struct ThreadDetailView: View {
       .accessibilityIdentifier("message-header-\(message.messageId)")
 
       if isExpanded {
+        let isPrimaryExpanded =
+          message.messageId
+          == messages.first(where: { expandedMessageIds.contains($0.messageId) })?.messageId
+        let lightModeButtonId =
+          isPrimaryExpanded
+          ? "toggle-light-mode-button"
+          : "toggle-light-mode-button-\(message.messageId)"
+        let remoteImagesButtonId =
+          isPrimaryExpanded
+          ? "load-remote-images-button"
+          : "load-remote-images-button-\(message.messageId)"
+
         HStack(spacing: 8) {
-          Button {
-            if isForcedLight {
-              forcedLightMessageIds.remove(message.messageId)
-            } else {
-              forcedLightMessageIds.insert(message.messageId)
+          if colorScheme == .dark || isForcedLight {
+            Button {
+              if isForcedLight {
+                forcedLightMessageIds.remove(message.messageId)
+              } else {
+                forcedLightMessageIds.insert(message.messageId)
+              }
+            } label: {
+              Label(
+                isForcedLight ? "View in Dark Mode" : "View in Light Mode",
+                systemImage: isForcedLight ? "moon.fill" : "sun.max"
+              )
+              .font(.caption)
             }
-          } label: {
-            Label(
-              isForcedLight ? "View in Dark Mode" : "View in Light Mode",
-              systemImage: isForcedLight ? "moon.fill" : "sun.max"
-            )
-            .font(.caption)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .accessibilityIdentifier(lightModeButtonId)
           }
-          .buttonStyle(.bordered)
-          .controlSize(.mini)
-          .accessibilityIdentifier("toggle-light-mode-button")
 
           if !allowRemoteImages && (blockedCount > 0 || appSettings.remoteImagePolicy == .blockAll)
           {
@@ -364,7 +391,7 @@ public struct ThreadDetailView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
-            .accessibilityIdentifier("load-remote-images-button")
+            .accessibilityIdentifier(remoteImagesButtonId)
           }
 
           Spacer()
@@ -373,9 +400,11 @@ public struct ThreadDetailView: View {
             onComposeAction(.reply(thread, message))
           } label: {
             Image(systemName: "arrowshape.turn.up.left")
+              .accessibilityLabel("Reply")
           }
           .buttonStyle(.borderless)
           .controlSize(.small)
+          .accessibilityLabel("Reply")
         }
 
         if !downloadable.isEmpty {
@@ -403,10 +432,10 @@ public struct ThreadDetailView: View {
         }
 
         MessageWebViewRepresentable(
-          rawHTML: resolveHTML(for: message),
+          rawHTML: htmlByMessageId[message.messageId] ?? "",
           policy: appSettings.remoteImagePolicy,
-          messageNonce: "\(message.accountId.uuidString)-\(message.messageId)",
-          inlineAttachments: inlineCIDData,
+          messageNonce: renderNonceByMessageId[message.messageId] ?? message.messageId,
+          inlineAttachments: inlineCIDDataByMessageId[message.messageId] ?? [:],
           isForcedLight: isForcedLight,
           allowRemoteImagesOverride: allowRemoteImages,
           webViewPool: webViewPool,
@@ -430,7 +459,9 @@ public struct ThreadDetailView: View {
   private func loadThread() async {
     messages = []
     attachmentsByMessageId = [:]
-    inlineCIDData = [:]
+    htmlByMessageId = [:]
+    inlineCIDDataByMessageId = [:]
+    renderNonceByMessageId = [:]
     expandedMessageIds = []
     forcedLightMessageIds = []
     allowRemoteImagesMessageIds = []
@@ -443,7 +474,9 @@ public struct ThreadDetailView: View {
     loadErrorMessage = nil
     defer { isLoadingContent = false }
 
-    // 1. Render immediately from local GRDB if already cached.
+    let store = bodyDiskStore
+
+    // 1. Render immediately from local GRDB + BodyDiskStore off MainActor if already cached.
     if let local = try? await database.writer.read({ db -> ([Message], [String: [Attachment]]) in
       let msgs = try MailDatabase.fetchThreadMessages(
         accountId: thread.accountId,
@@ -460,7 +493,30 @@ public struct ThreadDetailView: View {
       }
       return (msgs, attMap)
     }) {
-      applyLoadedMessages(local.0, attachments: local.1, inlineData: [:])
+      let prepared = await Task.detached(priority: .userInitiated) {
+        let htmlMap = Self.buildHTMLMap(messages: local.0, bodyDiskStore: store)
+        var cidMap: [String: [String: Data]] = [:]
+        for (msgId, atts) in local.1 {
+          for att in atts where att.isInline {
+            guard let path = att.localFilePath,
+              let cid = att.contentId?.trimmingCharacters(in: CharacterSet(charactersIn: "<>")),
+              !cid.isEmpty,
+              let data = try? store.readBody(accountId: att.accountId, relativePath: path)
+            else { continue }
+            cidMap[msgId, default: [:]][cid] = data
+          }
+        }
+        return (htmlMap, cidMap)
+      }.value
+
+      if !Task.isCancelled {
+        applyLoadedMessages(
+          local.0,
+          attachments: local.1,
+          htmlMap: prepared.0,
+          inlineDataByMessageId: prepared.1
+        )
+      }
     }
 
     // 2. Mark unread messages in the opened thread read via single batched OutboxProcessor mutation.
@@ -482,7 +538,17 @@ public struct ThreadDetailView: View {
       for att in content.attachments {
         grouped[att.messageId, default: []].append(att)
       }
-      applyLoadedMessages(content.messages, attachments: grouped, inlineData: content.inlineCIDData)
+      let htmlMap = await Task.detached(priority: .userInitiated) {
+        Self.buildHTMLMap(messages: content.messages, bodyDiskStore: store)
+      }.value
+      if !Task.isCancelled {
+        applyLoadedMessages(
+          content.messages,
+          attachments: grouped,
+          htmlMap: htmlMap,
+          inlineDataByMessageId: content.inlineCIDDataByMessageId
+        )
+      }
     } catch {
       if messages.isEmpty {
         loadErrorMessage = error.localizedDescription
@@ -493,12 +559,17 @@ public struct ThreadDetailView: View {
   private func applyLoadedMessages(
     _ loadedMessages: [Message],
     attachments: [String: [Attachment]],
-    inlineData: [String: Data]
+    htmlMap: [String: String],
+    inlineDataByMessageId: [String: [String: Data]]
   ) {
     messages = loadedMessages
     attachmentsByMessageId = attachments
-    if !inlineData.isEmpty {
-      inlineCIDData = inlineData
+    htmlByMessageId = htmlMap
+    if !inlineDataByMessageId.isEmpty {
+      inlineCIDDataByMessageId = inlineDataByMessageId
+    }
+    for msg in loadedMessages where renderNonceByMessageId[msg.messageId] == nil {
+      renderNonceByMessageId[msg.messageId] = UUID().uuidString.lowercased()
     }
     var expanded = Set(loadedMessages.filter { !$0.isRead }.map(\.messageId))
     if let last = loadedMessages.last {
@@ -509,7 +580,28 @@ public struct ThreadDetailView: View {
     }
   }
 
-  private func resolveHTML(for message: Message) -> String {
+  nonisolated private static func buildHTMLMap(
+    messages: [Message],
+    bodyDiskStore: BodyDiskStore
+  ) -> [String: String] {
+    let sanitizer = HTMLSanitizer()
+    var map: [String: String] = [:]
+    map.reserveCapacity(messages.count)
+    for message in messages {
+      map[message.messageId] = resolveHTML(
+        for: message,
+        bodyDiskStore: bodyDiskStore,
+        sanitizer: sanitizer
+      )
+    }
+    return map
+  }
+
+  nonisolated private static func resolveHTML(
+    for message: Message,
+    bodyDiskStore: BodyDiskStore,
+    sanitizer: HTMLSanitizer
+  ) -> String {
     var rawText = ""
     if let path = message.bodyFilePath,
       let data = try? bodyDiskStore.readBody(accountId: message.accountId, relativePath: path),
@@ -537,7 +629,7 @@ public struct ThreadDetailView: View {
     if looksLikeHTML {
       return rawText
     }
-    return HTMLSanitizer().wrapPlainTextAsHTML(rawText)
+    return sanitizer.wrapPlainTextAsHTML(rawText)
   }
 
   private func handleLinkDecision(_ decision: LinkDecision) {
@@ -614,6 +706,8 @@ private struct MessageWebViewRepresentable: View {
 private struct PooledWebViewHost: UIViewRepresentable {
   final class Coordinator {
     var lastLoadSignature: String = ""
+    var lastForcedLight: Bool?
+    var loadTask: Task<Void, Never>?
   }
 
   let pooled: PooledWebView?
@@ -660,7 +754,10 @@ private struct PooledWebViewHost: UIViewRepresentable {
       "\(messageNonce)|\(policy.rawValue)|\(allowRemoteImagesOverride)|\(rawHTML.hashValue)|\(cidSignature)"
     if context.coordinator.lastLoadSignature != signature {
       context.coordinator.lastLoadSignature = signature
-      Task {
+      context.coordinator.lastForcedLight = isForcedLight
+      context.coordinator.loadTask?.cancel()
+      context.coordinator.loadTask = Task {
+        guard !Task.isCancelled else { return }
         _ = await pooled.load(
           rawHTML: rawHTML,
           policy: policy,
@@ -670,9 +767,15 @@ private struct PooledWebViewHost: UIViewRepresentable {
           allowRemoteImagesOverride: allowRemoteImagesOverride
         )
       }
-    } else {
+    } else if context.coordinator.lastForcedLight != isForcedLight {
+      context.coordinator.lastForcedLight = isForcedLight
       pooled.setForcedLightMode(isForcedLight)
     }
+  }
+
+  static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+    coordinator.loadTask?.cancel()
+    coordinator.loadTask = nil
   }
 }
 

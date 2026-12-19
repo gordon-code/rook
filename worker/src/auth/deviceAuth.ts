@@ -157,10 +157,6 @@ export async function verifySignedDeviceRequest(
     return rejectAuth("invalid_signature", 401, url.pathname, deviceId);
   }
 
-  await env.DB.prepare("DELETE FROM replay_nonces WHERE expires_at <= ?")
-    .bind(nowSec)
-    .run();
-
   try {
     await env.DB.prepare(
       "INSERT INTO replay_nonces (device_id, nonce, expires_at) VALUES (?, ?, ?)",
@@ -170,9 +166,31 @@ export async function verifySignedDeviceRequest(
   } catch (err) {
     const message = err instanceof Error ? err.message : "";
     if (message.includes("UNIQUE constraint failed") || message.includes("PRIMARY KEY")) {
-      return rejectAuth("nonce_replayed", 401, url.pathname, deviceId);
+      const pruned = await env.DB.prepare(
+        "DELETE FROM replay_nonces WHERE device_id = ? AND nonce = ? AND expires_at <= ?",
+      )
+        .bind(deviceId, nonce, nowSec)
+        .run();
+      if (pruned.meta.changes > 0) {
+        try {
+          await env.DB.prepare(
+            "INSERT INTO replay_nonces (device_id, nonce, expires_at) VALUES (?, ?, ?)",
+          )
+            .bind(deviceId, nonce, nowSec + NONCE_TTL_SECONDS)
+            .run();
+        } catch (retryErr) {
+          const retryMsg = retryErr instanceof Error ? retryErr.message : "";
+          if (retryMsg.includes("UNIQUE constraint failed") || retryMsg.includes("PRIMARY KEY")) {
+            return rejectAuth("nonce_replayed", 401, url.pathname, deviceId);
+          }
+          return rejectAuth("nonce_store_error", 500, url.pathname, deviceId);
+        }
+      } else {
+        return rejectAuth("nonce_replayed", 401, url.pathname, deviceId);
+      }
+    } else {
+      return rejectAuth("nonce_store_error", 500, url.pathname, deviceId);
     }
-    return rejectAuth("nonce_store_error", 500, url.pathname, deviceId);
   }
 
   return {

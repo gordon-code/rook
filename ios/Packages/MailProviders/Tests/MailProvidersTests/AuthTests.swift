@@ -353,11 +353,14 @@ final class AuthTests: XCTestCase {
 
     let requestCount = OSAllocatedUnfairLock(initialState: 0)
     let capturedURL = OSAllocatedUnfairLock<String?>(initialState: nil)
+    let (startedStream, startedContinuation) = AsyncStream.makeStream(of: Void.self)
+    let allowResponse = DispatchSemaphore(value: 0)
     MockURLProtocol.setHandler { request in
       requestCount.withLock { $0 += 1 }
       capturedURL.withLock { $0 = request.url?.absoluteString }
-      // Small delay to ensure concurrent callers coalesce on the single-flight Task
-      Thread.sleep(forTimeInterval: 0.05)
+      startedContinuation.yield(())
+      startedContinuation.finish()
+      allowResponse.wait()
       let json = """
         {
           "access_token": "new-at",
@@ -376,11 +379,20 @@ final class AuthTests: XCTestCase {
     )
 
     let tokens = try await withThrowingTaskGroup(of: String.self) { group in
-      for _ in 0..<5 {
+      group.addTask {
+        try await manager.validAccessToken(for: account)
+      }
+      var startedIterator = startedStream.makeAsyncIterator()
+      _ = await startedIterator.next()
+
+      for _ in 0..<4 {
         group.addTask {
           try await manager.validAccessToken(for: account)
         }
       }
+      await Task.yield()
+      allowResponse.signal()
+
       var results: [String] = []
       for try await token in group {
         results.append(token)
@@ -737,9 +749,14 @@ final class AuthTests: XCTestCase {
     )
 
     let collectedStates = OSAllocatedUnfairLock<[AuthState]>(initialState: [])
+    let (signedOutStream, signedOutContinuation) = AsyncStream.makeStream(of: Void.self)
     let streamTask = Task {
       for await (id, state) in manager.authStateUpdates where id == account.id {
         collectedStates.withLock { $0.append(state) }
+        if state == .signedOut {
+          signedOutContinuation.yield(())
+          signedOutContinuation.finish()
+        }
       }
     }
     defer { streamTask.cancel() }
@@ -761,12 +778,102 @@ final class AuthTests: XCTestCase {
       // Expected cancellation error
     }
 
-    try await Task.sleep(for: .milliseconds(50))
+    var signedOutIterator = signedOutStream.makeAsyncIterator()
+    _ = await signedOutIterator.next()
+    await Task.yield()
 
     XCTAssertNil(try keychain.loadTokenBundle(provider: .graph, providerSubject: "oid-race"))
     let states = collectedStates.withLock { $0 }
     XCTAssertEqual(states, [.signedOut])
     XCTAssertFalse(states.contains(.active))
+  }
+
+  func testStoreTokensCancelsStaleRefreshAndMissingKeychainYieldsNeedsReauth() async throws {
+    let backing = InMemoryKeychainBacking()
+    let keychain = KeychainStore(backing: backing)
+    let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
+
+    let account = Account(
+      provider: .graph,
+      providerSubject: "oid-reauth",
+      email: "reauth@outlook.com",
+      displayName: "Reauth"
+    )
+    let manager = TokenManager(
+      keychainStore: keychain,
+      configuration: testConfig,
+      urlSession: makeMockURLSession(),
+      now: { fixedNow }
+    )
+
+    // 1. Missing Keychain item yields .needsReauth before throwing invalidGrant
+    var stateIter = manager.authStateUpdates.makeAsyncIterator()
+    do {
+      _ = try await manager.validAccessToken(for: account)
+      XCTFail("Expected invalidGrant")
+    } catch let error as MailError {
+      XCTAssertEqual(error, .invalidGrant)
+    }
+    let missingEvent = await stateIter.next()
+    XCTAssertEqual(missingEvent?.0, account.id)
+    XCTAssertEqual(missingEvent?.1, .needsReauth)
+
+    // 2. storeTokens cancels stale in-flight refresh so stale response cannot overwrite new tokens
+    try keychain.saveTokenBundle(
+      OAuthTokenBundle(
+        accessToken: "old-at",
+        refreshToken: "old-rt",
+        expiresAt: fixedNow.addingTimeInterval(-60),
+        providerSubject: "oid-reauth",
+        scope: PKCEAuthSession.microsoftIOSScopes
+      ),
+      provider: .graph
+    )
+
+    let (startedStream, startedContinuation) = AsyncStream.makeStream(of: Void.self)
+    let allowStaleResponse = DispatchSemaphore(value: 0)
+    MockURLProtocol.setHandler { _ in
+      startedContinuation.yield(())
+      startedContinuation.finish()
+      allowStaleResponse.wait()
+      let json = """
+        {
+          "access_token": "stale-at",
+          "refresh_token": "stale-rt",
+          "expires_in": 3600
+        }
+        """
+      return (200, [:], Data(json.utf8))
+    }
+
+    let staleRefreshTask = Task {
+      try await manager.validAccessToken(for: account)
+    }
+    var startedIter = startedStream.makeAsyncIterator()
+    _ = await startedIter.next()
+
+    let freshBundle = OAuthTokenBundle(
+      accessToken: "fresh-at",
+      refreshToken: "fresh-rt",
+      expiresAt: fixedNow.addingTimeInterval(3600),
+      providerSubject: "oid-reauth",
+      scope: PKCEAuthSession.microsoftIOSScopes
+    )
+    try await manager.storeTokens(freshBundle, for: account)
+    allowStaleResponse.signal()
+
+    do {
+      _ = try await staleRefreshTask.value
+      XCTFail("Expected stale refresh to be cancelled")
+    } catch {
+      // Expected CancellationError
+    }
+
+    let persisted = try XCTUnwrap(
+      try keychain.loadTokenBundle(provider: .graph, providerSubject: "oid-reauth")
+    )
+    XCTAssertEqual(persisted.accessToken, "fresh-at")
+    XCTAssertEqual(persisted.refreshToken, "fresh-rt")
   }
 
   func testGoogleReauthWithLoginHintAndMicrosoftWorkerHandoff() async throws {

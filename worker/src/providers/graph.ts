@@ -195,7 +195,14 @@ export async function parseAndVerifyGraphWebhook(
     return { ok: false, response: Response.json({ error: "too_many_notifications" }, { status: 400 }) };
   }
 
-  const verifiedItems: VerifiedGraphWebhookItem[] = [];
+  interface CandidateGraphItem {
+    subscriptionId: string;
+    clientState: string;
+    lifecycleEvent?: GraphLifecycleEvent;
+  }
+
+  const candidateItems: CandidateGraphItem[] = [];
+  const uniqueSubIds = new Set<string>();
 
   for (const rawItem of parsed.value) {
     if (rawItem === null || typeof rawItem !== "object") {
@@ -232,24 +239,55 @@ export async function parseAndVerifyGraphWebhook(
       lifecycleEvent = item.lifecycleEvent as GraphLifecycleEvent;
     }
 
-    const routes = await env.DB.prepare(
-      "SELECT device_id, account_id, client_state_hash, status FROM webhook_routes WHERE provider = 'graph' AND lookup_key = ?",
-    )
-      .bind(item.subscriptionId)
-      .all<{
-        device_id: string;
-        account_id: string;
-        client_state_hash: string | null;
-        status: string;
-      }>();
+    candidateItems.push({
+      subscriptionId: item.subscriptionId,
+      clientState: item.clientState,
+      lifecycleEvent,
+    });
+    uniqueSubIds.add(item.subscriptionId);
+  }
 
-    if (routes.results.length === 0) {
+  if (candidateItems.length === 0) {
+    return { ok: true, items: [] };
+  }
+
+  type RouteRow = {
+    device_id: string;
+    account_id: string;
+    lookup_key: string;
+    client_state_hash: string | null;
+    status: string;
+  };
+
+  const subIdList = [...uniqueSubIds];
+  const placeholders = subIdList.map(() => "?").join(", ");
+  const routes = await env.DB.prepare(
+    `SELECT device_id, account_id, lookup_key, client_state_hash, status FROM webhook_routes WHERE provider = 'graph' AND lookup_key IN (${placeholders})`,
+  )
+    .bind(...subIdList)
+    .all<RouteRow>();
+
+  const routesBySubId = new Map<string, RouteRow[]>();
+  for (const route of routes.results) {
+    const existing = routesBySubId.get(route.lookup_key);
+    if (existing) {
+      existing.push(route);
+    } else {
+      routesBySubId.set(route.lookup_key, [route]);
+    }
+  }
+
+  const verifiedItems: VerifiedGraphWebhookItem[] = [];
+
+  for (const item of candidateItems) {
+    const matchedRoutes = routesBySubId.get(item.subscriptionId);
+    if (!matchedRoutes || matchedRoutes.length === 0) {
       continue;
     }
 
     const incomingHash = await sha256Hex(item.clientState);
 
-    for (const route of routes.results) {
+    for (const route of matchedRoutes) {
       if (route.status !== "active") {
         continue;
       }
@@ -274,7 +312,7 @@ export async function parseAndVerifyGraphWebhook(
         deviceId: route.device_id,
         accountId: route.account_id,
         subscriptionId: item.subscriptionId,
-        lifecycleEvent,
+        lifecycleEvent: item.lifecycleEvent,
       });
     }
   }

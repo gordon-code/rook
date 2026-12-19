@@ -235,28 +235,10 @@ public final class DefaultAppAttestBacking: AppAttestBacking, Sendable {
 
     #if DEBUG && targetEnvironment(simulator)
       if !DCAppAttestService.shared.isSupported {
-        let keyId: String
-        if !forceRotateKey,
-          let existingData = try? keychainBacking.read(
-            service: service,
-            account: Self.attestKeyIdAccount
-          ),
-          let existing = String(data: existingData, encoding: .utf8),
-          !existing.isEmpty
-        {
-          keyId = existing
-        } else {
-          var bytes = [UInt8](repeating: 0, count: 32)
-          _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-          keyId = Data(bytes).base64EncodedString()
-          try? keychainBacking.write(
-            Data(keyId.utf8),
-            service: service,
-            account: Self.attestKeyIdAccount,
-            accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
-            synchronizable: false
-          )
-        }
+        try? keychainBacking.delete(service: service, account: Self.attestKeyIdAccount)
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let keyId = Data(bytes).base64EncodedString()
         let devPayload = Data("simulator-dev-attest:\(clientDataHash.sha256Hex())".utf8)
           .base64EncodedString()
         return AppAttestPayload(keyId: keyId, attestation: devPayload)
@@ -267,26 +249,10 @@ public final class DefaultAppAttestBacking: AppAttestBacking, Sendable {
       throw DeviceSignerError.appAttestUnsupported
     }
 
-    let keyId: String
-    if !forceRotateKey,
-      let existingData = try? keychainBacking.read(
-        service: service,
-        account: Self.attestKeyIdAccount
-      ),
-      let existing = String(data: existingData, encoding: .utf8),
-      !existing.isEmpty
-    {
-      keyId = existing
-    } else {
-      keyId = try await DCAppAttestService.shared.generateKey()
-      try? keychainBacking.write(
-        Data(keyId.utf8),
-        service: service,
-        account: Self.attestKeyIdAccount,
-        accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
-        synchronizable: false
-      )
-    }
+    // Always generate a fresh App Attest key per attestation attempt so a transient
+    // registration failure after attestKey succeeds never leaves a burned keyId in Keychain.
+    try? keychainBacking.delete(service: service, account: Self.attestKeyIdAccount)
+    let keyId = try await DCAppAttestService.shared.generateKey()
 
     let attestationData = try await DCAppAttestService.shared.attestKey(
       keyId,

@@ -149,6 +149,9 @@ public enum DarkModeScript {
         docEl.classList.add(DARK_CLASS);
 
         var nodes = document.querySelectorAll('*');
+        var mutations = [];
+
+        // Pass 1 (read-only): compute needed overrides without mutating DOM styles
         for (var i = 0; i < nodes.length; i++) {
           var node = nodes[i];
           if (!(node instanceof HTMLElement)) continue;
@@ -184,19 +187,30 @@ public enum DarkModeScript {
           }
 
           var borderRGB = parseRGB(computed.borderTopColor);
-          var needsBorderOverride = borderRGB && borderRGB.a > 0.1 && relativeLuminance(borderRGB) > 0.55;
+          var needsBorderOverride = !!(borderRGB && borderRGB.a > 0.1 && relativeLuminance(borderRGB) > 0.55);
 
           if (needsBgOverride || needsTextOverride || needsBorderOverride) {
-            cacheOriginals(node);
-            if (needsBgOverride) {
-              node.style.setProperty('background-color', targetSurface, 'important');
-            }
-            if (needsTextOverride) {
-              node.style.setProperty('color', isLink ? '#8AB4F8' : '#F2F2F7', 'important');
-            }
-            if (needsBorderOverride) {
-              node.style.setProperty('border-color', '#38383A', 'important');
-            }
+            mutations.push({
+              node: node,
+              bg: needsBgOverride ? targetSurface : null,
+              color: needsTextOverride ? (isLink ? '#8AB4F8' : '#F2F2F7') : null,
+              border: needsBorderOverride ? '#38383A' : null
+            });
+          }
+        }
+
+        // Pass 2 (write-only): cache originals and apply style overrides
+        for (var j = 0; j < mutations.length; j++) {
+          var m = mutations[j];
+          cacheOriginals(m.node);
+          if (m.bg !== null) {
+            m.node.style.setProperty('background-color', m.bg, 'important');
+          }
+          if (m.color !== null) {
+            m.node.style.setProperty('color', m.color, 'important');
+          }
+          if (m.border !== null) {
+            m.node.style.setProperty('border-color', m.border, 'important');
           }
         }
       }

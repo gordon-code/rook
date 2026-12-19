@@ -329,15 +329,13 @@
           SyncCursor(accountId: gmailAccountId, scope: "gmail_history", cursor: "1000"),
           in: db
         )
-        for scope in [
-          "graph_inbox", "graph_archive", "graph_deleteditems", "graph_sentitems", "graph_drafts",
-        ] {
+        for folder in ["inbox", "archive", "deleteditems", "sentitems", "drafts"] {
           try MailDatabase.upsertCursor(
             SyncCursor(
               accountId: graphAccountId,
-              scope: scope,
+              scope: GraphProvider.scopeName(forFolder: folder),
               cursor:
-                "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=uitest"
+                "https://graph.microsoft.com/v1.0/me/mailFolders/\(folder)/messages/delta?$deltatoken=uitest"
             ),
             in: db
           )

@@ -154,6 +154,7 @@ public final class AttachmentPreviewCoordinator {
 
   private let onDownloadAttachment: @Sendable (Attachment) async throws -> Data
   private let tempDirectory: URL
+  private var activeDownloadTask: Task<Void, Never>?
 
   public init(
     tempDirectory: URL = AttachmentPreviewCoordinator.tempAttachmentsDirectory,
@@ -171,7 +172,8 @@ public final class AttachmentPreviewCoordinator {
     ) {
       pendingDangerousAttachment = attachment
     } else {
-      Task {
+      cancelActiveDownload()
+      activeDownloadTask = Task {
         await downloadAndPreview(attachment)
       }
     }
@@ -180,7 +182,8 @@ public final class AttachmentPreviewCoordinator {
   public func confirmDangerousAttachment() {
     guard let attachment = pendingDangerousAttachment else { return }
     pendingDangerousAttachment = nil
-    Task {
+    cancelActiveDownload()
+    activeDownloadTask = Task {
       await downloadAndPreview(attachment)
     }
   }
@@ -193,12 +196,20 @@ public final class AttachmentPreviewCoordinator {
     guard let attachment = failedAttachment else { return }
     downloadError = nil
     failedAttachment = nil
-    Task {
+    cancelActiveDownload()
+    activeDownloadTask = Task {
       await downloadAndPreview(attachment)
     }
   }
 
+  public func cancelActiveDownload() {
+    activeDownloadTask?.cancel()
+    activeDownloadTask = nil
+    isDownloading = false
+  }
+
   public func dismissPreview() {
+    cancelActiveDownload()
     if let current = previewedAttachment {
       try? FileManager.default.removeItem(at: current.fileURL)
       previewedAttachment = nil
@@ -236,11 +247,16 @@ public final class AttachmentPreviewCoordinator {
     let data: Data
     do {
       data = try await onDownloadAttachment(attachment)
+    } catch is CancellationError {
+      return
     } catch {
+      if Task.isCancelled { return }
       downloadError = .downloadFailed(error.localizedDescription)
       failedAttachment = attachment
       return
     }
+
+    guard !Task.isCancelled else { return }
 
     guard data.count <= AttachmentSecurity.maxAttachmentBytes else {
       downloadError = .fileTooLarge
@@ -253,6 +269,10 @@ public final class AttachmentPreviewCoordinator {
         data: data,
         filename: attachment.filename
       )
+      guard !Task.isCancelled else {
+        try? FileManager.default.removeItem(at: fileURL)
+        return
+      }
       let title = AttachmentSecurity.sanitizeDisplayFilename(attachment.filename)
       previewedAttachment = PreviewedAttachment(
         attachment: attachment,

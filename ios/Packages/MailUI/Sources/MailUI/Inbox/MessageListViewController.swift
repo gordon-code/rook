@@ -242,7 +242,10 @@ public final class MessageListViewController: UIViewController, UICollectionView
     }
 
     for swipeAction in swipeConfig.trailing {
-      if canMoveToInbox && swipeAction == .archive && currentFolder == .archive {
+      if swipeAction == .archive
+        && (currentFolder == .archive
+          || (thread.folderFlags.contains(.archive) && !thread.folderFlags.contains(.inbox)))
+      {
         continue
       }
       actions.append(makeContextualAction(for: swipeAction, rowID: rowID, thread: thread))
@@ -345,6 +348,7 @@ private final class ThreadListCell: UICollectionViewListCell {
   private let subjectLabel = UILabel()
   private let snippetLabel = UILabel()
 
+  private var snippetHeightConstraint: NSLayoutConstraint?
   private var didSetupViews = false
 
   override init(frame: CGRect) {
@@ -364,7 +368,10 @@ private final class ThreadListCell: UICollectionViewListCell {
     avatarButton.translatesAutoresizingMaskIntoConstraints = false
     avatarButton.layer.cornerRadius = 20
     avatarButton.clipsToBounds = true
-    avatarButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+    avatarButton.titleLabel?.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
+      for: .systemFont(ofSize: 15, weight: .semibold)
+    )
+    avatarButton.titleLabel?.adjustsFontForContentSizeCategory = true
     avatarButton.addTarget(self, action: #selector(avatarTapped), for: .touchUpInside)
 
     unreadDot.translatesAutoresizingMaskIntoConstraints = false
@@ -373,6 +380,7 @@ private final class ThreadListCell: UICollectionViewListCell {
 
     senderLabel.translatesAutoresizingMaskIntoConstraints = false
     senderLabel.font = .preferredFont(forTextStyle: .headline)
+    senderLabel.adjustsFontForContentSizeCategory = true
     senderLabel.numberOfLines = 1
     senderLabel.lineBreakMode = .byTruncatingTail
     senderLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -384,7 +392,10 @@ private final class ThreadListCell: UICollectionViewListCell {
     attachmentIcon.setContentHuggingPriority(.required, for: .horizontal)
 
     folderBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
-    folderBadgeLabel.font = .systemFont(ofSize: 11, weight: .medium)
+    folderBadgeLabel.font = UIFontMetrics(forTextStyle: .caption2).scaledFont(
+      for: .systemFont(ofSize: 11, weight: .medium)
+    )
+    folderBadgeLabel.adjustsFontForContentSizeCategory = true
     folderBadgeLabel.textColor = .secondaryLabel
     folderBadgeLabel.backgroundColor = .secondarySystemFill
     folderBadgeLabel.layer.cornerRadius = 4
@@ -395,6 +406,7 @@ private final class ThreadListCell: UICollectionViewListCell {
 
     dateLabel.translatesAutoresizingMaskIntoConstraints = false
     dateLabel.font = .preferredFont(forTextStyle: .caption1)
+    dateLabel.adjustsFontForContentSizeCategory = true
     dateLabel.textColor = .secondaryLabel
     dateLabel.setContentHuggingPriority(.required, for: .horizontal)
     dateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -411,11 +423,13 @@ private final class ThreadListCell: UICollectionViewListCell {
 
     subjectLabel.translatesAutoresizingMaskIntoConstraints = false
     subjectLabel.font = .preferredFont(forTextStyle: .subheadline)
+    subjectLabel.adjustsFontForContentSizeCategory = true
     subjectLabel.numberOfLines = 1
     subjectLabel.lineBreakMode = .byTruncatingTail
 
     snippetLabel.translatesAutoresizingMaskIntoConstraints = false
     snippetLabel.font = .preferredFont(forTextStyle: .subheadline)
+    snippetLabel.adjustsFontForContentSizeCategory = true
     snippetLabel.textColor = .secondaryLabel
     snippetLabel.numberOfLines = 2
     snippetLabel.lineBreakMode = .byTruncatingTail
@@ -428,11 +442,20 @@ private final class ThreadListCell: UICollectionViewListCell {
     contentView.addSubview(snippetLabel)
 
     let twoLineSnippetHeight = ceil(snippetLabel.font.lineHeight * 2)
+    let heightConstraint = snippetLabel.heightAnchor.constraint(
+      equalToConstant: twoLineSnippetHeight
+    )
+    self.snippetHeightConstraint = heightConstraint
     let snippetBottom = snippetLabel.bottomAnchor.constraint(
       equalTo: contentView.bottomAnchor,
       constant: -10
     )
     snippetBottom.priority = UILayoutPriority(999)
+
+    registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
+      (cell: ThreadListCell, _) in
+      cell.snippetHeightConstraint?.constant = ceil(cell.snippetLabel.font.lineHeight * 2)
+    }
 
     NSLayoutConstraint.activate([
       // Fixed 40pt leading slot — never shifts horizontally on selection
@@ -469,7 +492,7 @@ private final class ThreadListCell: UICollectionViewListCell {
       snippetLabel.leadingAnchor.constraint(equalTo: senderLabel.leadingAnchor),
       snippetLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
       snippetLabel.topAnchor.constraint(equalTo: subjectLabel.bottomAnchor, constant: 2),
-      snippetLabel.heightAnchor.constraint(equalToConstant: twoLineSnippetHeight),
+      heightConstraint,
       snippetBottom,
     ])
   }
@@ -491,16 +514,14 @@ private final class ThreadListCell: UICollectionViewListCell {
 
     let senderText = thread.sortSender.isEmpty ? "Unknown" : thread.sortSender
     senderLabel.text = senderText
-    senderLabel.font =
-      isUnread
-      ? .systemFont(ofSize: 16, weight: .semibold)
-      : .systemFont(ofSize: 16, weight: .regular)
+    senderLabel.font = UIFontMetrics(forTextStyle: .headline).scaledFont(
+      for: .systemFont(ofSize: 16, weight: isUnread ? .semibold : .regular)
+    )
 
     subjectLabel.text = thread.subject.isEmpty ? "(No Subject)" : thread.subject
-    subjectLabel.font =
-      isUnread
-      ? .systemFont(ofSize: 14, weight: .semibold)
-      : .systemFont(ofSize: 14, weight: .regular)
+    subjectLabel.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
+      for: .systemFont(ofSize: 14, weight: isUnread ? .semibold : .regular)
+    )
 
     snippetLabel.text = thread.snippet.isEmpty ? " " : thread.snippet
     attachmentIcon.isHidden = !thread.hasAttachments

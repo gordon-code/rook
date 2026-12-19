@@ -582,4 +582,78 @@ describe("appAttest & deviceAuth", () => {
     expect(badJwkResp.status).toBe(400);
     expect(await badJwkResp.json()).toEqual({ error: "invalid_public_key_jwk" });
   });
+
+  it("rejects > 32 KB bodies with 413 on handleRegister and verifySignedDeviceRequest", async () => {
+    const oversizedBody = "x".repeat(32_769);
+
+    const regResp = await handleRegister(
+      new Request("https://relay.example.com/v1/devices/register", {
+        method: "POST",
+        body: oversizedBody,
+      }),
+      typedEnv,
+    );
+    expect(regResp.status).toBe(413);
+    expect(await regResp.json()).toEqual({ error: "payload_too_large" });
+
+    const authRes = await verifySignedDeviceRequest(
+      new Request("https://relay.example.com/v1/devices/me/apns-token", {
+        method: "PUT",
+        body: oversizedBody,
+      }),
+      typedEnv,
+    );
+    expect(authRes.ok).toBe(false);
+    if (!authRes.ok) {
+      expect(authRes.response.status).toBe(413);
+      expect(await authRes.response.json()).toEqual({ error: "payload_too_large" });
+    }
+  });
+
+  it("rolls back device_public_keys in D1 and returns 503 when DO setApnsToken throws during handleRegister", async () => {
+    const { challenge } = await (await handleChallenge(typedEnv)).json<{
+      challenge: string;
+    }>();
+    const deviceKey = await generateDeviceSigningKey();
+    const fixture = await generateEphemeralAppAttestFixture({
+      challenge,
+      deviceJwk: deviceKey.publicJwk,
+      teamId: typedEnv.APNS_TEAM_ID,
+      bundleId: typedEnv.APNS_BUNDLE_ID,
+    });
+
+    const failingDoEnv: Env = {
+      ...typedEnv,
+      USER_RELAY_DO: {
+        idFromName: (name: string) => typedEnv.USER_RELAY_DO.idFromName(name),
+        get: () =>
+          ({
+            setApnsToken: () => Promise.reject(new Error("do_storage_unavailable")),
+          }) as unknown as ReturnType<Env["USER_RELAY_DO"]["get"]>,
+      } as unknown as Env["USER_RELAY_DO"],
+    };
+
+    const regResp = await handleRegister(
+      new Request("https://relay.example.com/v1/devices/register", {
+        method: "POST",
+        body: JSON.stringify({
+          challenge,
+          key_id: fixture.keyIdB64,
+          attestation: fixture.attestationB64,
+          device_public_key_jwk: deviceKey.publicJwk,
+          apns_token: "a".repeat(64),
+        }),
+      }),
+      failingDoEnv,
+      { rootCaPem: fixture.rootCaPem },
+    );
+
+    expect(regResp.status).toBe(503);
+    expect(await regResp.json()).toEqual({ error: "service_unavailable" });
+
+    const remainingKeys = await typedEnv.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM device_public_keys",
+    ).first<{ cnt: number }>();
+    expect(remainingKeys?.cnt).toBe(0);
+  });
 });

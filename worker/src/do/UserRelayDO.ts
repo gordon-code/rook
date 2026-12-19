@@ -83,6 +83,7 @@ export interface ProviderHooks {
 export class UserRelayDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private readonly accountOpChains = new Map<string, Promise<void>>();
+  private pushChain: Promise<void> = Promise.resolve();
   private apnsClientOverride: ApnsClient | null = null;
   private providerHooks: ProviderHooks = {};
   private deviceIdCache: string | null = null;
@@ -302,24 +303,50 @@ export class UserRelayDO extends DurableObject<Env> {
     const doAccounts = this.sql.exec<AccountRow>("SELECT * FROM accounts").toArray();
     const doAccountIds = new Set(doAccounts.map((a) => a.account_id));
 
-    for (const acct of doAccounts) {
-      await this.upsertD1Route(acct);
-    }
-
     const d1Rows = await this.env.DB.prepare(
       "SELECT account_id FROM webhook_routes WHERE device_id = ?",
     )
       .bind(deviceId)
       .all<{ account_id: string }>();
 
+    const statements: D1PreparedStatement[] = [];
+    const upsertStmt = this.env.DB.prepare(
+      `INSERT INTO webhook_routes (
+        device_id, account_id, provider, lookup_key, client_state_hash, next_renewal_at, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(device_id, account_id) DO UPDATE SET
+        provider = excluded.provider,
+        lookup_key = excluded.lookup_key,
+        client_state_hash = excluded.client_state_hash,
+        next_renewal_at = excluded.next_renewal_at,
+        status = excluded.status`,
+    );
+
+    for (const acct of doAccounts) {
+      statements.push(
+        upsertStmt.bind(
+          deviceId,
+          acct.account_id,
+          acct.provider,
+          acct.lookup_key,
+          acct.client_state_hash,
+          acct.status === "active" ? acct.watch_expires_at : null,
+          acct.status,
+        ),
+      );
+    }
+
+    const deleteStmt = this.env.DB.prepare(
+      "DELETE FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+    );
     for (const row of d1Rows.results) {
       if (!doAccountIds.has(row.account_id)) {
-        await this.env.DB.prepare(
-          "DELETE FROM webhook_routes WHERE device_id = ? AND account_id = ?",
-        )
-          .bind(deviceId, row.account_id)
-          .run();
+        statements.push(deleteStmt.bind(deviceId, row.account_id));
       }
+    }
+
+    if (statements.length > 0) {
+      await this.env.DB.batch(statements);
     }
   }
 
@@ -590,192 +617,225 @@ export class UserRelayDO extends DurableObject<Env> {
       return { ok: false, status: 400, error: "missing_expected_provider_subject" };
     }
 
-    let accessToken: string;
-    let refreshToken: string;
-    let providerSubject: string;
-    let normalizedEmail: string;
+    return this.serializeAccountOp(input.accountId, async () => {
+      let accessToken: string;
+      let refreshToken: string;
+      let providerSubject: string;
+      let normalizedEmail: string;
 
-    try {
-      if (input.provider === "gmail") {
-        const exchanged = await exchangeGoogleAuthCode(this.env, {
-          authCode: input.authCode,
-          codeVerifier: input.codeVerifier,
-          redirectUri: input.redirectUri,
-          nowSec,
-        });
-        accessToken = exchanged.accessToken;
-        refreshToken = exchanged.refreshToken;
-        providerSubject = exchanged.providerSubject;
-        normalizedEmail = exchanged.normalizedEmail;
-      } else {
-        const exchanged = await exchangeMicrosoftAuthCode(this.env, {
-          authCode: input.authCode,
-          codeVerifier: input.codeVerifier,
-          redirectUri: input.redirectUri,
-          nowSec,
-        });
-        accessToken = exchanged.accessToken;
-        refreshToken = exchanged.refreshToken;
-        providerSubject = exchanged.providerSubject;
-        normalizedEmail = exchanged.normalizedEmail;
+      try {
+        if (input.provider === "gmail") {
+          const exchanged = await exchangeGoogleAuthCode(this.env, {
+            authCode: input.authCode,
+            codeVerifier: input.codeVerifier,
+            redirectUri: input.redirectUri,
+            nowSec,
+          });
+          accessToken = exchanged.accessToken;
+          refreshToken = exchanged.refreshToken;
+          providerSubject = exchanged.providerSubject;
+          normalizedEmail = exchanged.normalizedEmail;
+        } else {
+          const exchanged = await exchangeMicrosoftAuthCode(this.env, {
+            authCode: input.authCode,
+            codeVerifier: input.codeVerifier,
+            redirectUri: input.redirectUri,
+            nowSec,
+          });
+          accessToken = exchanged.accessToken;
+          refreshToken = exchanged.refreshToken;
+          providerSubject = exchanged.providerSubject;
+          normalizedEmail = exchanged.normalizedEmail;
+        }
+      } catch (err) {
+        if (err instanceof ScopeViolationError) {
+          logSecurityEvent({
+            event: "oauth_scope_violation",
+            outcome: "deny",
+            reason: err.message,
+            deviceId,
+            accountId: input.accountId,
+            provider: input.provider,
+            statusCode: 403,
+          });
+          return { ok: false, status: 403, error: "scope_violation" };
+        }
+        if (err instanceof OAuthValidationError) {
+          return { ok: false, status: err.statusCode, error: err.message };
+        }
+        if (err instanceof InvalidGrantError) {
+          return { ok: false, status: 400, error: "invalid_grant" };
+        }
+        return { ok: false, status: 502, error: "oauth_exchange_error" };
       }
-    } catch (err) {
-      if (err instanceof ScopeViolationError) {
-        logSecurityEvent({
-          event: "oauth_scope_violation",
-          outcome: "deny",
-          reason: err.message,
+
+      const expectedSubject =
+        input.provider === "graph"
+          ? input.expectedProviderSubject.trim().toLowerCase()
+          : input.expectedProviderSubject.trim();
+
+      // Pre-write 409 checks BEFORE any DB write or watch/subscription creation
+      if (providerSubject !== expectedSubject) {
+        return { ok: false, status: 409, error: "provider_subject_mismatch" };
+      }
+
+      const existingById = this.sql
+        .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", input.accountId)
+        .toArray()[0];
+      if (
+        existingById &&
+        (existingById.provider !== input.provider ||
+          existingById.provider_subject !== providerSubject)
+      ) {
+        return { ok: false, status: 409, error: "account_id_subject_conflict" };
+      }
+
+      const existingBySubject = this.sql
+        .exec<AccountRow>(
+          "SELECT * FROM accounts WHERE provider = ? AND provider_subject = ?",
+          input.provider,
+          providerSubject,
+        )
+        .toArray()[0];
+      if (existingBySubject && existingBySubject.account_id !== input.accountId) {
+        return { ok: false, status: 409, error: "provider_subject_already_enrolled" };
+      }
+
+      // Re-enrollment cleanup of prior Graph subscription if any
+      if (existingById?.subscription_id) {
+        try {
+          await deleteGraphSubscription(this.env, accessToken, existingById.subscription_id);
+        } catch {
+          // Best-effort cleanup of prior subscription
+        }
+      }
+
+      const encrypted = await encryptRefreshToken(
+        this.env,
+        {
           deviceId,
           accountId: input.accountId,
           provider: input.provider,
-          statusCode: 403,
-        });
-        return { ok: false, status: 403, error: "scope_violation" };
-      }
-      if (err instanceof OAuthValidationError) {
-        return { ok: false, status: err.statusCode, error: err.message };
-      }
-      if (err instanceof InvalidGrantError) {
-        return { ok: false, status: 400, error: "invalid_grant" };
-      }
-      return { ok: false, status: 502, error: "oauth_exchange_error" };
-    }
+          providerSubject,
+        },
+        refreshToken,
+      );
 
-    const expectedSubject =
-      input.provider === "graph"
-        ? input.expectedProviderSubject.trim().toLowerCase()
-        : input.expectedProviderSubject.trim();
+      let lookupKey: string;
+      let watchExpiresAt: number;
+      let lastHistoryId: string | null = null;
+      let subscriptionId: string | null = null;
+      let clientStateHash: string | null = null;
+      let unreadCount: number;
 
-    // Pre-write 409 checks BEFORE any DB write or watch/subscription creation
-    if (providerSubject !== expectedSubject) {
-      return { ok: false, status: 409, error: "provider_subject_mismatch" };
-    }
-
-    const existingById = this.sql
-      .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", input.accountId)
-      .toArray()[0];
-    if (
-      existingById &&
-      (existingById.provider !== input.provider ||
-        existingById.provider_subject !== providerSubject)
-    ) {
-      return { ok: false, status: 409, error: "account_id_subject_conflict" };
-    }
-
-    const existingBySubject = this.sql
-      .exec<AccountRow>(
-        "SELECT * FROM accounts WHERE provider = ? AND provider_subject = ?",
-        input.provider,
-        providerSubject,
-      )
-      .toArray()[0];
-    if (existingBySubject && existingBySubject.account_id !== input.accountId) {
-      return { ok: false, status: 409, error: "provider_subject_already_enrolled" };
-    }
-
-    // Re-enrollment cleanup of prior Graph subscription if any
-    if (existingById?.subscription_id) {
       try {
-        await deleteGraphSubscription(this.env, accessToken, existingById.subscription_id);
+        if (input.provider === "gmail") {
+          lookupKey = await computeWebhookLookupKey(
+            this.env.WEBHOOK_LOOKUP_HMAC_KEY,
+            normalizedEmail,
+          );
+          const [watch, unread] = await Promise.all([
+            startGmailWatch(this.env, accessToken, nowSec),
+            fetchGmailUnreadCount(this.env, accessToken),
+          ]);
+          watchExpiresAt = watch.watchExpiresAt;
+          lastHistoryId = watch.historyId || null;
+          unreadCount = unread;
+        } else {
+          const [sub, unread] = await Promise.all([
+            createGraphSubscription(this.env, accessToken, nowSec),
+            fetchGraphUnreadCount(this.env, accessToken),
+          ]);
+          lookupKey = sub.subscriptionId;
+          subscriptionId = sub.subscriptionId;
+          clientStateHash = sub.clientStateHash;
+          watchExpiresAt = sub.watchExpiresAt;
+          unreadCount = unread;
+        }
       } catch {
-        // Best-effort cleanup of prior subscription
+        return { ok: false, status: 502, error: "provider_setup_failed" };
       }
-    }
 
-    const encrypted = await encryptRefreshToken(
-      this.env,
-      {
-        deviceId,
-        accountId: input.accountId,
-        provider: input.provider,
-        providerSubject,
-      },
-      refreshToken,
-    );
+      // Re-check UNIQUE(provider, provider_subject) synchronously right before INSERT
+      // to guard against concurrent registrations across different account_ids.
+      const concurrentBySubject = this.sql
+        .exec<AccountRow>(
+          "SELECT * FROM accounts WHERE provider = ? AND provider_subject = ?",
+          input.provider,
+          providerSubject,
+        )
+        .toArray()[0];
+      if (concurrentBySubject && concurrentBySubject.account_id !== input.accountId) {
+        if (subscriptionId) {
+          await deleteGraphSubscription(this.env, accessToken, subscriptionId).catch(
+            () => undefined,
+          );
+        }
+        return { ok: false, status: 409, error: "provider_subject_already_enrolled" };
+      }
 
-    let lookupKey: string;
-    let watchExpiresAt: number;
-    let lastHistoryId: string | null = null;
-    let subscriptionId: string | null = null;
-    let clientStateHash: string | null = null;
-    let unreadCount: number;
-
-    try {
-      if (input.provider === "gmail") {
-        lookupKey = await computeWebhookLookupKey(
-          this.env.WEBHOOK_LOOKUP_HMAC_KEY,
-          normalizedEmail,
+      try {
+        this.sql.exec(
+          `INSERT INTO accounts (
+            account_id, provider, provider_subject, lookup_key,
+            enc_refresh_token, key_version, unread_count, last_history_id,
+            debounce_due_at, watch_expires_at, renewal_retry_after,
+            subscription_id, client_state_hash, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, 'active')
+          ON CONFLICT(account_id) DO UPDATE SET
+            provider = excluded.provider,
+            provider_subject = excluded.provider_subject,
+            lookup_key = excluded.lookup_key,
+            enc_refresh_token = excluded.enc_refresh_token,
+            key_version = excluded.key_version,
+            unread_count = excluded.unread_count,
+            last_history_id = excluded.last_history_id,
+            debounce_due_at = NULL,
+            watch_expires_at = excluded.watch_expires_at,
+            renewal_retry_after = NULL,
+            subscription_id = excluded.subscription_id,
+            client_state_hash = excluded.client_state_hash,
+            status = 'active'`,
+          input.accountId,
+          input.provider,
+          providerSubject,
+          lookupKey,
+          encrypted.ciphertext,
+          encrypted.keyVersion,
+          unreadCount,
+          lastHistoryId,
+          watchExpiresAt,
+          subscriptionId,
+          clientStateHash,
         );
-        const [watch, unread] = await Promise.all([
-          startGmailWatch(this.env, accessToken, nowSec),
-          fetchGmailUnreadCount(this.env, accessToken),
-        ]);
-        watchExpiresAt = watch.watchExpiresAt;
-        lastHistoryId = watch.historyId || null;
-        unreadCount = unread;
-      } else {
-        const [sub, unread] = await Promise.all([
-          createGraphSubscription(this.env, accessToken, nowSec),
-          fetchGraphUnreadCount(this.env, accessToken),
-        ]);
-        lookupKey = sub.subscriptionId;
-        subscriptionId = sub.subscriptionId;
-        clientStateHash = sub.clientStateHash;
-        watchExpiresAt = sub.watchExpiresAt;
-        unreadCount = unread;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "";
+        if (message.includes("UNIQUE constraint failed")) {
+          if (subscriptionId) {
+            await deleteGraphSubscription(this.env, accessToken, subscriptionId).catch(
+              () => undefined,
+            );
+          }
+          return { ok: false, status: 409, error: "provider_subject_already_enrolled" };
+        }
+        throw err;
       }
-    } catch {
-      return { ok: false, status: 502, error: "provider_setup_failed" };
-    }
 
-    this.sql.exec(
-      `INSERT INTO accounts (
-        account_id, provider, provider_subject, lookup_key,
-        enc_refresh_token, key_version, unread_count, last_history_id,
-        debounce_due_at, watch_expires_at, renewal_retry_after,
-        subscription_id, client_state_hash, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, 'active')
-      ON CONFLICT(account_id) DO UPDATE SET
-        provider = excluded.provider,
-        provider_subject = excluded.provider_subject,
-        lookup_key = excluded.lookup_key,
-        enc_refresh_token = excluded.enc_refresh_token,
-        key_version = excluded.key_version,
-        unread_count = excluded.unread_count,
-        last_history_id = excluded.last_history_id,
-        debounce_due_at = NULL,
-        watch_expires_at = excluded.watch_expires_at,
-        renewal_retry_after = NULL,
-        subscription_id = excluded.subscription_id,
-        client_state_hash = excluded.client_state_hash,
-        status = 'active'`,
-      input.accountId,
-      input.provider,
-      providerSubject,
-      lookupKey,
-      encrypted.ciphertext,
-      encrypted.keyVersion,
-      unreadCount,
-      lastHistoryId,
-      watchExpiresAt,
-      subscriptionId,
-      clientStateHash,
-    );
+      const savedRow = this.sql
+        .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", input.accountId)
+        .one();
+      await this.upsertD1Route(savedRow);
 
-    const savedRow = this.sql
-      .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", input.accountId)
-      .one();
-    await this.upsertD1Route(savedRow);
+      await this.pushBadgeIfNeeded({ reason: "force", nowSec });
+      await this.rescheduleAlarm(nowSec * 1000);
 
-    await this.pushBadgeIfNeeded({ reason: "force", nowSec });
-    await this.rescheduleAlarm(nowSec * 1000);
-
-    return {
-      ok: true,
-      accountId: input.accountId,
-      providerSubject,
-      normalizedEmail,
-    };
+      return {
+        ok: true,
+        accountId: input.accountId,
+        providerSubject,
+        normalizedEmail,
+      };
+    });
   }
 
   async deleteAccount(
@@ -784,34 +844,36 @@ export class UserRelayDO extends DurableObject<Env> {
     deviceId?: string,
   ): Promise<{ ok: boolean; status: 200 | 404 }> {
     this.persistDeviceId(deviceId);
-    const acct = this.sql
-      .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
-      .toArray()[0];
-    if (!acct) {
-      return { ok: false, status: 404 };
-    }
+    return this.serializeAccountOp(accountId, async () => {
+      const acct = this.sql
+        .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+        .toArray()[0];
+      if (!acct) {
+        return { ok: false, status: 404 };
+      }
 
-    const resolvedDeviceId = this.getDeviceId();
+      const resolvedDeviceId = this.getDeviceId();
 
-    // Multi-device safety: delete this device's D1 route FIRST,
-    // then check if any other active webhook_routes exist for this Gmail lookup_key.
-    await this.env.DB.prepare(
-      "DELETE FROM webhook_routes WHERE device_id = ? AND account_id = ?",
-    )
-      .bind(resolvedDeviceId, accountId)
-      .run();
+      // Multi-device safety: delete this device's D1 route FIRST,
+      // then check if any other active webhook_routes exist for this Gmail lookup_key.
+      await this.env.DB.prepare(
+        "DELETE FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+      )
+        .bind(resolvedDeviceId, accountId)
+        .run();
 
-    const skipGmailStop =
-      acct.provider === "gmail" && (await this.hasOtherActiveGmailRoutes(acct.lookup_key));
+      const skipGmailStop =
+        acct.provider === "gmail" && (await this.hasOtherActiveGmailRoutes(acct.lookup_key));
 
-    await this.teardownAccountInternal(acct, { skipGmailStop });
+      await this.teardownAccountInternal(acct, { skipGmailStop });
 
-    this.sql.exec("DELETE FROM accounts WHERE account_id = ?", accountId);
+      this.sql.exec("DELETE FROM accounts WHERE account_id = ?", accountId);
 
-    await this.pushBadgeIfNeeded({ reason: "force", nowSec });
-    await this.rescheduleAlarm(nowSec * 1000);
+      await this.pushBadgeIfNeeded({ reason: "force", nowSec });
+      await this.rescheduleAlarm(nowSec * 1000);
 
-    return { ok: true, status: 200 };
+      return { ok: true, status: 200 };
+    });
   }
 
   async processGmailWebhook(
@@ -821,28 +883,30 @@ export class UserRelayDO extends DurableObject<Env> {
     deviceId?: string,
   ): Promise<void> {
     this.persistDeviceId(deviceId);
-    const acct = this.sql
-      .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
-      .toArray()[0];
-    if (!acct || acct.status !== "active" || acct.provider !== "gmail") {
-      return;
-    }
-
-    const incoming = BigInt(historyId);
-    if (acct.last_history_id !== null && /^\d+$/.test(acct.last_history_id)) {
-      const existing = BigInt(acct.last_history_id);
-      if (incoming <= existing) {
+    await this.serializeAccountOp(accountId, async () => {
+      const acct = this.sql
+        .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+        .toArray()[0];
+      if (!acct || acct.status !== "active" || acct.provider !== "gmail") {
         return;
       }
-    }
 
-    this.sql.exec(
-      "UPDATE accounts SET last_history_id = ? WHERE account_id = ?",
-      historyId,
-      accountId,
-    );
+      const incoming = BigInt(historyId);
+      if (acct.last_history_id !== null && /^\d+$/.test(acct.last_history_id)) {
+        const existing = BigInt(acct.last_history_id);
+        if (incoming <= existing) {
+          return;
+        }
+      }
 
-    await this.scheduleWebhookDebounce(accountId, DEBOUNCE_MS, nowMs, deviceId);
+      this.sql.exec(
+        "UPDATE accounts SET last_history_id = ? WHERE account_id = ?",
+        historyId,
+        accountId,
+      );
+
+      await this.scheduleWebhookDebounce(accountId, DEBOUNCE_MS, nowMs, deviceId);
+    });
   }
 
   async handleGraphLifecycle(
@@ -865,9 +929,21 @@ export class UserRelayDO extends DurableObject<Env> {
         if (subscriptionId && acct.subscription_id && acct.subscription_id !== subscriptionId) {
           return;
         }
-        const fetched = await this.refreshUnreadCountInternal(acct);
-        if (fetched !== null) {
-          await this.recordUnreadAndPush(accountId, fetched, "webhook");
+        try {
+          const fetched = await this.refreshUnreadCountInternal(acct);
+          if (fetched !== null) {
+            await this.recordUnreadAndPush(accountId, fetched, "webhook");
+          }
+        } catch (err) {
+          logSecurityEvent({
+            event: "graph_lifecycle_error",
+            outcome: "error",
+            deviceId: this.getDeviceId(),
+            accountId,
+            provider: "graph",
+            reason: err instanceof Error ? err.message : "lifecycle_missed_error",
+          });
+          await this.scheduleWebhookDebounce(accountId, DEBOUNCE_MS, nowSec * 1000, deviceId);
         }
       });
       return;
@@ -884,28 +960,44 @@ export class UserRelayDO extends DurableObject<Env> {
         if (subscriptionId && acct.subscription_id && acct.subscription_id !== subscriptionId) {
           return;
         }
-        const renewed = await this.renewAccountWatchInternal(acct, nowSec);
-        if (!renewed) {
-          return;
+        try {
+          const renewed = await this.renewAccountWatchInternal(acct, nowSec);
+          if (!renewed) {
+            return;
+          }
+          this.sql.exec(
+            `UPDATE accounts SET
+              watch_expires_at = ?,
+              lookup_key = COALESCE(?, lookup_key),
+              subscription_id = COALESCE(?, subscription_id),
+              client_state_hash = COALESCE(?, client_state_hash),
+              renewal_retry_after = NULL
+             WHERE account_id = ?`,
+            renewed.watchExpiresAt,
+            renewed.lookupKey ?? null,
+            renewed.subscriptionId ?? null,
+            renewed.clientStateHash ?? null,
+            accountId,
+          );
+          const updated = this.sql
+            .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
+            .one();
+          await this.upsertD1Route(updated);
+        } catch (err) {
+          logSecurityEvent({
+            event: "graph_lifecycle_error",
+            outcome: "error",
+            deviceId: this.getDeviceId(),
+            accountId,
+            provider: "graph",
+            reason: err instanceof Error ? err.message : "lifecycle_reauth_error",
+          });
+          this.sql.exec(
+            "UPDATE accounts SET renewal_retry_after = ? WHERE account_id = ? AND status = 'active'",
+            nowSec + RENEWAL_RETRY_BACKOFF_SECONDS,
+            accountId,
+          );
         }
-        this.sql.exec(
-          `UPDATE accounts SET
-            watch_expires_at = ?,
-            lookup_key = COALESCE(?, lookup_key),
-            subscription_id = COALESCE(?, subscription_id),
-            client_state_hash = COALESCE(?, client_state_hash),
-            renewal_retry_after = NULL
-           WHERE account_id = ?`,
-          renewed.watchExpiresAt,
-          renewed.lookupKey ?? null,
-          renewed.subscriptionId ?? null,
-          renewed.clientStateHash ?? null,
-          accountId,
-        );
-        const updated = this.sql
-          .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
-          .one();
-        await this.upsertD1Route(updated);
       });
       await this.rescheduleAlarm(nowSec * 1000);
       return;
@@ -925,8 +1017,9 @@ export class UserRelayDO extends DurableObject<Env> {
       if (!acct.enc_refresh_token) {
         return;
       }
-      const refreshToken = await this.decryptAccountRefreshToken(acct);
+      let refreshToken: string | null = null;
       try {
+        refreshToken = await this.decryptAccountRefreshToken(acct);
         const refreshed = await refreshMicrosoftAccessToken(this.env, refreshToken);
         await this.maybeRotateRefreshToken(acct, refreshToken, refreshed.refreshToken);
         const recreated = await createGraphSubscription(
@@ -961,7 +1054,24 @@ export class UserRelayDO extends DurableObject<Env> {
           await this.handleScopeViolation(acct, refreshToken, err.message);
           return;
         }
-        throw err;
+        logSecurityEvent({
+          event: "graph_lifecycle_error",
+          outcome: "error",
+          deviceId: this.getDeviceId(),
+          accountId,
+          provider: "graph",
+          reason: err instanceof Error ? err.message : "lifecycle_removed_error",
+        });
+        this.sql.exec(
+          `UPDATE accounts SET
+            subscription_id = NULL,
+            watch_expires_at = ?,
+            renewal_retry_after = ?
+           WHERE account_id = ? AND status = 'active'`,
+          nowSec,
+          nowSec + RENEWAL_RETRY_BACKOFF_SECONDS,
+          accountId,
+        );
       }
     });
     await this.rescheduleAlarm(nowSec * 1000);
@@ -1064,8 +1174,24 @@ export class UserRelayDO extends DurableObject<Env> {
     accountHash?: string;
     nowSec?: number;
   }): Promise<void> {
+    const next = this.pushChain
+      .catch(() => undefined)
+      .then(() => this.pushBadgeIfNeededInternal(options));
+    this.pushChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async pushBadgeIfNeededInternal(options: {
+    reason: "webhook" | "cron" | "force";
+    accountHash?: string;
+    nowSec?: number;
+  }): Promise<void> {
     const state = this.getDeviceState();
-    if (!state.apns_token) {
+    const sentToken = state.apns_token;
+    if (!sentToken) {
       return;
     }
 
@@ -1077,7 +1203,7 @@ export class UserRelayDO extends DurableObject<Env> {
     const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
     const result = await this.getApnsClient().sendBadgePush({
       deviceId: this.getDeviceId(),
-      apnsToken: state.apns_token,
+      apnsToken: sentToken,
       badge: totalBadge,
       accountHash: options.accountHash,
     });
@@ -1091,11 +1217,14 @@ export class UserRelayDO extends DurableObject<Env> {
     }
 
     if (result.status === "invalid_token") {
-      this.sql.exec(
-        "UPDATE device_state SET apns_token = NULL, apns_token_cleared_at = ? WHERE id = 1",
+      const cleared = this.sql.exec(
+        "UPDATE device_state SET apns_token = NULL, apns_token_cleared_at = ? WHERE id = 1 AND apns_token = ?",
         nowSec,
+        sentToken,
       );
-      await this.rescheduleAlarm(nowSec * 1000);
+      if (cleared.rowsWritten > 0) {
+        await this.rescheduleAlarm(nowSec * 1000);
+      }
     }
   }
 
@@ -1281,6 +1410,17 @@ export class UserRelayDO extends DurableObject<Env> {
       } catch {
         // Best-effort provider teardown during uninstall cleanup
       }
+    }
+
+    // Re-read device_state synchronously right before wiping SQLite in case apns_token was restored concurrently
+    const freshState = this.getDeviceState();
+    if (
+      freshState.apns_token !== null ||
+      freshState.apns_token_cleared_at === null ||
+      nowSec < freshState.apns_token_cleared_at + UNINSTALL_GRACE_SECONDS
+    ) {
+      await this.syncRoutesToD1();
+      return false;
     }
 
     this.sql.exec("DELETE FROM accounts");

@@ -121,6 +121,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   @State private var queuedDraftPendingCancel: Draft?
   @State private var errorAlertMessage: String?
   @State private var isAdminPolicyAlertPresented: Bool = false
+  @State private var isReauthInFlight: Bool = false
 
   @State private var accountsObservation: AnyDatabaseCancellable?
   @State private var threadsObservation: AnyDatabaseCancellable?
@@ -228,6 +229,8 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
       searchTask?.cancel()
     }
     .onChange(of: selectedAccountId) { _, _ in
+      selectedThread = nil
+      preferredColumn = .content
       selectionStore.clear()
       restartThreadsObservation()
       restartDraftsObservation()
@@ -236,6 +239,8 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
       }
     }
     .onChange(of: selectedFolder) { _, _ in
+      selectedThread = nil
+      preferredColumn = .content
       selectionStore.clear()
       restartThreadsObservation()
     }
@@ -346,6 +351,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         ForEach(InboxFolder.allCases) { folder in
           Button {
             selectedFolder = folder
+            preferredColumn = .content
           } label: {
             Label(folder.title, systemImage: folder.systemImage)
               .fontWeight(selectedFolder == folder ? .semibold : .regular)
@@ -357,6 +363,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
       Section("Accounts") {
         Button {
           selectedAccountId = nil
+          preferredColumn = .content
         } label: {
           HStack {
             Label("All Accounts", systemImage: "tray.2")
@@ -371,6 +378,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         ForEach(accounts) { account in
           Button {
             selectedAccountId = account.id
+            preferredColumn = .content
           } label: {
             HStack {
               VStack(alignment: .leading, spacing: 2) {
@@ -478,6 +486,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
+        .disabled(isReauthInFlight)
       }
       .padding(.horizontal, 12)
       .padding(.vertical, 8)
@@ -501,6 +510,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
+        .disabled(isReauthInFlight)
       }
       .padding(.horizontal, 12)
       .padding(.vertical, 8)
@@ -838,10 +848,23 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
       let remoteHits = await actions.onSearchRemote(query, includeArchiveTrash)
       guard !Task.isCancelled else { return }
 
+      let freshLocalHits =
+        (try? await database.writer.read { db in
+          try SearchStore.searchThreads(
+            accountId: accountId,
+            query: query,
+            includeArchiveAndTrash: includeArchiveTrash,
+            limit: 50,
+            in: db
+          )
+        }) ?? []
+
+      guard !Task.isCancelled else { return }
+
       isSearchingRemote = false
       let filteredRemote =
         accountId == nil ? remoteHits : remoteHits.filter { $0.accountId == accountId }
-      let merged = mergeSearchResults(local: localHits, remote: filteredRemote)
+      let merged = mergeSearchResults(local: freshLocalHits, remote: filteredRemote)
       searchResults = merged
       selectionStore.pruneMissing(from: Set(merged.map(\.id)))
     }
@@ -956,7 +979,10 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
               in: db
             )
           }) ?? []
-        guard activeQuery == trimmedSearchQuery else { return }
+        guard activeQuery == trimmedSearchQuery,
+          searchAccountId == selectedAccountId,
+          includeArchiveTrash == includeArchiveAndTrash
+        else { return }
         let refreshed = mergeSearchResults(local: freshLocal, remote: searchResults)
         searchResults = refreshed
         selectionStore.pruneMissing(from: Set(refreshed.map(\.id)))
@@ -991,6 +1017,9 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   }
 
   private func runAuthAction(_ operation: () async throws -> Void) async {
+    guard !isReauthInFlight else { return }
+    isReauthInFlight = true
+    defer { isReauthInFlight = false }
     do {
       try await operation()
     } catch MailError.cancelled {

@@ -1,29 +1,27 @@
 import Foundation
 import GRDB
 import MailCore
-import Testing
+import XCTest
 
 @testable import MailStore
 
-@Suite("MailStoreTests")
-struct MailStoreTests {
-  @Test("Migrations run cleanly and production pool sets backup exclusion and protection")
+final class MailStoreTests: XCTestCase {
   func testMigrationsRunCleanly() throws {
     let mailDB = try MailDatabase.openInMemoryQueue()
     try mailDB.writer.read { db in
       let recursiveTriggers = try Int.fetchOne(db, sql: "PRAGMA recursive_triggers")
       let secureDelete = try Int.fetchOne(db, sql: "PRAGMA secure_delete")
-      #expect(recursiveTriggers == 1)
-      #expect(secureDelete == 1)
-      #expect(try db.tableExists("accounts"))
-      #expect(try db.tableExists("sync_cursors"))
-      #expect(try db.tableExists("aliases"))
-      #expect(try db.tableExists("threads"))
-      #expect(try db.tableExists("messages"))
-      #expect(try db.tableExists("attachments"))
-      #expect(try db.tableExists("drafts"))
-      #expect(try db.tableExists("pending_mutations"))
-      #expect(try db.tableExists("messages_fts"))
+      XCTAssertEqual(recursiveTriggers, 1)
+      XCTAssertEqual(secureDelete, 1)
+      XCTAssertTrue(try db.tableExists("accounts"))
+      XCTAssertTrue(try db.tableExists("sync_cursors"))
+      XCTAssertTrue(try db.tableExists("aliases"))
+      XCTAssertTrue(try db.tableExists("threads"))
+      XCTAssertTrue(try db.tableExists("messages"))
+      XCTAssertTrue(try db.tableExists("attachments"))
+      XCTAssertTrue(try db.tableExists("drafts"))
+      XCTAssertTrue(try db.tableExists("pending_mutations"))
+      XCTAssertTrue(try db.tableExists("messages_fts"))
     }
 
     let tempDir = FileManager.default.temporaryDirectory
@@ -35,14 +33,13 @@ struct MailStoreTests {
     _ = try MailDatabase.openProductionPool(at: tempDir)
 
     let values = try tempDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
-    #expect(values.isExcludedFromBackup == true)
+    XCTAssertEqual(values.isExcludedFromBackup, true)
     let attrs = try FileManager.default.attributesOfItem(atPath: tempDir.path)
     if let protection = attrs[.protectionKey] as? FileProtectionType {
-      #expect(protection == .completeUntilFirstUserAuthentication)
+      XCTAssertEqual(protection, .completeUntilFirstUserAuthentication)
     }
   }
 
-  @Test("ON CONFLICT DO UPDATE preserves full FTS5 content-table integrity")
   func testFTS5Integrity() throws {
     let mailDB = try MailDatabase.openInMemoryQueue()
     let account = Account(
@@ -91,18 +88,17 @@ struct MailStoreTests {
       )
 
       let hits = try SearchStore.searchThreads(query: "invoice", in: db)
-      #expect(hits.count == 1)
-      #expect(hits.first?.threadId == "t1")
+      XCTAssertEqual(hits.count, 1)
+      XCTAssertEqual(hits.first?.threadId, "t1")
 
       let recipientHits = try SearchStore.searchThreads(query: "dave", in: db)
-      #expect(recipientHits.count == 1)
+      XCTAssertEqual(recipientHits.count, 1)
 
       let staleRecipientHits = try SearchStore.searchThreads(query: "carol", in: db)
-      #expect(staleRecipientHits.isEmpty)
+      XCTAssertTrue(staleRecipientHits.isEmpty)
     }
   }
 
-  @Test("fetchThreads supports all 4 SortOrders and uses partial indexes")
   func testSortOrdersAndQueryPlans() throws {
     let mailDB = try MailDatabase.openInMemoryQueue()
     let account = Account(
@@ -156,21 +152,22 @@ struct MailStoreTests {
       ]
       try ThreadMaterializer.upsertMessages(messages, in: db)
 
-      #expect(
-        try MailDatabase.fetchThreads(folder: .inbox, sortOrder: .newest, in: db).map(\.threadId)
-          == ["t3", "t2", "t1"]
+      XCTAssertEqual(
+        try MailDatabase.fetchThreads(folder: .inbox, sortOrder: .newest, in: db).map(\.threadId),
+        ["t3", "t2", "t1"]
       )
-      #expect(
-        try MailDatabase.fetchThreads(folder: .inbox, sortOrder: .oldest, in: db).map(\.threadId)
-          == ["t1", "t2", "t3"]
+      XCTAssertEqual(
+        try MailDatabase.fetchThreads(folder: .inbox, sortOrder: .oldest, in: db).map(\.threadId),
+        ["t1", "t2", "t3"]
       )
-      #expect(
+      XCTAssertEqual(
         try MailDatabase.fetchThreads(folder: .inbox, sortOrder: .unreadFirst, in: db)
-          .map(\.threadId) == ["t3", "t1", "t2"]
+          .map(\.threadId),
+        ["t3", "t1", "t2"]
       )
-      #expect(
-        try MailDatabase.fetchThreads(folder: .inbox, sortOrder: .sender, in: db).map(\.threadId)
-          == ["t2", "t3", "t1"]
+      XCTAssertEqual(
+        try MailDatabase.fetchThreads(folder: .inbox, sortOrder: .sender, in: db).map(\.threadId),
+        ["t2", "t3", "t1"]
       )
 
       let planChecks: [(String, String)] = [
@@ -204,13 +201,12 @@ struct MailStoreTests {
             """
         )
         let details = rows.map { ($0["detail"] as String?) ?? "" }.joined(separator: " | ")
-        #expect(details.contains(expectedIndex))
-        #expect(!details.contains("USE TEMP B-TREE FOR ORDER BY"))
+        XCTAssertTrue(details.contains(expectedIndex))
+        XCTAssertFalse(details.contains("USE TEMP B-TREE FOR ORDER BY"))
       }
     }
   }
 
-  @Test("FTS5 search spans folders and sanitizes NUL bytes, operators, and hyphens")
   func testSearchSanitizationAndFolders() throws {
     let mailDB = try MailDatabase.openInMemoryQueue()
     let account = Account(
@@ -267,35 +263,34 @@ struct MailStoreTests {
       ]
       try ThreadMaterializer.upsertMessages(messages, in: db)
 
-      #expect(SearchStore.sanitizeFTSQuery("follow-up") == "\"follow\"* AND \"up\"*")
-      #expect(SearchStore.sanitizeFTSQuery("hello\0world") == "\"hello\"* AND \"world\"*")
-      #expect(SearchStore.sanitizeFTSQuery("foo AND OR NOT NEAR *\"():") == "\"foo\"*")
-      #expect(SearchStore.sanitizeFTSQuery("\0---***") == "")
+      XCTAssertEqual(SearchStore.sanitizeFTSQuery("follow-up"), "\"follow\"* AND \"up\"*")
+      XCTAssertEqual(SearchStore.sanitizeFTSQuery("hello\0world"), "\"hello\"* AND \"world\"*")
+      XCTAssertEqual(SearchStore.sanitizeFTSQuery("foo AND OR NOT NEAR *\"():"), "\"foo\"*")
+      XCTAssertEqual(SearchStore.sanitizeFTSQuery("\0---***"), "")
 
       let allFolders = try SearchStore.searchThreads(
         query: "follow-up",
         includeArchiveAndTrash: true,
         in: db
       )
-      #expect(Set(allFolders.map(\.threadId)) == ["t-inbox", "t-archive", "t-trash"])
+      XCTAssertEqual(Set(allFolders.map(\.threadId)), ["t-inbox", "t-archive", "t-trash"])
 
       let inboxOnly = try SearchStore.searchThreads(
         query: "follow-up",
         includeArchiveAndTrash: false,
         in: db
       )
-      #expect(inboxOnly.map(\.threadId) == ["t-inbox"])
+      XCTAssertEqual(inboxOnly.map(\.threadId), ["t-inbox"])
 
       let sanitizedSpecial = try SearchStore.searchThreads(
         query: "Q4-2026\0 AND OR \"(*):",
         includeArchiveAndTrash: true,
         in: db
       )
-      #expect(sanitizedSpecial.map(\.threadId) == ["t-inbox"])
+      XCTAssertEqual(sanitizedSpecial.map(\.threadId), ["t-inbox"])
     }
   }
 
-  @Test("OutboxStore coalesces mutations and enforces 10s tombstone window")
   func testOutboxStoreCoalescingAndTombstones() throws {
     let mailDB = try MailDatabase.openInMemoryQueue()
     let account = Account(
@@ -334,7 +329,7 @@ struct MailStoreTests {
         targetId: "msg-1",
         in: db
       )
-      #expect(pending1.map(\.op) == [.markUnread])
+      XCTAssertEqual(pending1.map(\.op), [.markUnread])
 
       // archive -> moveToInbox -> delete
       try OutboxStore.enqueue(
@@ -365,7 +360,7 @@ struct MailStoreTests {
         targetId: "msg-2",
         in: db
       )
-      #expect(pending2AfterInbox.map(\.op) == [.moveToInbox])
+      XCTAssertEqual(pending2AfterInbox.map(\.op), [.moveToInbox])
 
       try OutboxStore.enqueue(
         PendingMutation(
@@ -384,7 +379,7 @@ struct MailStoreTests {
         targetId: "msg-2",
         in: db
       )
-      #expect(pending2AfterDelete.map(\.op) == [.delete])
+      XCTAssertEqual(pending2AfterDelete.map(\.op), [.delete])
 
       // Draft coalescing
       try OutboxStore.enqueue(
@@ -415,7 +410,7 @@ struct MailStoreTests {
         targetId: "draft-1",
         in: db
       )
-      #expect(draftPending.map(\.op) == [.deleteDraft])
+      XCTAssertEqual(draftPending.map(\.op), [.deleteDraft])
 
       // Tombstone 10s overlay window & pruning
       let ready = try OutboxStore.fetchReadyMutations(
@@ -432,26 +427,25 @@ struct MailStoreTests {
         now: t0.addingTimeInterval(9),
         in: db
       )
-      #expect(overlayAt9s.contains("msg-1"))
-      #expect(overlayAt9s.contains("msg-2"))
+      XCTAssertTrue(overlayAt9s.contains("msg-1"))
+      XCTAssertTrue(overlayAt9s.contains("msg-2"))
 
       let overlayAt11s = try OutboxStore.activeOverlayMessageIds(
         accountId: account.id,
         now: t0.addingTimeInterval(11),
         in: db
       )
-      #expect(!overlayAt11s.contains("msg-1"))
-      #expect(overlayAt11s.contains("msg-2"))
+      XCTAssertFalse(overlayAt11s.contains("msg-1"))
+      XCTAssertTrue(overlayAt11s.contains("msg-2"))
 
       let pruned = try OutboxStore.pruneExpiredTombstones(
         olderThan: t0.addingTimeInterval(10),
         in: db
       )
-      #expect(pruned == 1)
+      XCTAssertEqual(pruned, 1)
     }
   }
 
-  @Test("BodyDiskStore enforces protection, backup exclusion, traversal rejection, and purge")
   func testBodyDiskStore() throws {
     let tempRoot = FileManager.default.temporaryDirectory
       .appendingPathComponent("MailStoreTests-\(UUID().uuidString)", isDirectory: true)
@@ -463,14 +457,14 @@ struct MailStoreTests {
 
     let relPath = try store.writeBody(accountId: accountId, data: Data("<p>Hi</p>".utf8))
     let readBack = try store.readBody(accountId: accountId, relativePath: relPath)
-    #expect(String(data: readBack, encoding: .utf8) == "<p>Hi</p>")
+    XCTAssertEqual(String(data: readBack, encoding: .utf8), "<p>Hi</p>")
 
     let fileURL = tempRoot.appendingPathComponent(relPath)
     let resourceValues = try fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
-    #expect(resourceValues.isExcludedFromBackup == true)
+    XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
     let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
     if let protection = attrs[.protectionKey] as? FileProtectionType {
-      #expect(protection == .complete)
+      XCTAssertEqual(protection, .complete)
     }
 
     // Draft attachment write, read, and cleanup
@@ -480,32 +474,97 @@ struct MailStoreTests {
       data: Data("attachment-bytes".utf8)
     )
     let draftBytes = try store.readFile(atRelativePath: draftRelPath)
-    #expect(String(data: draftBytes, encoding: .utf8) == "attachment-bytes")
+    XCTAssertEqual(String(data: draftBytes, encoding: .utf8), "attachment-bytes")
 
     try store.deleteDraftAttachments(accountId: accountId, localDraftId: draftId)
     let draftFileURL = tempRoot.appendingPathComponent(draftRelPath)
-    #expect(!FileManager.default.fileExists(atPath: draftFileURL.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: draftFileURL.path))
 
     // Reject single-segment relative paths and traversal attempts
-    #expect(throws: BodyDiskStoreError.invalidPathSegment) {
-      try store.deleteFile(atRelativePath: accountId.uuidString)
+    XCTAssertThrowsError(try store.deleteFile(atRelativePath: accountId.uuidString)) { error in
+      XCTAssertEqual(error as? BodyDiskStoreError, .invalidPathSegment)
     }
-    #expect(throws: BodyDiskStoreError.invalidPathSegment) {
-      _ = try store.readFile(atRelativePath: "\(accountId.uuidString)/../etc/passwd")
+    XCTAssertThrowsError(
+      try store.readFile(atRelativePath: "\(accountId.uuidString)/../etc/passwd")
+    ) { error in
+      XCTAssertEqual(error as? BodyDiskStoreError, .invalidPathSegment)
     }
-    #expect(throws: BodyDiskStoreError.invalidPathSegment) {
-      _ = try store.readBody(accountId: accountId, relativePath: "\(accountId.uuidString)/..")
+    XCTAssertThrowsError(
+      try store.readBody(accountId: accountId, relativePath: "\(accountId.uuidString)/..")
+    ) { error in
+      XCTAssertEqual(error as? BodyDiskStoreError, .invalidPathSegment)
     }
 
     // Account directory still intact after rejected single-segment deleteFile
     let accountDirURL = tempRoot.appendingPathComponent(accountId.uuidString)
-    #expect(FileManager.default.fileExists(atPath: accountDirURL.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: accountDirURL.path))
 
     try store.purgeAccount(accountId: accountId)
-    #expect(
-      !FileManager.default.fileExists(
+    XCTAssertFalse(
+      FileManager.default.fileExists(
         atPath: tempRoot.appendingPathComponent(accountId.uuidString).path
       )
     )
+  }
+
+  func testDraftUpsertCoalesceAndDisplayFilenameRoundTrip() throws {
+    let mailDB = try MailDatabase.openInMemoryQueue()
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-draft",
+      email: "alice@example.com",
+      displayName: "Alice"
+    )
+    let draftId = UUID()
+
+    try mailDB.writer.write { db in
+      try MailDatabase.upsertAccount(account, in: db)
+
+      let initial = Draft(
+        localDraftId: draftId,
+        serverDraftId: "srv-draft-42",
+        draftVersion: 1,
+        accountId: account.id,
+        fromAddress: "alice@example.com",
+        subject: "Initial"
+      )
+      try MailDatabase.upsertDraft(initial, in: db)
+
+      // Stale snapshot with nil serverDraftId must NOT wipe persisted serverDraftId
+      let staleSnapshot = Draft(
+        localDraftId: draftId,
+        serverDraftId: nil,
+        draftVersion: 2,
+        accountId: account.id,
+        fromAddress: "alice@example.com",
+        subject: "Edited locally"
+      )
+      try MailDatabase.upsertDraft(staleSnapshot, in: db)
+
+      let fetched = try MailDatabase.fetchDraft(localDraftId: draftId, in: db)
+      XCTAssertEqual(fetched?.serverDraftId, "srv-draft-42")
+      XCTAssertEqual(fetched?.subject, "Edited locally")
+      XCTAssertEqual(fetched?.draftVersion, 2)
+    }
+
+    let tempRoot = FileManager.default.temporaryDirectory
+      .appendingPathComponent("MailStoreFilename-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+    let store = try BodyDiskStore(rootURL: tempRoot)
+    let relPath = try store.writeDraftAttachment(
+      accountId: account.id,
+      localDraftId: draftId,
+      data: Data("pdf-bytes".utf8),
+      originalFilename: "../report__v2.pdf"
+    )
+    XCTAssertEqual(BodyDiskStore.displayFilename(forRelativePath: relPath), "report__v2.pdf")
+    XCTAssertEqual(
+      BodyDiskStore.displayFilename(forRelativePath: "acc/drafts/d1/plain__name.txt"),
+      "plain__name.txt"
+    )
+
+    let resolved = try store.resolvedURL(forRelativePath: relPath)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: resolved.path))
   }
 }

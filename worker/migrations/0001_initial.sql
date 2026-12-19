@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS attest_challenges (
   expires_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_attest_challenges_expires
+  ON attest_challenges (expires_at);
+
 CREATE TABLE IF NOT EXISTS webhook_routes (
   device_id TEXT NOT NULL,
   account_id TEXT NOT NULL,
@@ -33,3 +36,6 @@ CREATE TABLE IF NOT EXISTS replay_nonces (
   expires_at INTEGER NOT NULL,
   PRIMARY KEY (device_id, nonce)
 );
+
+CREATE INDEX IF NOT EXISTS idx_replay_nonces_expires
+  ON replay_nonces (expires_at);

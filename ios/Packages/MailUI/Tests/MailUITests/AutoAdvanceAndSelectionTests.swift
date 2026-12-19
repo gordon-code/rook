@@ -1,5 +1,6 @@
 import MailCore
 import XCTest
+import os
 
 @testable import MailUI
 
@@ -459,5 +460,138 @@ final class AutoAdvanceAndSelectionTests: XCTestCase {
     XCTAssertTrue(validateAttachmentSize(existingBytes: limit - 1024, addingBytes: 1024))
     XCTAssertFalse(validateAttachmentSize(existingBytes: limit - 1024, addingBytes: 1025))
     XCTAssertFalse(validateAttachmentSize(existingBytes: 0, addingBytes: limit + 1))
+  }
+
+  func testAttachmentPreviewCoordinatorDangerousGateProtectionAndCleanup() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("AttachmentPreviewCoordTest-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let downloadCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let coordinator = AttachmentPreviewCoordinator(tempDirectory: tempDir) { att in
+      let currentCount = downloadCount.withLock { state -> Int in
+        state += 1
+        return state
+      }
+      if att.id == "att-big-body" {
+        return Data(count: AttachmentSecurity.maxAttachmentBytes + 1)
+      }
+      if att.id == "att-flaky" && currentCount == 1 {
+        throw MailError.networkUnavailable
+      }
+      return Data("preview-bytes".utf8)
+    }
+
+    // 1. Dangerous attachment triggers confirmation gate without downloading first.
+    let dangerous = Attachment(
+      id: "att-danger",
+      accountId: accountA,
+      messageId: "m1",
+      filename: "profile.mobileconfig",
+      mimeType: "application/x-apple-aspen-config",
+      sizeBytes: 128,
+      isInline: false
+    )
+    coordinator.open(dangerous)
+    XCTAssertEqual(coordinator.pendingDangerousAttachment?.id, "att-danger")
+    XCTAssertEqual(downloadCount.withLock { $0 }, 0)
+
+    coordinator.cancelDangerousAttachment()
+    XCTAssertNil(coordinator.pendingDangerousAttachment)
+    XCTAssertEqual(downloadCount.withLock { $0 }, 0)
+
+    // Confirming dangerous attachment downloads, writes protected temp file, and sets preview.
+    coordinator.open(dangerous)
+    coordinator.confirmDangerousAttachment()
+    for _ in 0..<20 where coordinator.previewedAttachment == nil {
+      await Task.yield()
+    }
+    let previewed = try XCTUnwrap(coordinator.previewedAttachment)
+    XCTAssertEqual(previewed.attachment.id, "att-danger")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: previewed.fileURL.path))
+
+    let resourceValues = try previewed.fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+    XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
+    let attrs = try FileManager.default.attributesOfItem(atPath: previewed.fileURL.path)
+    if let protection = attrs[.protectionKey] as? FileProtectionType {
+      XCTAssertEqual(protection, .complete)
+    }
+
+    // dismissPreview removes the temp file and sweeps directory.
+    coordinator.dismissPreview()
+    XCTAssertNil(coordinator.previewedAttachment)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: previewed.fileURL.path))
+
+    // 2. > 25 MB metadata rejection (does not invoke download).
+    let prevCount = downloadCount.withLock { $0 }
+    let tooBigMeta = Attachment(
+      id: "att-big-meta",
+      accountId: accountA,
+      messageId: "m1",
+      filename: "huge.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: AttachmentSecurity.maxAttachmentBytes + 1,
+      isInline: false
+    )
+    coordinator.open(tooBigMeta)
+    for _ in 0..<10 where coordinator.downloadError == nil {
+      await Task.yield()
+    }
+    XCTAssertEqual(coordinator.downloadError, .fileTooLarge)
+    XCTAssertEqual(downloadCount.withLock { $0 }, prevCount)
+
+    // 3. > 25 MB downloaded payload rejection.
+    let tooBigBody = Attachment(
+      id: "att-big-body",
+      accountId: accountA,
+      messageId: "m1",
+      filename: "deceptive.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 100,
+      isInline: false
+    )
+    coordinator.open(tooBigBody)
+    for _ in 0..<20
+    where coordinator.downloadError != .fileTooLarge
+      || coordinator.failedAttachment?.id != "att-big-body"
+    {
+      await Task.yield()
+    }
+    XCTAssertEqual(coordinator.downloadError, .fileTooLarge)
+    XCTAssertEqual(coordinator.failedAttachment?.id, "att-big-body")
+
+    // 4. Failed download + retryFailedDownload succeeds on second attempt.
+    downloadCount.withLock { $0 = 0 }
+    coordinator.downloadError = nil
+    coordinator.failedAttachment = nil
+    let flaky = Attachment(
+      id: "att-flaky",
+      accountId: accountA,
+      messageId: "m1",
+      filename: "invoice.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 64,
+      isInline: false
+    )
+    coordinator.open(flaky)
+    for _ in 0..<20 where coordinator.failedAttachment == nil {
+      await Task.yield()
+    }
+    XCTAssertNotNil(coordinator.downloadError)
+    XCTAssertEqual(coordinator.failedAttachment?.id, "att-flaky")
+
+    coordinator.retryFailedDownload()
+    for _ in 0..<20 where coordinator.previewedAttachment == nil {
+      await Task.yield()
+    }
+    XCTAssertNil(coordinator.downloadError)
+    XCTAssertEqual(coordinator.previewedAttachment?.attachment.id, "att-flaky")
+
+    // 5. sweepTemporaryAttachments clears orphaned files.
+    let orphan = tempDir.appendingPathComponent("orphan.bin")
+    try Data("orphan".utf8).write(to: orphan)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
+    AttachmentPreviewCoordinator.sweepTemporaryAttachments(in: tempDir)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
   }
 }

@@ -7,7 +7,8 @@ public final class GraphProvider: MailProvider, Sendable {
 
   private static let threeMegabytes = 3 * 1024 * 1024
   private static let maxAttachmentBytes = 25 * 1024 * 1024
-  private static let uploadChunkSize = 3 * 1024 * 1024
+  static let uploadChunkSize = 10 * 320 * 1024
+  private static let maxNonInboxInitialPages = 2
   private static let maxBatchSize = 20
   private static let maxMailboxConcurrency = 4
 
@@ -104,8 +105,11 @@ public final class GraphProvider: MailProvider, Sendable {
         queryItems: [URLQueryItem(name: "$select", value: Self.deltaSelectFields)]
       )
       var finalDeltaLink: String?
+      let maxPages = folder.name == "inbox" ? Int.max : Self.maxNonInboxInitialPages
+      var pageCount = 0
 
-      while let currentURL = nextURL {
+      while let currentURL = nextURL, pageCount < maxPages {
+        pageCount += 1
         let data: Data
         do {
           data = try await performAuthorizedRequest(
@@ -128,7 +132,13 @@ public final class GraphProvider: MailProvider, Sendable {
         allMessages.append(contentsOf: pageMessages)
 
         if let next = page.odataNextLink {
-          nextURL = try Self.validateGraphPaginationURL(next)
+          let validatedNext = try Self.validateGraphPaginationURL(next)
+          if pageCount < maxPages {
+            nextURL = validatedNext
+          } else {
+            nextURL = nil
+            finalDeltaLink = next
+          }
         } else {
           nextURL = nil
           if let delta = page.odataDeltaLink {
@@ -746,8 +756,12 @@ public final class GraphProvider: MailProvider, Sendable {
     let escaped = Self.escapeSearchQuery(query)
     let searchValue = "\"\(escaped)\""
 
+    let mainPath =
+      includeArchiveAndTrash
+      ? "/v1.0/me/messages"
+      : "/v1.0/me/mailFolders/inbox/messages"
     let mainURL = try buildRESTURL(
-      path: "/v1.0/me/messages",
+      path: mainPath,
       queryItems: [
         URLQueryItem(name: "$search", value: searchValue),
         URLQueryItem(name: "$select", value: Self.deltaSelectFields),
@@ -860,13 +874,12 @@ public final class GraphProvider: MailProvider, Sendable {
     var totalBytes = 0
     var localEntries: [(filename: String, data: Data)] = []
     for path in paths {
-      let fileURL = URL(fileURLWithPath: path)
-      let fileData = try Data(contentsOf: fileURL)
-      totalBytes += fileData.count
+      let entry = try Self.loadLocalAttachment(at: path)
+      totalBytes += entry.data.count
       guard totalBytes <= Self.maxAttachmentBytes else {
         throw MailError.attachmentTooLarge
       }
-      localEntries.append((filename: fileURL.lastPathComponent, data: fileData))
+      localEntries.append(entry)
     }
 
     var matchedIndices = Set<Int>()
@@ -918,9 +931,8 @@ public final class GraphProvider: MailProvider, Sendable {
     var totalBytes = 0
 
     for path in paths {
-      let fileURL = URL(fileURLWithPath: path)
-      let fileData = try Data(contentsOf: fileURL)
-      totalBytes += fileData.count
+      let entry = try Self.loadLocalAttachment(at: path)
+      totalBytes += entry.data.count
       guard totalBytes <= Self.maxAttachmentBytes else {
         throw MailError.attachmentTooLarge
       }
@@ -928,10 +940,40 @@ public final class GraphProvider: MailProvider, Sendable {
       try await uploadSingleAttachment(
         account: account,
         encodedDraftId: encodedDraftId,
-        filename: fileURL.lastPathComponent,
-        fileData: fileData
+        filename: entry.filename,
+        fileData: entry.data
       )
     }
+  }
+
+  private static func loadLocalAttachment(at path: String) throws -> (filename: String, data: Data)
+  {
+    guard path.hasPrefix("/") else {
+      throw MailError.decodingError("Unresolved relative draft attachment path: \(path)")
+    }
+    let fileURL = URL(fileURLWithPath: path)
+    let data: Data
+    do {
+      data = try Data(contentsOf: fileURL)
+    } catch {
+      throw MailError.decodingError(
+        "Missing or unreadable draft attachment: \(fileURL.lastPathComponent)"
+      )
+    }
+    return (filename: cleanAttachmentFilename(from: fileURL), data: data)
+  }
+
+  private static func cleanAttachmentFilename(from url: URL) -> String {
+    let name = url.lastPathComponent
+    guard let range = name.range(of: "__") else {
+      return name
+    }
+    let prefix = String(name[..<range.lowerBound])
+    let suffix = String(name[range.upperBound...])
+    if UUID(uuidString: prefix) != nil, !suffix.isEmpty {
+      return suffix
+    }
+    return name
   }
 
   private func uploadSingleAttachment(

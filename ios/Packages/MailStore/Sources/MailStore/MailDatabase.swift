@@ -229,6 +229,13 @@ public final class MailDatabase: Sendable {
         t.column("updatedAt", .double).notNull()
       }
 
+      try db.execute(
+        sql: """
+          CREATE INDEX IF NOT EXISTS idx_drafts_account_updated
+          ON drafts(accountId, updatedAt DESC)
+          """
+      )
+
       try db.create(table: "pending_mutations") { t in
         t.column("id", .text).primaryKey().notNull()
         t.column("accountId", .text)
@@ -248,8 +255,15 @@ public final class MailDatabase: Sendable {
 
       try db.execute(
         sql: """
-          CREATE INDEX idx_pending_mutations_account_state
-          ON pending_mutations(accountId, state, targetType, targetId)
+          CREATE INDEX IF NOT EXISTS idx_pending_mutations_account_state_created
+          ON pending_mutations(accountId, state, createdAt)
+          """
+      )
+
+      try db.execute(
+        sql: """
+          CREATE INDEX IF NOT EXISTS idx_pending_mutations_state_updated
+          ON pending_mutations(state, updatedAt)
           """
       )
 
@@ -561,6 +575,48 @@ public final class MailDatabase: Sendable {
     return rows.compactMap(Self.decodeThreadSummary)
   }
 
+  public struct ThreadMessageMetadata: Sendable {
+    public let fromAddress: String
+    public let fromName: String
+    public let date: Date
+    public let isRead: Bool
+    public let folderFlags: FolderFlags
+    public let isDraft: Bool
+    public let subject: String
+    public let snippet: String
+    public let hasAttachments: Bool
+  }
+
+  public static func fetchThreadMessagesMetadata(
+    accountId: UUID,
+    threadId: String,
+    in db: Database
+  ) throws -> [ThreadMessageMetadata] {
+    let rows = try Row.fetchAll(
+      db,
+      sql: """
+        SELECT fromAddress, fromName, date, isRead, folderFlags, isDraft, subject, snippet, hasAttachments
+        FROM messages
+        WHERE accountId = ? AND threadId = ?
+        ORDER BY date ASC
+        """,
+      arguments: [accountId.uuidString, threadId]
+    )
+    return rows.map { row in
+      ThreadMessageMetadata(
+        fromAddress: row["fromAddress"],
+        fromName: row["fromName"],
+        date: Date(timeIntervalSince1970: row["date"]),
+        isRead: row["isRead"],
+        folderFlags: FolderFlags(rawValue: row["folderFlags"]),
+        isDraft: row["isDraft"],
+        subject: row["subject"],
+        snippet: row["snippet"],
+        hasAttachments: row["hasAttachments"]
+      )
+    }
+  }
+
   public static func fetchThreadMessages(
     accountId: UUID,
     threadId: String,
@@ -619,7 +675,7 @@ public final class MailDatabase: Sendable {
           attachmentFilePathsJson, updatedAt
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(localDraftId) DO UPDATE SET
-          serverDraftId = excluded.serverDraftId,
+          serverDraftId = COALESCE(excluded.serverDraftId, drafts.serverDraftId),
           draftVersion = excluded.draftVersion,
           sendState = excluded.sendState,
           threadId = excluded.threadId,

@@ -155,6 +155,8 @@ public struct ComposeView: View {
   @State private var showDocumentPicker: Bool = false
   @State private var isInitialized: Bool = false
   @State private var isSending: Bool = false
+  @State private var hasUnsavedChanges: Bool = false
+  @State private var autoSaveTask: Task<Void, Never>?
   @State private var statusBanner: String?
   @State private var errorMessage: String?
 
@@ -318,6 +320,7 @@ public struct ComposeView: View {
       }
       .navigationTitle(navigationTitle)
       .navigationBarTitleDisplayMode(.inline)
+      .interactiveDismissDisabled(hasUnsavedChanges)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Menu("Close") {
@@ -538,12 +541,13 @@ public struct ComposeView: View {
       inReplyTo = draft.inReplyTo
       referencesHeader = draft.references
       composeAction = draft.composeAction
-      attachments = draft.attachmentFilePaths.enumerated().map { idx, path in
+      attachments = draft.attachmentFilePaths.map { path in
         let size = (try? bodyDiskStore.readFile(atRelativePath: path).count) ?? 0
+        let displayName = BodyDiskStore.displayFilename(forRelativePath: path)
         return DraftAttachmentItem(
           id: path,
           relativePath: path,
-          displayName: "Attachment \(idx + 1)",
+          displayName: displayName,
           sizeBytes: size
         )
       }
@@ -627,6 +631,9 @@ public struct ComposeView: View {
   }
 
   private func switchAccount(to option: FromOption) {
+    autoSaveTask?.cancel()
+    autoSaveTask = nil
+
     let oldAccountId = selectedAccountId
     let oldLocalDraftId = localDraftId
     let oldAttachments = attachments
@@ -636,6 +643,11 @@ public struct ComposeView: View {
     localDraftId = newLocalDraftId
     serverDraftId = nil
     draftVersion = 0
+    threadId = nil
+    replyToMessageId = nil
+    inReplyTo = nil
+    referencesHeader = nil
+    composeAction = .new
     selectedAccountId = option.accountId
     fromAddress = option.address
 
@@ -645,7 +657,8 @@ public struct ComposeView: View {
         let newPath = try? bodyDiskStore.writeDraftAttachment(
           accountId: option.accountId,
           localDraftId: newLocalDraftId,
-          data: data
+          data: data,
+          originalFilename: item.displayName
         )
       {
         migratedAttachments.append(
@@ -693,9 +706,12 @@ public struct ComposeView: View {
 
   private func scheduleAutoSave() {
     guard isInitialized else { return }
+    hasUnsavedChanges = true
     draftVersion += 1
-    Task {
+    autoSaveTask?.cancel()
+    autoSaveTask = Task {
       await refreshPersistedServerDraftIdIfNeeded()
+      guard !Task.isCancelled else { return }
       let draft = currentDraftSnapshot()
       try? await syncEngine.saveDraftDebounced(draft)
     }
@@ -703,6 +719,9 @@ public struct ComposeView: View {
 
   private func saveImmediately() async {
     guard isInitialized else { return }
+    autoSaveTask?.cancel()
+    autoSaveTask = nil
+    hasUnsavedChanges = false
     draftVersion += 1
     await refreshPersistedServerDraftIdIfNeeded()
     let draft = currentDraftSnapshot()
@@ -710,6 +729,9 @@ public struct ComposeView: View {
   }
 
   private func discardDraft() async {
+    autoSaveTask?.cancel()
+    autoSaveTask = nil
+    hasUnsavedChanges = false
     await refreshPersistedServerDraftIdIfNeeded()
     let draft = currentDraftSnapshot()
     try? await syncEngine.deleteDraft(draft)
@@ -722,6 +744,9 @@ public struct ComposeView: View {
 
   private func send() async {
     guard canSend else { return }
+    autoSaveTask?.cancel()
+    autoSaveTask = nil
+    hasUnsavedChanges = false
     isSending = true
     errorMessage = nil
     defer { isSending = false }
@@ -772,12 +797,13 @@ public struct ComposeView: View {
       return
     }
     do {
+      let cleanName = AttachmentSecurity.sanitizeDisplayFilename(filename)
       let relativePath = try bodyDiskStore.writeDraftAttachment(
         accountId: selectedAccountId,
         localDraftId: localDraftId,
-        data: data
+        data: data,
+        originalFilename: cleanName
       )
-      let cleanName = AttachmentSecurity.sanitizeDisplayFilename(filename)
       attachments.append(
         DraftAttachmentItem(
           id: relativePath,
@@ -812,6 +838,16 @@ public struct ComposeView: View {
     guard !html.isEmpty else { return "" }
     return
       html
+      .replacingOccurrences(
+        of: "<br\\s*/?>",
+        with: "\n",
+        options: [.regularExpression, .caseInsensitive]
+      )
+      .replacingOccurrences(
+        of: "</(p|div)>",
+        with: "\n",
+        options: [.regularExpression, .caseInsensitive]
+      )
       .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
       .replacingOccurrences(of: "&amp;", with: "&")
       .replacingOccurrences(of: "&lt;", with: "<")

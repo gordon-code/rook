@@ -11,7 +11,7 @@ import UserNotifications
 
 @MainActor
 private final class AppRuntime: ObservableObject {
-  let database: MailDatabase
+  private(set) var database: MailDatabase?
   let keychainStore: KeychainStore
   let selectionStore = SelectionStore()
 
@@ -25,6 +25,7 @@ private final class AppRuntime: ObservableObject {
   private(set) var relayClient: RelayClient?
 
   @Published private(set) var isProtectedDataReady = false
+  @Published private(set) var startupError: String?
   private var isSceneActive = false
   private weak var appDelegate: AppDelegate?
   private var protectedDataObserver: NSObjectProtocol?
@@ -52,7 +53,12 @@ private final class AppRuntime: ObservableObject {
         UITestHarness.resetAppSettings()
         let dirs = UITestHarness.prepareCleanDirectories()
         self.customBodiesDir = dirs.bodiesDir
-        self.database = try! MailDatabase.openProductionPool(at: dirs.dbDir)
+        do {
+          self.database = try MailDatabase.openProductionPool(at: dirs.dbDir)
+        } catch {
+          self.startupError = error.localizedDescription
+          return
+        }
         completeProtectedDataSetup()
         startBadgeObservation()
         return
@@ -62,12 +68,22 @@ private final class AppRuntime: ObservableObject {
     let keychainStore = KeychainStore()
     self.keychainStore = keychainStore
 
-    let appSupport = FileManager.default.urls(
-      for: .applicationSupportDirectory,
-      in: .userDomainMask
-    ).first!
+    guard
+      let appSupport = FileManager.default.urls(
+        for: .applicationSupportDirectory,
+        in: .userDomainMask
+      ).first
+    else {
+      self.startupError = "Application Support directory unavailable."
+      return
+    }
     let dbDir = appSupport.appendingPathComponent("RookDatabase", isDirectory: true)
-    self.database = try! MailDatabase.openProductionPool(at: dbDir)
+    do {
+      self.database = try MailDatabase.openProductionPool(at: dbDir)
+    } catch {
+      self.startupError = error.localizedDescription
+      return
+    }
 
     if UIApplication.shared.isProtectedDataAvailable {
       completeProtectedDataSetup()
@@ -99,7 +115,7 @@ private final class AppRuntime: ObservableObject {
   }
 
   private func completeProtectedDataSetup() {
-    guard !isProtectedDataReady else { return }
+    guard !isProtectedDataReady, let database else { return }
     #if DEBUG
       let isUITesting = UITestHarness.isActive
     #else
@@ -114,7 +130,13 @@ private final class AppRuntime: ObservableObject {
       )
     }
 
-    let bodyDiskStore = try! BodyDiskStore(rootURL: customBodiesDir)
+    let bodyDiskStore: BodyDiskStore
+    do {
+      bodyDiskStore = try BodyDiskStore(rootURL: customBodiesDir)
+    } catch {
+      self.startupError = error.localizedDescription
+      return
+    }
     let oauthConfig = try? OAuthConfig.fromMainBundle()
     let clientConfig = OAuthClientConfiguration(
       googleIOSClientID: oauthConfig?.googleIOSClientID ?? "",
@@ -216,8 +238,7 @@ private final class AppRuntime: ObservableObject {
 
   // MARK: - Actions
 
-  func makeInboxActions() -> InboxActions {
-    let database = self.database
+  func makeInboxActions(database: MailDatabase) -> InboxActions {
     let pkceAuthSession = self.pkceAuthSession
     let tokenManager = self.tokenManager
     let outboxProcessor = self.outboxProcessor
@@ -306,11 +327,20 @@ private final class AppRuntime: ObservableObject {
           for account in activeAccounts {
             guard let provider = providers[account.provider] else { continue }
             group.addTask {
-              (try? await provider.searchMessages(
-                account: account,
-                query: query,
-                includeArchiveAndTrash: includeArchiveAndTrash
-              ).threads) ?? []
+              do {
+                let page = try await provider.searchMessages(
+                  account: account,
+                  query: query,
+                  includeArchiveAndTrash: includeArchiveAndTrash
+                )
+                try? await syncEngine?.persistRemoteSearchMessages(
+                  page.messages,
+                  accountId: account.id
+                )
+                return page.threads
+              } catch {
+                return []
+              }
             }
           }
           var allHits: [ThreadSummary] = []
@@ -327,6 +357,8 @@ private final class AppRuntime: ObservableObject {
         try await Self.performRemoveAccount(
           account: account,
           database: database,
+          syncEngine: syncEngine,
+          outboxProcessor: outboxProcessor,
           tokenManager: tokenManager,
           relayClient: relayClient,
           bodyDiskStore: bodyDiskStore
@@ -349,10 +381,10 @@ private final class AppRuntime: ObservableObject {
     )
   }
 
-  func makeSettingsActions() -> SettingsActions {
-    let database = self.database
+  func makeSettingsActions(database: MailDatabase) -> SettingsActions {
     let pkceAuthSession = self.pkceAuthSession
     let tokenManager = self.tokenManager
+    let outboxProcessor = self.outboxProcessor
     let syncEngine = self.syncEngine
     let relayClient = self.relayClient
     let bodyDiskStore = self.bodyDiskStore
@@ -372,6 +404,8 @@ private final class AppRuntime: ObservableObject {
         try await Self.performRemoveAccount(
           account: account,
           database: database,
+          syncEngine: syncEngine,
+          outboxProcessor: outboxProcessor,
           tokenManager: tokenManager,
           relayClient: relayClient,
           bodyDiskStore: bodyDiskStore
@@ -412,12 +446,12 @@ private final class AppRuntime: ObservableObject {
             throw error
           }
         } else {
+          for account in accounts where account.pushAuthState != .disabled {
+            try await relayClient.disablePushBadges(accountId: account.id)
+          }
           var settings = AppSettings.load()
           settings.pushBadgesEnabled = false
           settings.save()
-          for account in accounts where account.pushAuthState != .disabled {
-            try? await relayClient.disablePushBadges(accountId: account.id)
-          }
         }
       },
       onFinishPushBadgeSetup: { account in
@@ -501,10 +535,14 @@ private final class AppRuntime: ObservableObject {
   private static func performRemoveAccount(
     account: Account,
     database: MailDatabase,
+    syncEngine: SyncEngine?,
+    outboxProcessor: OutboxProcessor?,
     tokenManager: TokenManager?,
     relayClient: RelayClient?,
     bodyDiskStore: BodyDiskStore?
   ) async throws {
+    await syncEngine?.cancelAllWork(for: account.id)
+    await outboxProcessor?.cancelAllWork(for: account.id)
     if account.pushAuthState != .disabled, let relayClient {
       try? await relayClient.disablePushBadges(accountId: account.id)
     }
@@ -522,6 +560,7 @@ private final class AppRuntime: ObservableObject {
   // MARK: - Badge & Scene Lifecycle
 
   private func startBadgeObservation() {
+    guard let database else { return }
     let observation = ValueObservation.tracking { db -> Int in
       try Int.fetchOne(
         db,
@@ -544,12 +583,20 @@ private final class AppRuntime: ObservableObject {
     case .active:
       isSceneActive = true
       NotificationCenter.default.post(name: Database.resumeNotification, object: nil)
+      let processor = outboxProcessor
+      Task {
+        await processor?.resumeFromForeground()
+      }
       startForegroundSyncLoop()
     case .background:
       isSceneActive = false
       stopForegroundSyncLoop()
       AttachmentPreviewCoordinator.sweepTemporaryAttachments()
-      NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
+      let processor = outboxProcessor
+      Task {
+        await processor?.quiesceForBackground()
+        NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
+      }
     case .inactive:
       break
     @unknown default:
@@ -594,40 +641,64 @@ struct MailApp: App {
 
   var body: some Scene {
     WindowGroup {
-      Group {
-        if runtime.isProtectedDataReady,
-          let syncEngine = runtime.syncEngine,
-          let outboxProcessor = runtime.outboxProcessor,
-          let bodyDiskStore = runtime.bodyDiskStore
-        {
-          let sampleFixture: (() -> (filename: String, data: Data)?)? = {
-            #if DEBUG
-              return UITestHarness.isActive ? { UITestHarness.sampleAttachmentFixture() } : nil
-            #else
-              return nil
-            #endif
-          }()
-
-          InboxScreen(
-            database: runtime.database,
-            syncEngine: syncEngine,
-            outboxProcessor: outboxProcessor,
-            bodyDiskStore: bodyDiskStore,
-            selectionStore: runtime.selectionStore,
-            actions: runtime.makeInboxActions(),
-            settingsActions: runtime.makeSettingsActions(),
-            onAttachSampleFixture: sampleFixture
-          )
-        } else {
-          ProgressView("Unlocking Mail...")
+      rootView
+        .onAppear {
+          runtime.attach(appDelegate: appDelegate)
         }
+        .onChange(of: scenePhase) { _, newPhase in
+          runtime.handleScenePhaseChange(newPhase)
+        }
+    }
+  }
+
+  @ViewBuilder
+  private var rootView: some View {
+    #if DEBUG
+      if UITestHarness.isActive {
+        mainContent
+          .preferredColorScheme(.dark)
+      } else {
+        mainContent
       }
-      .onAppear {
-        runtime.attach(appDelegate: appDelegate)
-      }
-      .onChange(of: scenePhase) { _, newPhase in
-        runtime.handleScenePhaseChange(newPhase)
-      }
+    #else
+      mainContent
+    #endif
+  }
+
+  @ViewBuilder
+  private var mainContent: some View {
+    if let startupError = runtime.startupError {
+      ContentUnavailableView(
+        "Unable to Start Mail",
+        systemImage: "exclamationmark.triangle",
+        description: Text(startupError)
+      )
+    } else if runtime.isProtectedDataReady,
+      let database = runtime.database,
+      let syncEngine = runtime.syncEngine,
+      let outboxProcessor = runtime.outboxProcessor,
+      let bodyDiskStore = runtime.bodyDiskStore
+    {
+      let sampleFixture: (() -> (filename: String, data: Data)?)? = {
+        #if DEBUG
+          return UITestHarness.isActive ? { UITestHarness.sampleAttachmentFixture() } : nil
+        #else
+          return nil
+        #endif
+      }()
+
+      InboxScreen(
+        database: database,
+        syncEngine: syncEngine,
+        outboxProcessor: outboxProcessor,
+        bodyDiskStore: bodyDiskStore,
+        selectionStore: runtime.selectionStore,
+        actions: runtime.makeInboxActions(database: database),
+        settingsActions: runtime.makeSettingsActions(database: database),
+        onAttachSampleFixture: sampleFixture
+      )
+    } else {
+      ProgressView("Unlocking Mail...")
     }
   }
 }

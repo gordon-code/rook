@@ -210,14 +210,20 @@ public struct SettingsView: View {
       .onDisappear {
         accountsObservation?.cancel()
       }
-      .onChange(of: appSettings.autoAdvanceDirection) { _, _ in
-        appSettings.save()
+      .onChange(of: appSettings.autoAdvanceDirection) { _, newValue in
+        var latest = AppSettings.load()
+        latest.autoAdvanceDirection = newValue
+        latest.save()
       }
-      .onChange(of: appSettings.swipeConfig) { _, _ in
-        appSettings.save()
+      .onChange(of: appSettings.swipeConfig) { _, newValue in
+        var latest = AppSettings.load()
+        latest.swipeConfig = newValue
+        latest.save()
       }
-      .onChange(of: appSettings.remoteImagePolicy) { _, _ in
-        appSettings.save()
+      .onChange(of: appSettings.remoteImagePolicy) { _, newValue in
+        var latest = AppSettings.load()
+        latest.remoteImagePolicy = newValue
+        latest.save()
       }
       .confirmationDialog(
         "Add Account",

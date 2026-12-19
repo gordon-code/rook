@@ -44,6 +44,10 @@ public actor TokenManager {
     _ bundle: OAuthTokenBundle,
     for account: Account
   ) throws {
+    accountGenerations[account.id, default: 0] &+= 1
+    if let existing = inFlightRefreshes.removeValue(forKey: account.id) {
+      existing.task.cancel()
+    }
     try keychainStore.saveTokenBundle(bundle, provider: account.provider)
     authStateContinuation.yield((account.id, .active))
   }
@@ -60,6 +64,7 @@ public actor TokenManager {
         providerSubject: account.providerSubject
       )
     else {
+      authStateContinuation.yield((account.id, .needsReauth))
       throw MailError.invalidGrant
     }
 
