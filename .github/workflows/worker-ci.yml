@@ -1,0 +1,30 @@
+name: Worker CI
+
+on:
+  push:
+    paths:
+      - "worker/**"
+      - ".github/workflows/worker-ci.yml"
+  pull_request:
+    paths:
+      - "worker/**"
+      - ".github/workflows/worker-ci.yml"
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: worker/package-lock.json
+      - name: Install dependencies
+        run: npm --prefix worker ci
+      - name: Typecheck
+        run: npm --prefix worker run typecheck
+      - name: Lint
+        run: npm --prefix worker run lint
+      - name: Test
+        run: npm --prefix worker test
