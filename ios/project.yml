@@ -32,6 +32,8 @@ packages:
     path: Packages/MailCore
   MailStore:
     path: Packages/MailStore
+  MailProviders:
+    path: Packages/MailProviders
 targets:
   Rook:
     type: application
@@ -42,6 +44,7 @@ targets:
     dependencies:
       - package: MailCore
       - package: MailStore
+      - package: MailProviders
     entitlements:
       path: App/Entitlements/Rook.entitlements
       properties:
