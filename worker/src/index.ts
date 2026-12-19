@@ -381,17 +381,29 @@ export default {
 
     const remainingCapacity = MAX_CRON_DEVICES_PER_TICK - targetDeviceIds.length;
     if (remainingCapacity > 0) {
-      const otherDevices = await env.DB.prepare(
+      // Round-robin fallback cursor so every device receives bounded coverage across ticks
+      // even when total registered devices exceed MAX_CRON_DEVICES_PER_TICK.
+      const cursorRow = await env.DB.prepare(
+        "SELECT value FROM cron_state WHERE key = 'last_device_id'",
+      ).first<{ value: string }>();
+      const lastDeviceId = cursorRow?.value ?? "";
+
+      const pageAfter = await env.DB.prepare(
         `SELECT device_id FROM (
            SELECT device_id FROM device_public_keys
            UNION
            SELECT DISTINCT device_id FROM webhook_routes
          )
+         WHERE device_id > ?
+         ORDER BY device_id ASC
          LIMIT ?`,
       )
-        .bind(MAX_CRON_DEVICES_PER_TICK)
+        .bind(lastDeviceId, remainingCapacity)
         .all<{ device_id: string }>();
-      for (const row of otherDevices.results) {
+
+      let nextCursor = "";
+      for (const row of pageAfter.results) {
+        nextCursor = row.device_id;
         if (targetDeviceIds.length >= MAX_CRON_DEVICES_PER_TICK) {
           break;
         }
@@ -400,6 +412,39 @@ export default {
           targetDeviceIds.push(row.device_id);
         }
       }
+
+      // If we hit the end of the sorted device list, wrap around from the start on the next tick.
+      if (pageAfter.results.length < remainingCapacity) {
+        if (lastDeviceId !== "" && targetDeviceIds.length < MAX_CRON_DEVICES_PER_TICK) {
+          const wrapLimit = MAX_CRON_DEVICES_PER_TICK - targetDeviceIds.length;
+          const pageWrap = await env.DB.prepare(
+            `SELECT device_id FROM (
+               SELECT device_id FROM device_public_keys
+               UNION
+               SELECT DISTINCT device_id FROM webhook_routes
+             )
+             WHERE device_id <= ?
+             ORDER BY device_id ASC
+             LIMIT ?`,
+          )
+            .bind(lastDeviceId, wrapLimit)
+            .all<{ device_id: string }>();
+          for (const row of pageWrap.results) {
+            if (!seenDeviceIds.has(row.device_id)) {
+              seenDeviceIds.add(row.device_id);
+              targetDeviceIds.push(row.device_id);
+            }
+          }
+        }
+        nextCursor = "";
+      }
+
+      await env.DB.prepare(
+        `INSERT INTO cron_state (key, value) VALUES ('last_device_id', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+        .bind(nextCursor)
+        .run();
     }
 
     for (let i = 0; i < targetDeviceIds.length; i += CRON_DEVICE_BATCH_SIZE) {

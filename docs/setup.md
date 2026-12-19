@@ -57,7 +57,7 @@ Rook strictly separates **iOS full-access OAuth clients** (public PKCE, tokens s
 
 ## 4. Cloudflare D1 Database & Migrations
 
-Create the `dev` and `prod` D1 databases, record their `database_id` values in `worker/wrangler.toml` (`[[d1_databases]]`, `[[env.dev.d1_databases]]`, `[[env.prod.d1_databases]]`), and apply `worker/migrations/0001_initial.sql` (creates `device_public_keys`, `attest_challenges` + `idx_attest_challenges_expires`, `webhook_routes` + `idx_webhook_routes_lookup` + `idx_webhook_routes_status_renewal`, and `replay_nonces` + `idx_replay_nonces_expires`):
+Create the `dev` and `prod` D1 databases, record their `database_id` values in `worker/wrangler.toml` (`[[d1_databases]]`, `[[env.dev.d1_databases]]`, `[[env.prod.d1_databases]]`), and apply `worker/migrations/0001_initial.sql` (creates `device_public_keys`, `attest_challenges` + `idx_attest_challenges_expires`, `webhook_routes` + `idx_webhook_routes_lookup` + `idx_webhook_routes_status_renewal`, `replay_nonces` + `idx_replay_nonces_expires`, and `cron_state`):
 
 ```bash
 npx --prefix worker wrangler d1 create rook-relay-dev -c worker/wrangler.toml

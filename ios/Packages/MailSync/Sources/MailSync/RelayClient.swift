@@ -251,11 +251,21 @@ public actor RelayClient {
     }
 
     let decoded = try JSONDecoder().decode(AccountStatusesResponse.self, from: data)
+    var returnedAccountIds = Set<UUID>()
     for item in decoded.accounts {
       guard let accountId = UUID(uuidString: item.accountId) else { continue }
+      returnedAccountIds.insert(accountId)
       let pushState: PushAuthState = item.status == "reauth_required" ? .needsReauth : .active
       // Update pushAuthState strictly without touching iOS Account.authState.
       try await database.updatePushAuthState(accountId: accountId, pushAuthState: pushState)
+    }
+
+    // Reconcile any locally active push-enrolled account missing from Worker state
+    // (e.g., after a >14-day notification pause triggered Worker uninstall teardown).
+    let localAccounts = try await database.fetchAccounts()
+    for local in localAccounts
+    where local.pushAuthState == .active && !returnedAccountIds.contains(local.id) {
+      try await database.updatePushAuthState(accountId: local.id, pushAuthState: .needsReauth)
     }
   }
 

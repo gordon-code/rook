@@ -481,5 +481,23 @@ final class RelayClientTests: XCTestCase {
       try MailDatabase.fetchAccount(id: account.id, in: db)
     }
     XCTAssertEqual(updated?.pushAuthState, .disabled)
+
+    // Re-mark locally active and simulate Worker 14-day teardown returning {"accounts":[]}.
+    try await db.updatePushAuthState(accountId: account.id, pushAuthState: .active)
+    RelayMockURLProtocol.requestHandler = { req, _ in
+      let resp = HTTPURLResponse(
+        url: req.url!,
+        statusCode: 200,
+        httpVersion: nil,
+        headerFields: ["Content-Type": "application/json"]
+      )!
+      return (resp, Data(#"{"accounts":[]}"#.utf8))
+    }
+    try await client.fetchAccountStatuses()
+    updated = try await db.writer.read { db in
+      try MailDatabase.fetchAccount(id: account.id, in: db)
+    }
+    XCTAssertEqual(updated?.pushAuthState, .needsReauth)
+    XCTAssertEqual(updated?.authState, .active)
   }
 }

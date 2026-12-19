@@ -42,3 +42,8 @@ CREATE TABLE IF NOT EXISTS replay_nonces (
 
 CREATE INDEX IF NOT EXISTS idx_replay_nonces_expires
   ON replay_nonces (expires_at);
+
+CREATE TABLE IF NOT EXISTS cron_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

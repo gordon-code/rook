@@ -968,6 +968,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
 
   private func enqueueMutation(accountId: UUID, threadIDs: [String], op: MutationOp) {
     let rowIDs = Set(threadIDs.map { ThreadRowID(accountId: accountId, threadId: $0) })
+    let previousSearchResults = isSearchActive ? searchResults : []
     if isSearchActive {
       searchResults = applyOptimisticMutation(
         to: searchResults,
@@ -1050,6 +1051,19 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         )
       }
       if !failedThreadIDs.isEmpty {
+        let failedRowIDs = Set(
+          failedThreadIDs.map { ThreadRowID(accountId: accountId, threadId: $0) }
+        )
+        if let activeQuery, activeQuery == trimmedSearchQuery,
+          searchAccountId == selectedAccountId,
+          includeArchiveTrash == includeArchiveAndTrash
+        {
+          let restored = previousSearchResults.filter { failedRowIDs.contains($0.id) }
+          if !restored.isEmpty {
+            let withoutFailed = searchResults.filter { !failedRowIDs.contains($0.id) }
+            searchResults = mergeSearchResults(local: withoutFailed, remote: restored)
+          }
+        }
         errorAlertMessage =
           "Could not sync \(failedThreadIDs.count) message thread(s) before applying action. Please try again."
       }

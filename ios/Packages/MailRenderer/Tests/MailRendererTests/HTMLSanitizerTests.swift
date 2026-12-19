@@ -570,4 +570,28 @@ final class HTMLSanitizerTests: XCTestCase {
     )
     XCTAssertFalse(unclosedSVGResult.html.contains("data:image/svg+xml"))
   }
+
+  func testUnclosedNestedCSSBlockDoesNotCrashAndDecoyURLInStringDoesNotBypass() {
+    // 1. Unclosed nested block at EOF must not produce overlapping ranges or crash
+    let unclosedNested =
+      "<style>@media screen { .p { display: none; background: url(\"https://tracker.example/unclosed-nest.gif\")</style>"
+    let nestResult = sanitizer.sanitize(
+      unclosedNested,
+      policy: .smartTrackersAndPixels,
+      messageNonce: "n-unclosed-nest"
+    )
+    XCTAssertFalse(nestResult.html.contains("tracker.example/unclosed-nest.gif"))
+
+    // 2. Decoy url(...) inside a CSS string literal must not swallow subsequent rules
+    let decoyStringCSS = """
+      <style>
+      .a { content: "url('data:image/png,x'"; }
+      .b { background-image: url("data:image/svg+xml,<svg/>"); }
+      </style>
+      """
+    for policy in [RemoteImagePolicy.blockAll, .smartTrackersAndPixels, .loadAll] {
+      let result = sanitizer.sanitize(decoyStringCSS, policy: policy, messageNonce: "n-decoy")
+      XCTAssertFalse(result.html.contains("data:image/svg+xml"))
+    }
+  }
 }
