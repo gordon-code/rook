@@ -92,10 +92,10 @@ final class RookUITests: XCTestCase {
     let row4 = app.cells["thread-row-t-inbox-4"]
     row4.swipeLeft()
     let swipeArchive = app.buttons["Archive"]
-    if swipeArchive.waitForExistence(timeout: 3) {
+    if swipeArchive.waitForExistence(timeout: 2) {
       swipeArchive.tap()
     }
-    XCTAssertFalse(app.cells["thread-row-t-inbox-4"].waitForExistence(timeout: 2))
+    XCTAssertTrue(app.cells["thread-row-t-inbox-4"].waitForNonExistence(timeout: 5))
   }
 
   // MARK: - Flow 3: Hybrid Search Across Archive & Trash + Move to Inbox
@@ -191,8 +191,8 @@ final class RookUITests: XCTestCase {
     XCTAssertTrue(sendBtn.isEnabled)
     sendBtn.tap()
 
-    XCTAssertFalse(sendBtn.waitForExistence(timeout: 3))
-    XCTAssertFalse(app.staticTexts["UI Test Draft"].waitForExistence(timeout: 3))
+    XCTAssertTrue(sendBtn.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["UI Test Draft"].waitForNonExistence(timeout: 5))
   }
 
   // MARK: - Flow 5: HTML Dark Mode, Light Mode Toggle & Remote Image Banner Override
@@ -215,6 +215,6 @@ final class RookUITests: XCTestCase {
     loadRemoteBtn.tap()
 
     // After overriding for this message, the banner disappears
-    XCTAssertFalse(loadRemoteBtn.waitForExistence(timeout: 3))
+    XCTAssertTrue(loadRemoteBtn.waitForNonExistence(timeout: 5))
   }
 }
