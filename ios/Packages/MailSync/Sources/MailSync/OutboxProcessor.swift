@@ -325,18 +325,26 @@ public actor OutboxProcessor {
     logger.notice("Paused outbox for account \(accountId.uuidString) due to invalidGrant")
   }
 
-  public func quiesceForBackground() {
+  public func quiesceForBackground() async {
     networkTask?.cancel()
     networkTask = nil
-    for task in backoffSleepTasks.values {
-      task.cancel()
-    }
+    let sleepTasks = Array(backoffSleepTasks.values)
     backoffSleepTasks.removeAll()
-    for task in accountTasks.values {
+    for task in sleepTasks {
       task.cancel()
     }
+    let activeAccountTasks = Array(accountTasks.values)
     accountTasks.removeAll()
     needsReschedule.removeAll()
+    for task in activeAccountTasks {
+      task.cancel()
+    }
+    for task in sleepTasks {
+      _ = try? await task.value
+    }
+    for task in activeAccountTasks {
+      await task.value
+    }
   }
 
   public func resumeFromForeground() async {
@@ -685,8 +693,13 @@ public actor OutboxProcessor {
             )
           }
         } else {
+          var cancelledMutationIds: [UUID] = []
           for item in batch where !succeededSet.contains(item.targetId) {
             let err = failuresByMessageId[item.targetId] ?? .serverError(500)
+            if case .cancelled = err {
+              cancelledMutationIds.append(item.id)
+              continue
+            }
             let nextRetry = item.retryCount + 1
             let delay = Self.retryDelay(for: err, retryCount: nextRetry)
             let nextAttempt = delay.map { doneNow.addingTimeInterval($0) } ?? Date.distantFuture
@@ -698,6 +711,21 @@ public actor OutboxProcessor {
               in: db
             )
           }
+          if !cancelledMutationIds.isEmpty {
+            let placeholders = Array(repeating: "?", count: cancelledMutationIds.count).joined(
+              separator: ", "
+            )
+            var args: [any DatabaseValueConvertible] = [doneNow.timeIntervalSince1970]
+            args.append(contentsOf: cancelledMutationIds.map(\.uuidString))
+            try db.execute(
+              sql: """
+                UPDATE pending_mutations
+                SET state = 'queued', nextAttemptAt = NULL, updatedAt = ?
+                WHERE id IN (\(placeholders))
+                """,
+              arguments: StatementArguments(args)
+            )
+          }
         }
       }
 
@@ -706,6 +734,8 @@ public actor OutboxProcessor {
       }
     } catch let error as MailError {
       await handleBatchError(error: error, account: account, batch: batch)
+    } catch is CancellationError {
+      await handleBatchError(error: .cancelled, account: account, batch: batch)
     } catch {
       await handleBatchError(error: .networkUnavailable, account: account, batch: batch)
     }
@@ -717,6 +747,25 @@ public actor OutboxProcessor {
     batch: [PendingMutation]
   ) async {
     let errNow = now()
+    if case .cancelled = error {
+      await Task.detached { [database] in
+        try? await database.writer.write { db in
+          let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+          var args: [any DatabaseValueConvertible] = [errNow.timeIntervalSince1970]
+          args.append(contentsOf: batch.map { $0.id.uuidString })
+          try db.execute(
+            sql: """
+              UPDATE pending_mutations
+              SET state = 'queued', nextAttemptAt = NULL, updatedAt = ?
+              WHERE id IN (\(placeholders))
+              """,
+            arguments: StatementArguments(args)
+          )
+        }
+      }.value
+      return
+    }
+
     if case .invalidGrant = error {
       pausedAccounts.insert(account.id)
       try? await database.writer.write { db in
@@ -866,6 +915,13 @@ public actor OutboxProcessor {
             draft: draft,
             mutation: mutation
           )
+        } catch is CancellationError {
+          await self.handleDraftSendError(
+            error: .cancelled,
+            account: account,
+            draft: draft,
+            mutation: mutation
+          )
         } catch {
           await self.handleDraftSendError(
             error: .networkUnavailable,
@@ -899,6 +955,12 @@ public actor OutboxProcessor {
             account: account,
             mutation: mutation
           )
+        } catch is CancellationError {
+          await self.handleDraftDeleteError(
+            error: .cancelled,
+            account: account,
+            mutation: mutation
+          )
         } catch {
           await self.handleDraftDeleteError(
             error: .networkUnavailable,
@@ -921,6 +983,26 @@ public actor OutboxProcessor {
   ) async {
     let errNow = now()
     var updatedDraft = draft
+    if case .cancelled = error {
+      updatedDraft.sendState = .queuedToSend
+      updatedDraft.updatedAt = errNow
+      let draftToSave = updatedDraft
+      await Task.detached { [database] in
+        try? await database.writer.write { db in
+          try MailDatabase.upsertDraft(draftToSave, in: db)
+          try db.execute(
+            sql: """
+              UPDATE pending_mutations
+              SET state = 'queued', nextAttemptAt = NULL, updatedAt = ?
+              WHERE id = ?
+              """,
+            arguments: [errNow.timeIntervalSince1970, mutation.id.uuidString]
+          )
+        }
+      }.value
+      return
+    }
+
     if case .invalidGrant = error {
       updatedDraft.sendState = .queuedToSend
       updatedDraft.updatedAt = errNow
@@ -982,6 +1064,22 @@ public actor OutboxProcessor {
     mutation: PendingMutation
   ) async {
     let errNow = now()
+    if case .cancelled = error {
+      await Task.detached { [database] in
+        try? await database.writer.write { db in
+          try db.execute(
+            sql: """
+              UPDATE pending_mutations
+              SET state = 'queued', nextAttemptAt = NULL, updatedAt = ?
+              WHERE id = ?
+              """,
+            arguments: [errNow.timeIntervalSince1970, mutation.id.uuidString]
+          )
+        }
+      }.value
+      return
+    }
+
     if case .invalidGrant = error {
       pausedAccounts.insert(account.id)
       try? await database.writer.write { db in

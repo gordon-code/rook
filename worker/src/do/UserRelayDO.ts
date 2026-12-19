@@ -852,6 +852,10 @@ export class UserRelayDO extends DurableObject<Env> {
         return { ok: false, status: 404 };
       }
 
+      // Delete from DO SQLite immediately before any async await so a concurrent
+      // runAlarmCycle() -> syncRoutesToD1() cannot resurrect a zombie D1 route.
+      this.sql.exec("DELETE FROM accounts WHERE account_id = ?", accountId);
+
       const resolvedDeviceId = this.getDeviceId();
 
       // Multi-device safety: delete this device's D1 route FIRST,
@@ -866,8 +870,6 @@ export class UserRelayDO extends DurableObject<Env> {
         acct.provider === "gmail" && (await this.hasOtherActiveGmailRoutes(acct.lookup_key));
 
       await this.teardownAccountInternal(acct, { skipGmailStop });
-
-      this.sql.exec("DELETE FROM accounts WHERE account_id = ?", accountId);
 
       await this.pushBadgeIfNeeded({ reason: "force", nowSec });
       await this.rescheduleAlarm(nowSec * 1000);

@@ -1,6 +1,6 @@
 import Foundation
 
-public enum MailError: Error, Sendable, Hashable {
+public enum MailError: Error, LocalizedError, Sendable, Hashable {
   case invalidGrant
   case adminPolicyEnforced
   case cursorExpired(scope: String)
@@ -12,6 +12,37 @@ public enum MailError: Error, Sendable, Hashable {
   case invalidURL(String)
   case attachmentTooLarge
   case cancelled
+
+  public var errorDescription: String? {
+    switch self {
+    case .invalidGrant:
+      return "Your sign-in session expired or was revoked. Please re-authenticate your account."
+    case .adminPolicyEnforced:
+      return
+        "Your Google Workspace administrator blocked access (admin_policy_enforced). Allowlist both the Rook iOS and Rook Push Relay OAuth Client IDs in Google Workspace Admin Console under Security > Access and data control > API controls > App access control."
+    case .cursorExpired(let scope):
+      return "Sync cursor expired for \(scope). A full resync is required."
+    case .rateLimited(let retryAfter):
+      if let retryAfter, retryAfter > 0 {
+        return "Rate limited by mail provider. Try again in \(Int(ceil(retryAfter))) seconds."
+      }
+      return "Rate limited by mail provider. Please try again shortly."
+    case .networkUnavailable:
+      return "Network connection is unavailable. Changes will retry when online."
+    case .sendAsDenied:
+      return "Sending from this alias is not permitted by your mail provider."
+    case .serverError(let statusCode):
+      return "The mail server returned an error (HTTP \(statusCode))."
+    case .decodingError(let detail):
+      return "Unable to read server response: \(detail)"
+    case .invalidURL(let urlString):
+      return "Invalid server URL: \(urlString)"
+    case .attachmentTooLarge:
+      return "Attachment exceeds the 25 MB size limit."
+    case .cancelled:
+      return "The operation was cancelled."
+    }
+  }
 
   public var isRetryable: Bool {
     switch self {

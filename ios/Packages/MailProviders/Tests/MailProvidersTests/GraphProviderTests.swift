@@ -859,6 +859,137 @@ final class GraphProviderTests: XCTestCase {
 
   // MARK: - Helpers
 
+  func testSearchResolvesMutableFolderFlagsAndInboxFallback() async throws {
+    let (provider, account) = try makeGraphProvider()
+    let preferHeadersByPath = OSAllocatedUnfairLock<[String: String?]>(initialState: [:])
+
+    GraphMockURLProtocol.setHandler { request in
+      let url = request.url!
+      let prefer = request.value(forHTTPHeaderField: "Prefer")
+      preferHeadersByPath.withLock { $0[url.path] = prefer }
+
+      if url.path == "/v1.0/me/mailFolders" {
+        let json = """
+          {
+            "value": [
+              {"id": "mut-inbox", "displayName": "Inbox"},
+              {"id": "mut-archive", "displayName": "Archive"},
+              {"id": "mut-sent", "displayName": "Sent Items"},
+              {"id": "mut-trash", "displayName": "Deleted Items"}
+            ]
+          }
+          """
+        return (200, [:], Data(json.utf8))
+      }
+
+      if url.path == "/v1.0/me/messages" {
+        let json = """
+          {
+            "value": [
+              {
+                "id": "mut-msg-inbox",
+                "conversationId": "conv-inbox",
+                "parentFolderId": "mut-inbox",
+                "isRead": false,
+                "subject": "Inbox Hit",
+                "from": {"emailAddress": {"name": "A", "address": "a@example.com"}},
+                "receivedDateTime": "2026-12-01T10:00:00Z",
+                "bodyPreview": "In inbox"
+              },
+              {
+                "id": "mut-msg-archive",
+                "conversationId": "conv-archive",
+                "parentFolderId": "mut-archive",
+                "isRead": true,
+                "subject": "Archive Hit",
+                "from": {"emailAddress": {"name": "B", "address": "b@example.com"}},
+                "receivedDateTime": "2026-12-01T11:00:00Z",
+                "bodyPreview": "In archive"
+              },
+              {
+                "id": "mut-msg-sent",
+                "conversationId": "conv-sent",
+                "parentFolderId": "mut-sent",
+                "isRead": true,
+                "subject": "Sent Hit",
+                "from": {"emailAddress": {"name": "C", "address": "c@example.com"}},
+                "receivedDateTime": "2026-12-01T12:00:00Z",
+                "bodyPreview": "In sent"
+              }
+            ]
+          }
+          """
+        return (200, [:], Data(json.utf8))
+      }
+
+      if url.path == "/v1.0/me/mailFolders/deleteditems/messages" {
+        let json = """
+          {
+            "value": [
+              {
+                "id": "mut-msg-trash",
+                "conversationId": "conv-trash",
+                "parentFolderId": "mut-trash",
+                "isRead": true,
+                "subject": "Trash Hit",
+                "from": {"emailAddress": {"name": "D", "address": "d@example.com"}},
+                "receivedDateTime": "2026-12-01T13:00:00Z",
+                "bodyPreview": "In trash"
+              }
+            ]
+          }
+          """
+        return (200, [:], Data(json.utf8))
+      }
+
+      if url.path == "/v1.0/me/mailFolders/inbox/messages" {
+        let json = """
+          {
+            "value": [
+              {
+                "id": "mut-msg-inbox-only",
+                "conversationId": "conv-inbox-only",
+                "parentFolderId": "unknown-parent",
+                "isRead": false,
+                "subject": "Inbox Only Hit",
+                "from": {"emailAddress": {"name": "E", "address": "e@example.com"}},
+                "receivedDateTime": "2026-12-01T14:00:00Z",
+                "bodyPreview": "Inbox only"
+              }
+            ]
+          }
+          """
+        return (200, [:], Data(json.utf8))
+      }
+
+      return (404, [:], Data())
+    }
+
+    let allResult = try await provider.searchMessages(
+      account: account,
+      query: "hit",
+      includeArchiveAndTrash: true
+    )
+    let byThread = Dictionary(uniqueKeysWithValues: allResult.threads.map { ($0.threadId, $0) })
+    XCTAssertEqual(byThread["conv-inbox"]?.folderFlags, .inbox)
+    XCTAssertEqual(byThread["conv-archive"]?.folderFlags, .archive)
+    XCTAssertEqual(byThread["conv-sent"]?.folderFlags, .sent)
+    XCTAssertEqual(byThread["conv-trash"]?.folderFlags, .trash)
+
+    let headersSnapshot = preferHeadersByPath.withLock { $0 }
+    XCTAssertNil(headersSnapshot["/v1.0/me/mailFolders"] ?? "unexpected")
+    XCTAssertNil(headersSnapshot["/v1.0/me/messages"] ?? "unexpected")
+
+    let inboxOnlyResult = try await provider.searchMessages(
+      account: account,
+      query: "hit",
+      includeArchiveAndTrash: false
+    )
+    XCTAssertEqual(inboxOnlyResult.threads.count, 1)
+    XCTAssertEqual(inboxOnlyResult.threads[0].threadId, "conv-inbox-only")
+    XCTAssertEqual(inboxOnlyResult.threads[0].folderFlags, .inbox)
+  }
+
   private func makeGraphProvider(
     secondaryAliasSendSupported: Bool = false
   ) throws -> (GraphProvider, Account) {

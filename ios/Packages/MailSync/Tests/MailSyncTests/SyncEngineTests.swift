@@ -1838,4 +1838,239 @@ final class SyncEngineTests: XCTestCase {
     XCTAssertEqual(msg1?.bodyFilePath, "\(account.id.uuidString)/cached.bin")
     XCTAssertEqual(msg2?.subject, "Remote Search Hit")
   }
+
+  func testQuiesceForBackgroundCancellationIsNonTerminalAndResumesCleanly() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-quiesce",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await env.db.upsertAccount(account)
+
+    let msg = Message(
+      accountId: account.id,
+      messageId: "m-quiesce-1",
+      threadId: "t-quiesce-1",
+      fromAddress: "a@example.com",
+      fromName: "A",
+      toAddresses: ["user@example.com"],
+      date: Date(timeIntervalSince1970: 100),
+      isRead: true,
+      folderFlags: .inbox,
+      subject: "Quiesce",
+      snippet: "Snippet"
+    )
+    try await env.db.writer.write { db in
+      try ThreadMaterializer.upsertMessages([msg], in: db)
+    }
+
+    let draft = Draft(
+      accountId: account.id,
+      composeAction: .new,
+      fromAddress: "user@example.com",
+      to: ["b@example.com"],
+      subject: "Draft Quiesce",
+      htmlBody: "<p>Hi</p>"
+    )
+    try await env.db.writer.write { db in
+      try MailDatabase.upsertDraft(draft, in: db)
+    }
+
+    let batchStarted = AsyncStream<Void>.makeStream()
+    let sendStarted = AsyncStream<Void>.makeStream()
+    let shouldCancelNext = OSAllocatedUnfairLock(initialState: true)
+
+    let provider = MockSyncMailProvider(kind: .gmail)
+    provider.batchMutationHandler = { _, request in
+      if shouldCancelNext.withLock({ $0 }) {
+        batchStarted.continuation.yield(())
+        // Wait until cancelled by quiesceForBackground, or throw MailError.cancelled
+        while !Task.isCancelled {
+          try? await Task.sleep(for: .milliseconds(5))
+        }
+        throw MailError.cancelled
+      }
+      return BatchMutationResult(succeededIds: request.messageIds, failed: [])
+    }
+    provider.saveDraftHandler = { _, d in
+      DraftSaveResult(
+        serverDraftId: d.serverDraftId ?? "srv-draft-q",
+        draftVersion: d.draftVersion + 1,
+        updatedAt: Date()
+      )
+    }
+    provider.sendMessageHandler = { _, d in
+      if shouldCancelNext.withLock({ $0 }) {
+        sendStarted.continuation.yield(())
+        while !Task.isCancelled {
+          try? await Task.sleep(for: .milliseconds(5))
+        }
+        throw MailError.cancelled
+      }
+      return d.serverDraftId ?? "sent-q"
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    await outbox.start()
+
+    // 1. Enqueue batch mutation, wait for it to enter provider, then quiesceForBackground.
+    try await outbox.enqueueThreadMutation(
+      accountId: account.id,
+      threadIds: ["t-quiesce-1"],
+      op: .archive
+    )
+    for await _ in batchStarted.stream { break }
+    await outbox.quiesceForBackground()
+
+    let batchMutationsAfterQuiesce = try await env.db.writer.read { db in
+      try OutboxStore.fetchPending(
+        accountId: account.id,
+        targetType: .message,
+        targetId: "m-quiesce-1",
+        in: db
+      )
+    }
+    XCTAssertEqual(batchMutationsAfterQuiesce.count, 1)
+    XCTAssertEqual(batchMutationsAfterQuiesce[0].state, .queued)
+    XCTAssertNil(batchMutationsAfterQuiesce[0].nextAttemptAt)
+    XCTAssertEqual(batchMutationsAfterQuiesce[0].retryCount, 0)
+
+    // 2. Resume, allow batch to succeed, then test sendDraft interruption.
+    shouldCancelNext.withLock { $0 = false }
+    await outbox.resumeFromForeground()
+    await outbox.flushAccount(accountId: account.id)
+
+    let batchAfterResume = try await env.db.writer.read { db in
+      try OutboxStore.fetchPending(
+        accountId: account.id,
+        targetType: .message,
+        targetId: "m-quiesce-1",
+        in: db
+      )
+    }
+    XCTAssertEqual(batchAfterResume.map(\.state), [.recentlyConfirmed])
+
+    // Now test .sendDraft interruption
+    shouldCancelNext.withLock { $0 = true }
+    try await outbox.enqueueDraftSend(accountId: account.id, localDraftId: draft.localDraftId)
+    for await _ in sendStarted.stream { break }
+    await outbox.quiesceForBackground()
+
+    let draftAfterQuiesce = try await env.db.writer.read { db in
+      try MailDatabase.fetchDraft(localDraftId: draft.localDraftId, in: db)
+    }
+    let sendMutAfterQuiesce = try await env.db.writer.read { db in
+      try OutboxStore.fetchPending(
+        accountId: account.id,
+        targetType: .draft,
+        targetId: draft.localDraftId.uuidString,
+        in: db
+      )
+    }
+    XCTAssertEqual(draftAfterQuiesce?.sendState, .queuedToSend)
+    XCTAssertEqual(sendMutAfterQuiesce.count, 1)
+    XCTAssertEqual(sendMutAfterQuiesce[0].state, .queued)
+    XCTAssertNil(sendMutAfterQuiesce[0].nextAttemptAt)
+    XCTAssertEqual(sendMutAfterQuiesce[0].retryCount, 0)
+
+    // Resume and verify send completes cleanly
+    shouldCancelNext.withLock { $0 = false }
+    await outbox.resumeFromForeground()
+    await outbox.flushAccount(accountId: account.id)
+
+    let draftAfterResume = try await env.db.writer.read { db in
+      try MailDatabase.fetchDraft(localDraftId: draft.localDraftId, in: db)
+    }
+    XCTAssertNil(draftAfterResume)
+    XCTAssertEqual(provider.recordedSentDrafts.count, 2)
+  }
+
+  func testRemoteOnlyGraphThreadHydrationAndTriageWithoutMutableIDDuplicates() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .graph,
+      providerSubject: "sub-graph-remote",
+      email: "user@outlook.com",
+      displayName: "Outlook User"
+    )
+    try await env.db.upsertAccount(account)
+
+    let canonicalMessage = Message(
+      accountId: account.id,
+      messageId: "imm-graph-100",
+      threadId: "conv-remote-100",
+      fromAddress: "sender@example.com",
+      fromName: "Sender",
+      toAddresses: ["user@outlook.com"],
+      date: Date(timeIntervalSince1970: 500),
+      isRead: false,
+      folderFlags: .archive,
+      subject: "Remote Graph Thread",
+      snippet: "Snippet",
+      bodyText: "<p>Full body</p>"
+    )
+
+    let provider = MockSyncMailProvider(kind: .graph)
+    provider.threadMessagesHandler = { _, threadId in
+      XCTAssertEqual(threadId, "conv-remote-100")
+      return (messages: [canonicalMessage], attachments: [])
+    }
+
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.graph: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.graph: provider],
+      outboxProcessor: outbox
+    )
+    await engine.start()
+
+    // Simulate remote-only Graph search hit: 0 local rows in GRDB before hydration.
+    let initialLocalCount = try await env.db.writer.read { db in
+      try Int.fetchOne(
+        db,
+        sql: "SELECT COUNT(*) FROM messages WHERE accountId = ? AND threadId = ?",
+        arguments: [account.id.uuidString, "conv-remote-100"]
+      )
+    }
+    XCTAssertEqual(initialLocalCount, 0)
+
+    // Hydrate canonical ImmutableId messages before mutating.
+    _ = try await engine.loadThreadContent(accountId: account.id, threadId: "conv-remote-100")
+    try await outbox.enqueueThreadMutation(
+      accountId: account.id,
+      threadIds: ["conv-remote-100"],
+      op: .moveToInbox
+    )
+    await outbox.flushAccount(accountId: account.id)
+
+    let storedMessages = try await env.db.writer.read { db in
+      try MailDatabase.fetchThreadMessages(
+        accountId: account.id,
+        threadId: "conv-remote-100",
+        in: db
+      )
+    }
+    XCTAssertEqual(storedMessages.map(\.messageId), ["imm-graph-100"])
+    XCTAssertEqual(storedMessages.first?.folderFlags, .inbox)
+    XCTAssertEqual(provider.recordedBatchRequests.count, 1)
+    XCTAssertEqual(provider.recordedBatchRequests[0].messageIds, ["imm-graph-100"])
+    XCTAssertEqual(provider.recordedBatchRequests[0].op, .moveToInbox)
+  }
 }

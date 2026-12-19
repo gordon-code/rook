@@ -333,10 +333,12 @@ private final class AppRuntime: ObservableObject {
                   query: query,
                   includeArchiveAndTrash: includeArchiveAndTrash
                 )
-                try? await syncEngine?.persistRemoteSearchMessages(
-                  page.messages,
-                  accountId: account.id
-                )
+                if account.provider == .gmail {
+                  try? await syncEngine?.persistRemoteSearchMessages(
+                    page.messages,
+                    accountId: account.id
+                  )
+                }
                 return page.threads
               } catch {
                 return []
@@ -593,8 +595,9 @@ private final class AppRuntime: ObservableObject {
       stopForegroundSyncLoop()
       AttachmentPreviewCoordinator.sweepTemporaryAttachments()
       let processor = outboxProcessor
-      Task {
+      Task { [weak self] in
         await processor?.quiesceForBackground()
+        guard let self, !self.isSceneActive else { return }
         NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
       }
     case .inactive:

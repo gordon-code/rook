@@ -37,6 +37,9 @@ public final class GraphProvider: MailProvider, Sendable {
   private let folderFlagsById = OSAllocatedUnfairLock<[UUID: [String: FolderFlags]]>(
     initialState: [:]
   )
+  private let mutableFolderFlagsById = OSAllocatedUnfairLock<[UUID: [String: FolderFlags]]>(
+    initialState: [:]
+  )
   private let logger = MailLogger(category: "GraphProvider")
 
   public init(
@@ -795,25 +798,39 @@ public final class GraphProvider: MailProvider, Sendable {
       let mainResp = try decode(GraphDeltaResponse.self, from: mainData)
       let delResp = try decode(GraphDeltaResponse.self, from: deletedData)
 
-      await ensureFolderCacheLoaded(for: account, items: mainResp.value ?? [])
+      await ensureMutableFolderCacheLoaded(for: account, items: mainResp.value ?? [])
 
       allMessages.append(
         contentsOf: (mainResp.value ?? []).map {
-          parseGraphMessage($0, accountId: account.id, fallbackFolder: [])
+          parseGraphMessage(
+            $0,
+            accountId: account.id,
+            fallbackFolder: [],
+            useMutableFolderCache: true
+          )
         }
       )
       allMessages.append(
         contentsOf: (delResp.value ?? []).map {
-          parseGraphMessage($0, accountId: account.id, fallbackFolder: .trash)
+          parseGraphMessage(
+            $0,
+            accountId: account.id,
+            fallbackFolder: .trash,
+            useMutableFolderCache: true
+          )
         }
       )
     } else {
       let mainData = try await mainSearchData
       let mainResp = try decode(GraphDeltaResponse.self, from: mainData)
-      await ensureFolderCacheLoaded(for: account, items: mainResp.value ?? [])
       allMessages.append(
         contentsOf: (mainResp.value ?? []).map {
-          parseGraphMessage($0, accountId: account.id, fallbackFolder: [])
+          parseGraphMessage(
+            $0,
+            accountId: account.id,
+            fallbackFolder: .inbox,
+            useMutableFolderCache: true
+          )
         }
       )
     }
@@ -1124,8 +1141,119 @@ public final class GraphProvider: MailProvider, Sendable {
     return FolderDeltaResult(folderIdsByWellKnownName: mapping, inboxUnreadCount: inboxUnread)
   }
 
-  private func cachedFolderFlags(accountId: UUID, folderId: String) -> FolderFlags? {
-    folderFlagsById.withLock { $0[accountId]?[folderId] }
+  private func cachedFolderFlags(
+    accountId: UUID,
+    folderId: String,
+    useMutableFolderCache: Bool = false
+  ) -> FolderFlags? {
+    if useMutableFolderCache {
+      return mutableFolderFlagsById.withLock { $0[accountId]?[folderId] }
+    }
+    return folderFlagsById.withLock { $0[accountId]?[folderId] }
+  }
+
+  private static func folderFlag(forDisplayName displayName: String?) -> FolderFlags? {
+    switch (displayName ?? "").lowercased() {
+    case "inbox":
+      return .inbox
+    case "archive":
+      return .archive
+    case "deleted items", "deleteditems", "trash":
+      return .trash
+    case "sent items", "sentitems", "sent":
+      return .sent
+    case "drafts":
+      return .draft
+    default:
+      return nil
+    }
+  }
+
+  private func ensureMutableFolderCacheLoaded(
+    for account: Account,
+    items: [GraphMessageItem]
+  ) async {
+    let hasUncachedParent = items.contains { item in
+      guard let parentId = item.parentFolderId, !parentId.isEmpty else { return false }
+      return cachedFolderFlags(
+        accountId: account.id,
+        folderId: parentId,
+        useMutableFolderCache: true
+      ) == nil
+    }
+    guard hasUncachedParent else { return }
+
+    var nextURL: URL? = try? buildRESTURL(
+      path: "/v1.0/me/mailFolders",
+      queryItems: [URLQueryItem(name: "$select", value: "id,displayName")]
+    )
+    var discovered: [String: FolderFlags] = [:]
+
+    while let url = nextURL {
+      guard
+        let data = try? await performAuthorizedRequest(
+          account: account,
+          url: url,
+          includeImmutableIdPrefer: false
+        ),
+        let response = try? decode(GraphFolderDeltaResponse.self, from: data)
+      else {
+        break
+      }
+      for folder in response.value ?? [] {
+        if let flag = Self.folderFlag(forDisplayName: folder.displayName) {
+          discovered[folder.id] = flag
+        }
+      }
+      if let next = response.odataNextLink {
+        nextURL = try? Self.validateGraphPaginationURL(next)
+      } else {
+        nextURL = nil
+      }
+    }
+
+    if !discovered.isEmpty {
+      let snapshot = discovered
+      mutableFolderFlagsById.withLock { cache in
+        var accountMap = cache[account.id, default: [:]]
+        for (id, flag) in snapshot {
+          accountMap[id] = flag
+        }
+        cache[account.id] = accountMap
+      }
+    }
+
+    let stillUncached = items.contains { item in
+      guard let parentId = item.parentFolderId, !parentId.isEmpty else { return false }
+      return cachedFolderFlags(
+        accountId: account.id,
+        folderId: parentId,
+        useMutableFolderCache: true
+      ) == nil
+    }
+    guard stillUncached else { return }
+
+    for folder in Self.trackedFolders {
+      guard let encodedName = try? encodeSegment(folder.name),
+        let url = try? buildRESTURL(
+          path: "/v1.0/me/mailFolders/\(encodedName)",
+          queryItems: [URLQueryItem(name: "$select", value: "id")]
+        ),
+        let data = try? await performAuthorizedRequest(
+          account: account,
+          url: url,
+          includeImmutableIdPrefer: false
+        ),
+        let item = try? decode(GraphFolderItem.self, from: data)
+      else {
+        continue
+      }
+      mutableFolderFlagsById.withLock { cache in
+        var accountMap = cache[account.id, default: [:]]
+        accountMap[item.id] = folder.flag
+        cache[account.id] = accountMap
+      }
+    }
   }
 
   private func ensureFolderCacheLoaded(for account: Account, items: [GraphMessageItem]) async {
@@ -1275,7 +1403,8 @@ public final class GraphProvider: MailProvider, Sendable {
   private func parseGraphMessage(
     _ item: GraphMessageItem,
     accountId: UUID,
-    fallbackFolder: FolderFlags
+    fallbackFolder: FolderFlags,
+    useMutableFolderCache: Bool = false
   ) -> Message {
     let fromAddr = item.from?.emailAddress?.address ?? ""
     let fromName = item.from?.emailAddress?.name ?? ""
@@ -1288,7 +1417,11 @@ public final class GraphProvider: MailProvider, Sendable {
     if !fallbackFolder.isEmpty {
       resolvedFolder = fallbackFolder
     } else if let parentId = item.parentFolderId,
-      let cached = cachedFolderFlags(accountId: accountId, folderId: parentId)
+      let cached = cachedFolderFlags(
+        accountId: accountId,
+        folderId: parentId,
+        useMutableFolderCache: useMutableFolderCache
+      )
     {
       resolvedFolder = cached
     } else {

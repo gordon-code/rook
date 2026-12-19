@@ -16,7 +16,12 @@ SEND_ALIAS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --send-alias)
-      SEND_ALIAS="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --send-alias requires a non-empty email address argument." >&2
+        echo "Usage: GRAPH_ACCESS_TOKEN=\"...\" TEST_TO_EMAIL=\"...\" $0 [--send-alias <alias_email>]" >&2
+        exit 1
+      fi
+      SEND_ALIAS="$2"
       shift 2
       ;;
     *)

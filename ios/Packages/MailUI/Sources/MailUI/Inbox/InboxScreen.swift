@@ -963,6 +963,22 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
     let includeArchiveTrash = includeArchiveAndTrash
 
     Task {
+      for threadId in threadIDs {
+        let localNonDraftCount =
+          (try? await database.writer.read { db in
+            try Int.fetchOne(
+              db,
+              sql: """
+                SELECT COUNT(*) FROM messages
+                WHERE accountId = ? AND threadId = ? AND isDraft = 0
+                """,
+              arguments: [accountId.uuidString, threadId]
+            )
+          }) ?? 0
+        if localNonDraftCount == 0 {
+          _ = try? await syncEngine.loadThreadContent(accountId: accountId, threadId: threadId)
+        }
+      }
       try? await outboxProcessor.enqueueThreadMutation(
         accountId: accountId,
         threadIds: threadIDs,

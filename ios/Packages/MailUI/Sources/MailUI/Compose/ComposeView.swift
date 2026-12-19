@@ -73,6 +73,53 @@ public func validateAttachmentSize(
   existingBytes >= 0 && addingBytes >= 0 && (existingBytes + addingBytes) <= maxBytes
 }
 
+public func stripHTMLForPlainEditor(_ html: String) -> String {
+  guard !html.isEmpty else { return "" }
+  return
+    html
+    .replacingOccurrences(
+      of: "<br\\s*/?>",
+      with: "\n",
+      options: [.regularExpression, .caseInsensitive]
+    )
+    .replacingOccurrences(
+      of: "</(p|div)>",
+      with: "\n",
+      options: [.regularExpression, .caseInsensitive]
+    )
+    .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+    .replacingOccurrences(of: "&amp;", with: "&")
+    .replacingOccurrences(of: "&lt;", with: "<")
+    .replacingOccurrences(of: "&gt;", with: ">")
+    .replacingOccurrences(of: "&quot;", with: "\"")
+    .replacingOccurrences(of: "&#39;", with: "'")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+public func composeForwardState(
+  message: Message,
+  bodyDiskStore: BodyDiskStore
+) -> (bodyText: String, threadId: String?) {
+  var originalBody = ""
+  if let bodyPath = message.bodyFilePath,
+    let data = try? bodyDiskStore.readBody(accountId: message.accountId, relativePath: bodyPath),
+    let raw = String(data: data, encoding: .utf8),
+    !raw.isEmpty
+  {
+    originalBody = stripHTMLForPlainEditor(raw)
+  }
+  if originalBody.isEmpty, !message.bodyText.isEmpty {
+    originalBody = stripHTMLForPlainEditor(message.bodyText)
+  }
+  if originalBody.isEmpty {
+    originalBody = message.snippet
+  }
+
+  let bodyText =
+    "\n\n---------- Forwarded message ----------\nFrom: \(message.fromAddress)\nSubject: \(message.subject)\n\n\(originalBody)"
+  return (bodyText: bodyText, threadId: nil)
+}
+
 // MARK: - Compose Context & Attachment Item
 
 public enum ComposeContext: Sendable, Identifiable {
@@ -509,7 +556,6 @@ public struct ComposeView: View {
 
     case .forward(let thread, let message):
       composeAction = .forward
-      threadId = thread.threadId
       replyToMessageId = message.messageId
       if let account = allAccounts.first(where: { $0.id == thread.accountId }) {
         selectedAccountId = account.id
@@ -521,8 +567,9 @@ public struct ComposeView: View {
       }
       subject =
         message.subject.lowercased().hasPrefix("fwd:") ? message.subject : "Fwd: \(message.subject)"
-      bodyText =
-        "\n\n---------- Forwarded message ----------\nFrom: \(message.fromAddress)\nSubject: \(message.subject)\n\n"
+      let forwardState = composeForwardState(message: message, bodyDiskStore: bodyDiskStore)
+      threadId = forwardState.threadId
+      bodyText = forwardState.bodyText
 
     case .existingDraft(let draft):
       localDraftId = draft.localDraftId
@@ -832,29 +879,6 @@ public struct ComposeView: View {
       .split(separator: ",")
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
-  }
-
-  private func stripHTMLForPlainEditor(_ html: String) -> String {
-    guard !html.isEmpty else { return "" }
-    return
-      html
-      .replacingOccurrences(
-        of: "<br\\s*/?>",
-        with: "\n",
-        options: [.regularExpression, .caseInsensitive]
-      )
-      .replacingOccurrences(
-        of: "</(p|div)>",
-        with: "\n",
-        options: [.regularExpression, .caseInsensitive]
-      )
-      .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-      .replacingOccurrences(of: "&amp;", with: "&")
-      .replacingOccurrences(of: "&lt;", with: "<")
-      .replacingOccurrences(of: "&gt;", with: ">")
-      .replacingOccurrences(of: "&quot;", with: "\"")
-      .replacingOccurrences(of: "&#39;", with: "'")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }
 

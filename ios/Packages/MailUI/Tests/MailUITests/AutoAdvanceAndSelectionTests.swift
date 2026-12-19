@@ -1,4 +1,5 @@
 import MailCore
+import MailStore
 import XCTest
 import os
 
@@ -591,5 +592,78 @@ final class AutoAdvanceAndSelectionTests: XCTestCase {
     XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
     AttachmentPreviewCoordinator.sweepTemporaryAttachments(in: tempDir)
     XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+  }
+
+  func testComposeForwardBodyPreservesOriginalBodyAndClearsThreadId() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ComposeForwardTest-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let bodyStore = try BodyDiskStore(rootURL: tempDir)
+    let html = "<p>Hello <b>team</b>,</p><p>See attached &amp; review.</p>"
+    let bodyPath = try bodyStore.writeBody(accountId: accountA, data: Data(html.utf8))
+
+    let diskBackedMsg = Message(
+      accountId: accountA,
+      messageId: "m-fwd-1",
+      threadId: "t-orig-1",
+      fromAddress: "sender@example.com",
+      fromName: "Sender",
+      toAddresses: ["me@example.com"],
+      date: Date(),
+      isRead: true,
+      folderFlags: .inbox,
+      subject: "Quarterly Report",
+      snippet: "Fallback snippet",
+      bodyText: "Fallback bodyText",
+      bodyFilePath: bodyPath
+    )
+
+    let fromDisk = composeForwardState(message: diskBackedMsg, bodyDiskStore: bodyStore)
+    XCTAssertNil(fromDisk.threadId)
+    XCTAssertTrue(fromDisk.bodyText.contains("---------- Forwarded message ----------"))
+    XCTAssertTrue(fromDisk.bodyText.contains("From: sender@example.com"))
+    XCTAssertTrue(fromDisk.bodyText.contains("Subject: Quarterly Report"))
+    XCTAssertTrue(fromDisk.bodyText.contains("Hello team,\nSee attached & review."))
+
+    // Fallback to bodyText when no bodyFilePath exists
+    let bodyTextMsg = Message(
+      accountId: accountA,
+      messageId: "m-fwd-2",
+      threadId: "t-orig-2",
+      fromAddress: "sender@example.com",
+      fromName: "Sender",
+      toAddresses: ["me@example.com"],
+      date: Date(),
+      isRead: true,
+      folderFlags: .inbox,
+      subject: "Inline Body",
+      snippet: "Fallback snippet",
+      bodyText: "Plain inline body",
+      bodyFilePath: nil
+    )
+    let fromBodyText = composeForwardState(message: bodyTextMsg, bodyDiskStore: bodyStore)
+    XCTAssertNil(fromBodyText.threadId)
+    XCTAssertTrue(fromBodyText.bodyText.contains("Plain inline body"))
+
+    // Fallback to snippet when both bodyFilePath and bodyText are empty
+    let snippetMsg = Message(
+      accountId: accountA,
+      messageId: "m-fwd-3",
+      threadId: "t-orig-3",
+      fromAddress: "sender@example.com",
+      fromName: "Sender",
+      toAddresses: ["me@example.com"],
+      date: Date(),
+      isRead: true,
+      folderFlags: .inbox,
+      subject: "Snippet Only",
+      snippet: "Only snippet available",
+      bodyText: "",
+      bodyFilePath: nil
+    )
+    let fromSnippet = composeForwardState(message: snippetMsg, bodyDiskStore: bodyStore)
+    XCTAssertNil(fromSnippet.threadId)
+    XCTAssertTrue(fromSnippet.bodyText.contains("Only snippet available"))
   }
 }

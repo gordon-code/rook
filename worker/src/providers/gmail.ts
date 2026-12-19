@@ -442,7 +442,26 @@ export async function exchangeGoogleAuthCode(
     throw new OAuthValidationError("google_token_exchange_failed", 400);
   }
 
-  assertGoogleMetadataScopes(tokenData.scope);
+  try {
+    assertGoogleMetadataScopes(tokenData.scope);
+  } catch (err) {
+    if (err instanceof ScopeViolationError) {
+      const tokenToRevoke =
+        typeof tokenData.refresh_token === "string" && tokenData.refresh_token.length > 0
+          ? tokenData.refresh_token
+          : typeof tokenData.access_token === "string" && tokenData.access_token.length > 0
+            ? tokenData.access_token
+            : "";
+      if (tokenToRevoke) {
+        try {
+          await revokeGoogleToken(env, tokenToRevoke);
+        } catch {
+          // Best-effort revocation; always rethrow original ScopeViolationError
+        }
+      }
+    }
+    throw err;
+  }
 
   if (typeof tokenData.access_token !== "string" || tokenData.access_token.length === 0) {
     throw new OAuthValidationError("missing_access_token", 502);

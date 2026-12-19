@@ -257,6 +257,33 @@ final class ModelsTests: XCTestCase {
     XCTAssertFalse(MailError.cancelled.isRetryable)
   }
 
+  func testMailErrorLocalizedDescriptions() {
+    let adminDescription = MailError.adminPolicyEnforced.localizedDescription
+    XCTAssertTrue(adminDescription.contains("Google Workspace"))
+    XCTAssertTrue(adminDescription.contains("App access control"))
+    XCTAssertTrue(adminDescription.contains("Rook iOS"))
+    XCTAssertTrue(adminDescription.contains("Rook Push Relay"))
+
+    let allCases: [MailError] = [
+      .invalidGrant,
+      .adminPolicyEnforced,
+      .cursorExpired(scope: "inbox"),
+      .rateLimited(retryAfter: 12),
+      .rateLimited(retryAfter: nil),
+      .networkUnavailable,
+      .sendAsDenied,
+      .serverError(503),
+      .decodingError("bad json"),
+      .invalidURL("https://bad"),
+      .attachmentTooLarge,
+      .cancelled,
+    ]
+    for err in allCases {
+      XCTAssertFalse(err.localizedDescription.isEmpty)
+      XCTAssertNotNil(err.errorDescription)
+    }
+  }
+
   func testBase64URLAndSHA256() {
     let payload = Data([0xFB, 0xFF, 0x00, 0x3F])
     let encoded = payload.base64URLEncodedString()

@@ -2094,4 +2094,142 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
       expect(recovered?.renewal_retry_after).toBeNull();
     });
   });
+
+  it("does not resurrect zombie D1 webhook_routes when syncRoutesToD1 runs while deleteAccount teardown is in flight", async () => {
+    const dev = await createSignedDeviceContext(`devZombie-${crypto.randomUUID()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const encToken = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: dev.deviceId,
+        accountId: "acc-zombie",
+        provider: "gmail",
+        providerSubject: "sub-zombie",
+      },
+      "rt-zombie",
+    );
+
+    let markRevokeEntered!: () => void;
+    const revokeEntered = new Promise<void>((resolve) => {
+      markRevokeEntered = resolve;
+    });
+    let releaseRevoke!: (res: Response) => void;
+    const revokeGate = new Promise<Response>((resolve) => {
+      releaseRevoke = resolve;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = getUrl(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "at-zombie",
+              scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://gmail.googleapis.com/gmail/v1/users/me/stop") {
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url === "https://oauth2.googleapis.com/revoke") {
+        markRevokeEntered();
+        return revokeGate;
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(dev.deviceId);
+      instance.seedAccountForTest({
+        accountId: "acc-zombie",
+        provider: "gmail",
+        providerSubject: "sub-zombie",
+        lookupKey: "lk-zombie",
+        encRefreshToken: encToken.ciphertext,
+        keyVersion: encToken.keyVersion,
+        unreadCount: 4,
+        status: "active",
+      });
+      await instance.syncRoutesToD1();
+
+      const beforeDelete = await typedEnv.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+      )
+        .bind(dev.deviceId, "acc-zombie")
+        .first<{ cnt: number }>();
+      expect(beforeDelete?.cnt).toBe(1);
+
+      const deletePromise = instance.deleteAccount("acc-zombie", nowSec, dev.deviceId);
+      await revokeEntered;
+
+      // Simulate concurrent runAlarmCycle() -> syncRoutesToD1() while teardown fetch is in flight
+      await instance.syncRoutesToD1();
+
+      const duringDelete = await typedEnv.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+      )
+        .bind(dev.deviceId, "acc-zombie")
+        .first<{ cnt: number }>();
+      expect(duringDelete?.cnt).toBe(0);
+
+      releaseRevoke(new Response(null, { status: 200 }));
+      const result = await deletePromise;
+      expect(result).toEqual({ ok: true, status: 200 });
+      expect(instance.getAccountForTest("acc-zombie")).toBeNull();
+    });
+
+    const afterDelete = await typedEnv.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM webhook_routes WHERE device_id = ? AND account_id = ?",
+    )
+      .bind(dev.deviceId, "acc-zombie")
+      .first<{ cnt: number }>();
+    expect(afterDelete?.cnt).toBe(0);
+  });
+
+  it("revokes returned Google refresh token when exchangeGoogleAuthCode rejects over-privileged scopes", async () => {
+    const revokedBodies: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = getUrl(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: "at-overpriv",
+              refresh_token: "rt-overpriv",
+              scope:
+                "https://www.googleapis.com/auth/gmail.metadata https://www.googleapis.com/auth/gmail.modify",
+              id_token: makeUnsignedJwt({
+                iss: "https://accounts.google.com",
+                aud: typedEnv.GOOGLE_WORKER_CLIENT_ID,
+                sub: "sub-overpriv",
+                email: "overpriv@gmail.com",
+                email_verified: true,
+                exp: Math.floor(Date.now() / 1000) + 3600,
+              }),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url === "https://oauth2.googleapis.com/revoke") {
+        revokedBodies.push(getBodyText(init));
+        return Promise.resolve(new Response(null, { status: 200 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    });
+
+    await expect(
+      exchangeGoogleAuthCode(typedEnv, {
+        authCode: "code-overpriv",
+        codeVerifier: "g".repeat(43),
+        redirectUri: typedEnv.ALLOWED_GOOGLE_REDIRECT_URI ?? "",
+      }),
+    ).rejects.toThrow(ScopeViolationError);
+
+    expect(revokedBodies.some((b) => b.includes("token=rt-overpriv"))).toBe(true);
+  });
 });
