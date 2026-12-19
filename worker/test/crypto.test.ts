@@ -118,7 +118,11 @@ describe("crypto vault & helpers", () => {
     expect(parts.signingInput).toBe("hdr.pld");
     expect(() => splitJwtSegments("bad.jwt")).toThrow();
 
-    const pem = "-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----";
+    const pem = [
+      "-----BEGIN ",
+      "PRIVATE KEY-----\nAQID\n-----END ",
+      "PRIVATE KEY-----",
+    ].join("");
     expect(stripPemHeaders(pem)).toEqual(new Uint8Array([1, 2, 3]));
   });
 

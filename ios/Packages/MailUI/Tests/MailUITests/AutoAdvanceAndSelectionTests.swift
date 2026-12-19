@@ -500,12 +500,18 @@ final class AutoAdvanceAndSelectionTests: XCTestCase {
     XCTAssertNil(coordinator.pendingDangerousAttachment)
     XCTAssertEqual(downloadCount.withLock { $0 }, 0)
 
+    @MainActor
+    func waitUntil(timeoutSeconds: TimeInterval = 2.0, condition: () -> Bool) async {
+      let deadline = Date().addingTimeInterval(timeoutSeconds)
+      while !condition() && Date() < deadline {
+        try? await Task.sleep(for: .milliseconds(10))
+      }
+    }
+
     // Confirming dangerous attachment downloads, writes protected temp file, and sets preview.
     coordinator.open(dangerous)
     coordinator.confirmDangerousAttachment()
-    for _ in 0..<20 where coordinator.previewedAttachment == nil {
-      await Task.yield()
-    }
+    await waitUntil { coordinator.previewedAttachment != nil }
     let previewed = try XCTUnwrap(coordinator.previewedAttachment)
     XCTAssertEqual(previewed.attachment.id, "att-danger")
     XCTAssertTrue(FileManager.default.fileExists(atPath: previewed.fileURL.path))
@@ -534,9 +540,7 @@ final class AutoAdvanceAndSelectionTests: XCTestCase {
       isInline: false
     )
     coordinator.open(tooBigMeta)
-    for _ in 0..<10 where coordinator.downloadError == nil {
-      await Task.yield()
-    }
+    await waitUntil { coordinator.downloadError != nil }
     XCTAssertEqual(coordinator.downloadError, .fileTooLarge)
     XCTAssertEqual(downloadCount.withLock { $0 }, prevCount)
 
@@ -551,11 +555,9 @@ final class AutoAdvanceAndSelectionTests: XCTestCase {
       isInline: false
     )
     coordinator.open(tooBigBody)
-    for _ in 0..<20
-    where coordinator.downloadError != .fileTooLarge
-      || coordinator.failedAttachment?.id != "att-big-body"
-    {
-      await Task.yield()
+    await waitUntil {
+      coordinator.downloadError == .fileTooLarge
+        && coordinator.failedAttachment?.id == "att-big-body"
     }
     XCTAssertEqual(coordinator.downloadError, .fileTooLarge)
     XCTAssertEqual(coordinator.failedAttachment?.id, "att-big-body")
@@ -574,16 +576,12 @@ final class AutoAdvanceAndSelectionTests: XCTestCase {
       isInline: false
     )
     coordinator.open(flaky)
-    for _ in 0..<20 where coordinator.failedAttachment == nil {
-      await Task.yield()
-    }
+    await waitUntil { coordinator.failedAttachment?.id == "att-flaky" }
     XCTAssertNotNil(coordinator.downloadError)
     XCTAssertEqual(coordinator.failedAttachment?.id, "att-flaky")
 
     coordinator.retryFailedDownload()
-    for _ in 0..<20 where coordinator.previewedAttachment == nil {
-      await Task.yield()
-    }
+    await waitUntil { coordinator.previewedAttachment?.attachment.id == "att-flaky" }
     XCTAssertNil(coordinator.downloadError)
     XCTAssertEqual(coordinator.previewedAttachment?.attachment.id, "att-flaky")
 
