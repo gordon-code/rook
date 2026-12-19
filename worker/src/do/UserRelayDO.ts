@@ -300,8 +300,6 @@ export class UserRelayDO extends DurableObject<Env> {
 
   async syncRoutesToD1(): Promise<number> {
     const deviceId = this.getDeviceId();
-    const doAccounts = this.sql.exec<AccountRow>("SELECT * FROM accounts").toArray();
-    const doAccountIds = new Set(doAccounts.map((a) => a.account_id));
 
     interface D1RouteRow {
       account_id: string;
@@ -312,11 +310,16 @@ export class UserRelayDO extends DurableObject<Env> {
       status: string;
     }
 
+    // Fetch D1 state BEFORE reading DO SQLite so concurrent RPCs cannot interleave
+    // between snapshotting DO state and building D1 batch statements.
     const d1Rows = await this.env.DB.prepare(
       "SELECT account_id, provider, lookup_key, client_state_hash, next_renewal_at, status FROM webhook_routes WHERE device_id = ?",
     )
       .bind(deviceId)
       .all<D1RouteRow>();
+
+    const doAccounts = this.sql.exec<AccountRow>("SELECT * FROM accounts").toArray();
+    const doAccountIds = new Set(doAccounts.map((a) => a.account_id));
 
     const existingByAccountId = new Map<string, D1RouteRow>();
     for (const row of d1Rows.results) {
@@ -396,9 +399,13 @@ export class UserRelayDO extends DurableObject<Env> {
     currentRefreshToken: string,
     nextRefreshToken?: string,
   ): Promise<void> {
-    if (!nextRefreshToken || nextRefreshToken === currentRefreshToken) {
+    const targetKeyVersion = this.env.TOKEN_ENCRYPTION_KEY_V2?.trim() ? 2 : 1;
+    const tokenChanged = Boolean(nextRefreshToken && nextRefreshToken !== currentRefreshToken);
+    const needsKeyUpgrade = acct.key_version < targetKeyVersion;
+    if (!tokenChanged && !needsKeyUpgrade) {
       return;
     }
+    const tokenToStore = tokenChanged && nextRefreshToken ? nextRefreshToken : currentRefreshToken;
     const encrypted = await encryptRefreshToken(
       this.env,
       {
@@ -407,7 +414,7 @@ export class UserRelayDO extends DurableObject<Env> {
         provider: acct.provider,
         providerSubject: acct.provider_subject,
       },
-      nextRefreshToken,
+      tokenToStore,
     );
     this.sql.exec(
       "UPDATE accounts SET enc_refresh_token = ?, key_version = ? WHERE account_id = ?",
@@ -415,6 +422,56 @@ export class UserRelayDO extends DurableObject<Env> {
       encrypted.keyVersion,
       acct.account_id,
     );
+  }
+
+  private async reencryptTokensIfKeyRotated(): Promise<void> {
+    if (!this.env.TOKEN_ENCRYPTION_KEY_V2?.trim()) {
+      return;
+    }
+    const legacyAccounts = this.sql
+      .exec<AccountRow>(
+        "SELECT * FROM accounts WHERE key_version < 2 AND enc_refresh_token != '' AND status = 'active'",
+      )
+      .toArray();
+    for (const acct of legacyAccounts) {
+      try {
+        await this.serializeAccountOp(acct.account_id, async () => {
+          const fresh = this.sql
+            .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", acct.account_id)
+            .toArray()[0];
+          if (!fresh || fresh.key_version >= 2 || fresh.enc_refresh_token === "") {
+            return;
+          }
+          const plaintext = await this.decryptAccountRefreshToken(fresh);
+          const reencrypted = await encryptRefreshToken(
+            this.env,
+            {
+              deviceId: this.getDeviceId(),
+              accountId: fresh.account_id,
+              provider: fresh.provider,
+              providerSubject: fresh.provider_subject,
+            },
+            plaintext,
+            2,
+          );
+          this.sql.exec(
+            "UPDATE accounts SET enc_refresh_token = ?, key_version = ? WHERE account_id = ?",
+            reencrypted.ciphertext,
+            reencrypted.keyVersion,
+            fresh.account_id,
+          );
+        });
+      } catch (err) {
+        logSecurityEvent({
+          event: "token_key_reencrypt_failed",
+          outcome: "error",
+          deviceId: this.getDeviceId(),
+          accountId: acct.account_id,
+          provider: acct.provider,
+          reason: err instanceof Error ? err.message : "reencrypt_error",
+        });
+      }
+    }
   }
 
   async handleInvalidGrant(accountId: string): Promise<void> {
@@ -1525,7 +1582,12 @@ export class UserRelayDO extends DurableObject<Env> {
       // 3. Execute 14-day uninstall teardown if grace period elapsed
       const tornDown = await this.executeUninstallTeardownIfDue(nowSec);
 
-      // 4. Reconcile D1 webhook_routes when cron requests it or renewals/teardown changed state
+      // 4. Re-encrypt any V1 tokens under V2 when key rotation is active
+      if (reconcileRoutes) {
+        await this.reencryptTokensIfKeyRotated();
+      }
+
+      // 5. Reconcile D1 webhook_routes when cron requests it or renewals/teardown changed state
       if (reconcileRoutes || renewedCount > 0 || tornDown) {
         await this.syncRoutesToD1();
       }

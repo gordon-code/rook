@@ -16,6 +16,8 @@ public final class GraphProvider: MailProvider, Sendable {
     "id,conversationId,parentFolderId,isRead,subject,from,toRecipients,ccRecipients,receivedDateTime,hasAttachments,bodyPreview,isDraft"
   private static let threadSelectFields =
     "id,conversationId,internetMessageId,parentFolderId,isRead,subject,from,toRecipients,ccRecipients,receivedDateTime,hasAttachments,bodyPreview,body,isDraft"
+  private static let draftSelectFields =
+    "id,conversationId,internetMessageId,parentFolderId,isRead,subject,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,hasAttachments,bodyPreview,body,isDraft"
   private static let trackedFolders: [(name: String, flag: FolderFlags)] = [
     ("inbox", .inbox),
     ("archive", .archive),
@@ -546,7 +548,7 @@ public final class GraphProvider: MailProvider, Sendable {
     let url = try buildRESTURL(
       path: "/v1.0/me/mailFolders/drafts/messages",
       queryItems: [
-        URLQueryItem(name: "$select", value: Self.threadSelectFields),
+        URLQueryItem(name: "$select", value: Self.draftSelectFields),
         URLQueryItem(name: "$top", value: "50"),
       ]
     )
@@ -572,7 +574,7 @@ public final class GraphProvider: MailProvider, Sendable {
         fromAddress: fromAddr.isEmpty ? account.email : fromAddr,
         to: (item.toRecipients ?? []).compactMap { $0.emailAddress?.address },
         cc: (item.ccRecipients ?? []).compactMap { $0.emailAddress?.address },
-        bcc: [],
+        bcc: (item.bccRecipients ?? []).compactMap { $0.emailAddress?.address },
         subject: item.subject ?? "",
         htmlBody: item.body?.content ?? item.bodyPreview ?? "",
         attachmentFilePaths: [],
@@ -1516,6 +1518,7 @@ private struct GraphMessageItem: Decodable {
   let from: GraphRecipient?
   let toRecipients: [GraphRecipient]?
   let ccRecipients: [GraphRecipient]?
+  let bccRecipients: [GraphRecipient]?
   let receivedDateTime: String?
   let hasAttachments: Bool?
   let bodyPreview: String?
@@ -1526,7 +1529,7 @@ private struct GraphMessageItem: Decodable {
 
   enum CodingKeys: String, CodingKey {
     case id, conversationId, internetMessageId, parentFolderId, isRead, subject
-    case from, toRecipients, ccRecipients, receivedDateTime, hasAttachments
+    case from, toRecipients, ccRecipients, bccRecipients, receivedDateTime, hasAttachments
     case bodyPreview, body, isDraft, attachments
     case removed = "@removed"
   }

@@ -15,6 +15,8 @@ export { ApnsAuthDO, UserRelayDO };
 
 const DELETE_ACCOUNT_PATH_REGEX = /^\/v1\/accounts\/([A-Za-z0-9_-]{1,128})$/;
 const CRON_DEVICE_BATCH_SIZE = 20;
+const MAX_CRON_DEVICES_PER_TICK = 400;
+const CRON_RENEWAL_LOOKAHEAD_SECONDS = 86_400;
 
 export async function checkRateLimit(env: Env, key: string): Promise<Response | null> {
   const result = await env.ENROLL_RATE_LIMITER.limit({ key });
@@ -349,27 +351,65 @@ export default {
     const nowSec = Math.floor(Date.now() / 1000);
     const nowMs = nowSec * 1000;
 
-    // 1. Sweep registered and routed devices in bounded batches for route reconciliation, renewals & uninstall teardown
-    const registeredDevices = await env.DB.prepare(
-      "SELECT device_id FROM device_public_keys UNION SELECT DISTINCT device_id FROM webhook_routes",
-    ).all<{ device_id: string }>();
-
-    for (let i = 0; i < registeredDevices.results.length; i += CRON_DEVICE_BATCH_SIZE) {
-      const batch = registeredDevices.results.slice(i, i + CRON_DEVICE_BATCH_SIZE);
-      await Promise.allSettled(
-        batch.map(async (row) => {
-          const stub = env.USER_RELAY_DO.get(env.USER_RELAY_DO.idFromName(row.device_id));
-          await stub.runAlarmCycle(nowMs, row.device_id, true);
-        }),
-      );
-    }
-
-    // 2. Prune expired challenges and replay nonces
+    // 1. Prune expired challenges and replay nonces FIRST so auth-table cleanup
+    // can never be starved by DO sweep subrequest limits.
     await env.DB.prepare("DELETE FROM attest_challenges WHERE expires_at <= ?")
       .bind(nowSec)
       .run();
     await env.DB.prepare("DELETE FROM replay_nonces WHERE expires_at <= ?")
       .bind(nowSec)
       .run();
+
+    // 2. Prioritize devices with due watch/subscription renewals (via idx_webhook_routes_status_renewal),
+    // then include remaining registered/routed devices up to MAX_CRON_DEVICES_PER_TICK.
+    const dueDevices = await env.DB.prepare(
+      `SELECT DISTINCT device_id FROM webhook_routes
+       WHERE status = 'active' AND next_renewal_at IS NOT NULL AND next_renewal_at <= ?
+       LIMIT ?`,
+    )
+      .bind(nowSec + CRON_RENEWAL_LOOKAHEAD_SECONDS, MAX_CRON_DEVICES_PER_TICK)
+      .all<{ device_id: string }>();
+
+    const targetDeviceIds: string[] = [];
+    const seenDeviceIds = new Set<string>();
+    for (const row of dueDevices.results) {
+      if (!seenDeviceIds.has(row.device_id)) {
+        seenDeviceIds.add(row.device_id);
+        targetDeviceIds.push(row.device_id);
+      }
+    }
+
+    const remainingCapacity = MAX_CRON_DEVICES_PER_TICK - targetDeviceIds.length;
+    if (remainingCapacity > 0) {
+      const otherDevices = await env.DB.prepare(
+        `SELECT device_id FROM (
+           SELECT device_id FROM device_public_keys
+           UNION
+           SELECT DISTINCT device_id FROM webhook_routes
+         )
+         LIMIT ?`,
+      )
+        .bind(MAX_CRON_DEVICES_PER_TICK)
+        .all<{ device_id: string }>();
+      for (const row of otherDevices.results) {
+        if (targetDeviceIds.length >= MAX_CRON_DEVICES_PER_TICK) {
+          break;
+        }
+        if (!seenDeviceIds.has(row.device_id)) {
+          seenDeviceIds.add(row.device_id);
+          targetDeviceIds.push(row.device_id);
+        }
+      }
+    }
+
+    for (let i = 0; i < targetDeviceIds.length; i += CRON_DEVICE_BATCH_SIZE) {
+      const batch = targetDeviceIds.slice(i, i + CRON_DEVICE_BATCH_SIZE);
+      await Promise.allSettled(
+        batch.map(async (deviceId) => {
+          const stub = env.USER_RELAY_DO.get(env.USER_RELAY_DO.idFromName(deviceId));
+          await stub.runAlarmCycle(nowMs, deviceId, true);
+        }),
+      );
+    }
   },
 };

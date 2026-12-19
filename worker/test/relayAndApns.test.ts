@@ -3,7 +3,8 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApnsPushParams } from "../src/apns/client";
 import { HttpApnsClient } from "../src/apns/client";
-import { accountHash, base64UrlEncode, sha256Hex } from "../src/crypto";
+import { accountHash, base64UrlDecode, base64UrlEncode, sha256Hex } from "../src/crypto";
+import type { ApnsAuthDO } from "../src/do/ApnsAuthDO";
 import type { UserRelayDO } from "../src/do/UserRelayDO";
 import worker from "../src/index";
 import type { Env } from "../src/types";
@@ -562,5 +563,32 @@ describe("Worker HTTP routes (AASA, OAuth hygiene, rate limiting, /v1/devices/me
     });
     expect(nullResp.status).toBe(400);
     expect(await nullResp.json()).toEqual({ error: "invalid_json" });
+  });
+
+  it("ApnsAuthDO invalidates cached JWT when APNS_KEY_ID rotates", async () => {
+    const authStub = typedEnv.APNS_AUTH_DO.get(
+      typedEnv.APNS_AUTH_DO.idFromName("apns-rotation-test"),
+    );
+    const t0 = 1_700_200_000;
+    const token1 = await authStub.getProviderToken(t0);
+
+    // Simulate deploying a rotated APNS_KEY_ID while cached JWT is still within its 45-min TTL
+    let token2 = "";
+    await runInDurableObject(authStub, async (instance: ApnsAuthDO) => {
+      const envMut = (instance as unknown as { env: Record<string, unknown> }).env;
+      const originalKeyId = envMut["APNS_KEY_ID"];
+      try {
+        envMut["APNS_KEY_ID"] = "ROTATEDKEY";
+        token2 = await instance.getProviderToken(t0 + 60);
+      } finally {
+        envMut["APNS_KEY_ID"] = originalKeyId;
+      }
+    });
+
+    expect(token2).not.toBe(token1);
+    const headerJson = JSON.parse(
+      new TextDecoder().decode(base64UrlDecode(token2.split(".")[0] ?? "")),
+    ) as { kid: string };
+    expect(headerJson.kid).toBe("ROTATEDKEY");
   });
 });

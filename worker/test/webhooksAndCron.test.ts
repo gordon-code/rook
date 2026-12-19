@@ -2288,4 +2288,40 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     });
     expect(secondWrites).toBe(0);
   });
+
+  it("re-encrypts key_version=1 tokens to key_version=2 on cron alarm cycle when V2 key is active", async () => {
+    const dev = await createSignedDeviceContext(`devRekeyV2-${crypto.randomUUID()}`);
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
+    const v1Encrypted = await encryptRefreshToken(
+      typedEnv,
+      {
+        deviceId: dev.deviceId,
+        accountId: "acc-v1",
+        provider: "gmail",
+        providerSubject: "sub-v1",
+      },
+      "rt-legacy-v1",
+      1,
+    );
+    expect(v1Encrypted.keyVersion).toBe(1);
+
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(dev.deviceId);
+      instance.seedAccountForTest({
+        accountId: "acc-v1",
+        provider: "gmail",
+        providerSubject: "sub-v1",
+        lookupKey: "lk-v1",
+        encRefreshToken: v1Encrypted.ciphertext,
+        keyVersion: 1,
+        unreadCount: 0,
+        watchExpiresAt: Math.floor(Date.now() / 1000) + 5 * 86_400,
+        status: "active",
+      });
+      await instance.runAlarmCycle(Date.now(), dev.deviceId, true);
+      const after = instance.getAccountForTest("acc-v1");
+      expect(after?.key_version).toBe(2);
+      expect(after?.enc_refresh_token).not.toBe(v1Encrypted.ciphertext);
+    });
+  });
 });

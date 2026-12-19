@@ -9,16 +9,19 @@ const textEncoder = new TextEncoder();
 interface ApnsJwtCacheEntry {
   jwt: string;
   mintedAt: number;
+  keyId?: string;
 }
 
 export class ApnsAuthDO extends DurableObject<Env> {
   private cachedJwt: string | null = null;
+  private cachedKeyId: string | null = null;
   private mintedAtSec = 0;
   private signingKey: CryptoKey | null = null;
+  private signingKeyId: string | null = null;
   private mintInFlight: Promise<string> | null = null;
 
   private async getSigningKey(): Promise<CryptoKey> {
-    if (this.signingKey) {
+    if (this.signingKey && this.signingKeyId === this.env.APNS_KEY_ID) {
       return this.signingKey;
     }
     const pkcs8Bytes = stripPemHeaders(this.env.APNS_AUTH_KEY);
@@ -29,12 +32,14 @@ export class ApnsAuthDO extends DurableObject<Env> {
       false,
       ["sign"],
     );
+    this.signingKeyId = this.env.APNS_KEY_ID;
     return this.signingKey;
   }
 
   async getProviderToken(nowSec: number = Math.floor(Date.now() / 1000)): Promise<string> {
     if (
       this.cachedJwt !== null &&
+      this.cachedKeyId === this.env.APNS_KEY_ID &&
       nowSec >= this.mintedAtSec &&
       nowSec - this.mintedAtSec < APNS_JWT_TTL_SECONDS
     ) {
@@ -59,10 +64,12 @@ export class ApnsAuthDO extends DurableObject<Env> {
       stored &&
       typeof stored.jwt === "string" &&
       typeof stored.mintedAt === "number" &&
+      stored.keyId === this.env.APNS_KEY_ID &&
       nowSec >= stored.mintedAt &&
       nowSec - stored.mintedAt < APNS_JWT_TTL_SECONDS
     ) {
       this.cachedJwt = stored.jwt;
+      this.cachedKeyId = stored.keyId;
       this.mintedAtSec = stored.mintedAt;
       return stored.jwt;
     }
@@ -94,10 +101,12 @@ export class ApnsAuthDO extends DurableObject<Env> {
 
     const jwt = `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`;
     this.cachedJwt = jwt;
+    this.cachedKeyId = this.env.APNS_KEY_ID;
     this.mintedAtSec = nowSec;
     await this.ctx.storage.put<ApnsJwtCacheEntry>(APNS_JWT_CACHE_KEY, {
       jwt,
       mintedAt: nowSec,
+      keyId: this.env.APNS_KEY_ID,
     });
     return jwt;
   }

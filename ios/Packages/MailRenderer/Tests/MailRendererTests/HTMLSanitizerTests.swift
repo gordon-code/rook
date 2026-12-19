@@ -518,4 +518,56 @@ final class HTMLSanitizerTests: XCTestCase {
     )
     XCTAssertFalse(quoteResult.html.contains("tracker.example/unclosed-quote"))
   }
+
+  func testCombiningMarksCSSNestingEOFUnclosedURLAndUppercaseImageSetAreBlocked() {
+    // 1. Combining mark (U+0301) inside CSS comment and string literal
+    let combiningCSS = """
+      <style>
+        .cm-pos { pos/*\u{0301}*/ition: fixed; z-index/*\u{0301}*/: 9999; }
+        .cm-hide { display/*\u{0301}*/: none; background-image: url("https://tracker.example/cm-hide"); }
+        .cm-brace { content: "\u{0301}}"; width: 1px; height: 1px; background-image: url("https://tracker.example/cm-brace"); }
+      </style>
+      """
+    let cmResult = sanitizer.sanitize(
+      combiningCSS,
+      policy: .smartTrackersAndPixels,
+      messageNonce: "n-cm"
+    )
+    XCTAssertFalse(cmResult.html.lowercased().contains("position: fixed"))
+    XCTAssertFalse(cmResult.html.lowercased().contains("z-index"))
+    XCTAssertFalse(cmResult.html.contains("tracker.example/cm-hide"))
+    XCTAssertFalse(cmResult.html.contains("tracker.example/cm-brace"))
+
+    // 2. CSS Nesting Level 1 (& {}) inside a hidden tracking rule
+    let nestedCSS = """
+      <style>
+        .nest { width: 1px; height: 1px; opacity: 0; background-image: url("https://tracker.example/nested-rule"); & {} }
+      </style>
+      """
+    let nestedResult = sanitizer.sanitize(
+      nestedCSS,
+      policy: .smartTrackersAndPixels,
+      messageNonce: "n-nest"
+    )
+    XCTAssertFalse(nestedResult.html.contains("tracker.example/nested-rule"))
+
+    // 3. EOF-unclosed url( and image-set("data:image/svg+xml,...
+    let unclosedURL =
+      "<div style=\"width:1px;height:1px;background-image:url(https://tracker.example/eof-url\"></div>"
+    let unclosedURLResult = sanitizer.sanitize(
+      unclosedURL,
+      policy: .smartTrackersAndPixels,
+      messageNonce: "n-eof-url"
+    )
+    XCTAssertFalse(unclosedURLResult.html.contains("tracker.example/eof-url"))
+
+    let unclosedSVGImageSet =
+      "<div style='background-image: IMAGE-SET(\"data:image/svg+xml,<svg/>'></div>"
+    let unclosedSVGResult = sanitizer.sanitize(
+      unclosedSVGImageSet,
+      policy: .blockAll,
+      messageNonce: "n-eof-svg"
+    )
+    XCTAssertFalse(unclosedSVGResult.html.contains("data:image/svg+xml"))
+  }
 }

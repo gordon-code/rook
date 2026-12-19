@@ -1001,23 +1001,58 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         }) ?? []
 
       let missingThreadIDs = threadIDs.filter { !hydratedThreadIDs.contains($0) }
+      var failedThreadIDs = Set<String>()
       if !missingThreadIDs.isEmpty {
-        await withTaskGroup(of: Void.self) { group in
-          for threadId in missingThreadIDs {
+        let maxConcurrentHydrations = 4
+        await withTaskGroup(of: (String, Bool).self) { group in
+          var nextIdx = 0
+          let initialBatch = min(maxConcurrentHydrations, missingThreadIDs.count)
+          for _ in 0..<initialBatch {
+            let tid = missingThreadIDs[nextIdx]
+            nextIdx += 1
             group.addTask {
-              _ = try? await syncEngine.hydrateThreadMetadata(
-                accountId: accountId,
-                threadId: threadId
-              )
+              do {
+                try await syncEngine.hydrateThreadMetadata(accountId: accountId, threadId: tid)
+                return (tid, true)
+              } catch {
+                return (tid, false)
+              }
+            }
+          }
+          while let (tid, succeeded) = await group.next() {
+            if !succeeded {
+              failedThreadIDs.insert(tid)
+            }
+            if nextIdx < missingThreadIDs.count {
+              let nextTid = missingThreadIDs[nextIdx]
+              nextIdx += 1
+              group.addTask {
+                do {
+                  try await syncEngine.hydrateThreadMetadata(
+                    accountId: accountId,
+                    threadId: nextTid
+                  )
+                  return (nextTid, true)
+                } catch {
+                  return (nextTid, false)
+                }
+              }
             }
           }
         }
       }
-      try? await outboxProcessor.enqueueThreadMutation(
-        accountId: accountId,
-        threadIds: threadIDs,
-        op: op
-      )
+      let readyThreadIDs = threadIDs.filter { !failedThreadIDs.contains($0) }
+      if !readyThreadIDs.isEmpty {
+        try? await outboxProcessor.enqueueThreadMutation(
+          accountId: accountId,
+          threadIds: readyThreadIDs,
+          op: op
+        )
+      }
+      if !failedThreadIDs.isEmpty {
+        errorAlertMessage =
+          "Could not sync \(failedThreadIDs.count) message thread(s) before applying action. Please try again."
+      }
       if let activeQuery, activeQuery == trimmedSearchQuery {
         let freshLocal =
           (try? await database.writer.read { db in

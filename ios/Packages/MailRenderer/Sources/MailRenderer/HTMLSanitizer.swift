@@ -425,8 +425,55 @@ public struct HTMLSanitizer: Sendable {
 
   // MARK: - CSS Hardening
 
+  private static func containsCommentOrBackslash(_ input: String) -> Bool {
+    let scalars = input.unicodeScalars
+    var idx = scalars.startIndex
+    while idx < scalars.endIndex {
+      let s = scalars[idx]
+      if s == "\\" {
+        return true
+      }
+      if s == "/" {
+        let next = scalars.index(after: idx)
+        if next < scalars.endIndex && scalars[next] == "*" {
+          return true
+        }
+      }
+      idx = scalars.index(after: idx)
+    }
+    return false
+  }
+
+  private static func containsASCIICaseInsensitive(_ input: String, needleLowerASCII: [UInt32])
+    -> Bool
+  {
+    guard !needleLowerASCII.isEmpty else { return true }
+    let scalars = Array(input.unicodeScalars)
+    let n = needleLowerASCII.count
+    guard scalars.count >= n else { return false }
+    for i in 0...(scalars.count - n) {
+      var matched = true
+      for j in 0..<n {
+        var v = scalars[i + j].value
+        if v >= 65 && v <= 90 { v += 32 }
+        if v != needleLowerASCII[j] {
+          matched = false
+          break
+        }
+      }
+      if matched { return true }
+    }
+    return false
+  }
+
+  // ASCII lowercase byte sequences for "url" and "image-set".
+  private static let asciiURLNeedle: [UInt32] = [117, 114, 108]
+  private static let asciiImageSetNeedle: [UInt32] = [
+    105, 109, 97, 103, 101, 45, 115, 101, 116,
+  ]
+
   static func normalizeCSS(_ raw: String) -> String {
-    guard raw.contains("/*") || raw.contains("\\") else {
+    guard containsCommentOrBackslash(raw) else {
       return raw
     }
     var result = raw
@@ -437,25 +484,28 @@ public struct HTMLSanitizer: Sendable {
       }
       result = next
     }
-    if result.contains("\\") {
-      result = result.replacingOccurrences(of: "\\", with: "")
+    if result.unicodeScalars.contains("\\") {
+      result = String(String.UnicodeScalarView(result.unicodeScalars.filter { $0 != "\\" }))
     }
     return result
   }
 
   private static func stripCSSComments(_ input: String) -> String {
-    var output = ""
-    output.reserveCapacity(input.count)
-    var index = input.startIndex
-    while index < input.endIndex {
-      let next = input.index(after: index)
-      if input[index] == "/" && next < input.endIndex && input[next] == "*" {
-        var search = input.index(after: next)
+    let scalars = input.unicodeScalars
+    var out = String.UnicodeScalarView()
+    out.reserveCapacity(scalars.count)
+    var index = scalars.startIndex
+    while index < scalars.endIndex {
+      let next = scalars.index(after: index)
+      if scalars[index] == "/" && next < scalars.endIndex && scalars[next] == "*" {
+        var search = scalars.index(after: next)
         var closed = false
-        while search < input.endIndex {
-          let afterSearch = input.index(after: search)
-          if input[search] == "*" && afterSearch < input.endIndex && input[afterSearch] == "/" {
-            index = input.index(after: afterSearch)
+        while search < scalars.endIndex {
+          let afterSearch = scalars.index(after: search)
+          if scalars[search] == "*" && afterSearch < scalars.endIndex
+            && scalars[afterSearch] == "/"
+          {
+            index = scalars.index(after: afterSearch)
             closed = true
             break
           }
@@ -465,65 +515,71 @@ public struct HTMLSanitizer: Sendable {
           break
         }
       } else {
-        output.append(input[index])
+        out.append(scalars[index])
         index = next
       }
     }
-    return output
+    return String(out)
+  }
+
+  private static func isHexScalar(_ s: UnicodeScalar) -> Bool {
+    (s.value >= 48 && s.value <= 57) || (s.value >= 65 && s.value <= 70)
+      || (s.value >= 97 && s.value <= 102)
   }
 
   private static func decodeCSSBackslashEscapes(_ input: String) -> String {
-    var output = ""
-    output.reserveCapacity(input.count)
-    var index = input.startIndex
+    let scalars = input.unicodeScalars
+    var out = String.UnicodeScalarView()
+    out.reserveCapacity(scalars.count)
+    var index = scalars.startIndex
 
-    while index < input.endIndex {
-      let ch = input[index]
-      if ch == "\\" {
-        let next = input.index(after: index)
-        guard next < input.endIndex else {
+    while index < scalars.endIndex {
+      let s = scalars[index]
+      if s == "\\" {
+        let next = scalars.index(after: index)
+        guard next < scalars.endIndex else {
           break
         }
-        if input[next] == "\n" || input[next] == "\r" {
-          index = input.index(after: next)
+        if scalars[next] == "\n" || scalars[next] == "\r" || scalars[next] == "\u{000C}" {
+          index = scalars.index(after: next)
           continue
         }
 
         // Collect up to 6 hex digits
         var hexEnd = next
         var hexCount = 0
-        while hexEnd < input.endIndex && hexCount < 6 && input[hexEnd].isHexDigit {
-          hexEnd = input.index(after: hexEnd)
+        while hexEnd < scalars.endIndex && hexCount < 6 && isHexScalar(scalars[hexEnd]) {
+          hexEnd = scalars.index(after: hexEnd)
           hexCount += 1
         }
 
         if hexCount > 0 {
-          let hexStr = String(input[next..<hexEnd])
+          let hexStr = String(scalars[next..<hexEnd])
           if let codePoint = UInt32(hexStr, radix: 16),
             codePoint > 0,
-            let scalar = UnicodeScalar(codePoint)
+            let decoded = UnicodeScalar(codePoint)
           {
-            output.append(Character(scalar))
+            out.append(decoded)
           }
           // Consume optional single trailing whitespace after hex escape
-          if hexEnd < input.endIndex
-            && (input[hexEnd] == " " || input[hexEnd] == "\t" || input[hexEnd] == "\n"
-              || input[hexEnd] == "\r")
+          if hexEnd < scalars.endIndex
+            && (scalars[hexEnd] == " " || scalars[hexEnd] == "\t" || scalars[hexEnd] == "\n"
+              || scalars[hexEnd] == "\r" || scalars[hexEnd] == "\u{000C}")
           {
-            index = input.index(after: hexEnd)
+            index = scalars.index(after: hexEnd)
           } else {
             index = hexEnd
           }
         } else {
-          output.append(input[next])
-          index = input.index(after: next)
+          out.append(scalars[next])
+          index = scalars.index(after: next)
         }
       } else {
-        output.append(ch)
-        index = input.index(after: index)
+        out.append(s)
+        index = scalars.index(after: index)
       }
     }
-    return output
+    return String(out)
   }
 
   static func sanitizeStylesheet(
@@ -559,7 +615,7 @@ public struct HTMLSanitizer: Sendable {
     }
 
     // Prevent </style> breakout inside <style> text at the very end after all transformations
-    if css.contains("<") {
+    if css.unicodeScalars.contains("<") {
       for _ in 0..<8 {
         let prev = css
         css = replacingRegex(in: css, regex: Self.closingStyleTagRegex, with: " ")
@@ -567,7 +623,7 @@ public struct HTMLSanitizer: Sendable {
           break
         }
       }
-      css = css.replacingOccurrences(of: "<", with: "")
+      css = String(String.UnicodeScalarView(css.unicodeScalars.filter { $0 != "<" }))
     }
 
     return (css.trimmingCharacters(in: .whitespacesAndNewlines), hasDarkMedia)
@@ -577,15 +633,15 @@ public struct HTMLSanitizer: Sendable {
     var css = normalizeCSS(rawStyle)
     css = stripDangerousCSSProperties(css)
 
-    if css.localizedCaseInsensitiveContains("url")
-      || css.localizedCaseInsensitiveContains("image-set")
+    if containsASCIICaseInsensitive(css, needleLowerASCII: Self.asciiURLNeedle)
+      || containsASCIICaseInsensitive(css, needleLowerASCII: Self.asciiImageSetNeedle)
     {
       let hiddenOrTiny =
         policy == .smartTrackersAndPixels && containsHiddenOrTinyCSS(css.lowercased())
       css = sanitizeCSSURLs(css, policy: policy, isRuleHiddenOrTiny: hiddenOrTiny)
     }
 
-    if css.contains("<") {
+    if css.unicodeScalars.contains("<") {
       for _ in 0..<8 {
         let prev = css
         css = replacingRegex(in: css, regex: Self.closingStyleTagRegex, with: " ")
@@ -593,7 +649,7 @@ public struct HTMLSanitizer: Sendable {
           break
         }
       }
-      css = css.replacingOccurrences(of: "<", with: "")
+      css = String(String.UnicodeScalarView(css.unicodeScalars.filter { $0 != "<" }))
     }
 
     return css.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -630,6 +686,93 @@ public struct HTMLSanitizer: Sendable {
     return result
   }
 
+  private static func isCSSWhitespace(_ s: UnicodeScalar) -> Bool {
+    s == " " || s == "\t" || s == "\n" || s == "\r" || s == "\u{000C}"
+  }
+
+  private static func isCSSNewline(_ s: UnicodeScalar) -> Bool {
+    s == "\n" || s == "\r" || s == "\u{000C}"
+  }
+
+  private static func scanCSSURLCalls(in css: String) -> [(range: NSRange, rawURL: String)] {
+    let nsString = css as NSString
+    let matches = Self.cssURLStartRegex.matches(
+      in: css,
+      range: NSRange(location: 0, length: nsString.length)
+    )
+    guard !matches.isEmpty else { return [] }
+
+    let scalars = css.unicodeScalars
+    var results: [(range: NSRange, rawURL: String)] = []
+    var lastEnd = scalars.startIndex
+
+    for match in matches {
+      guard let startRange = Range(match.range, in: css) else { continue }
+      let callStart = startRange.lowerBound
+      if callStart < lastEnd {
+        continue
+      }
+      var idx = startRange.upperBound
+      while idx < scalars.endIndex && isCSSWhitespace(scalars[idx]) {
+        idx = scalars.index(after: idx)
+      }
+
+      let rawURL: String
+      if idx < scalars.endIndex && (scalars[idx] == "\"" || scalars[idx] == "'") {
+        let quote = scalars[idx]
+        idx = scalars.index(after: idx)
+        let urlStart = idx
+        while idx < scalars.endIndex && scalars[idx] != quote && !isCSSNewline(scalars[idx]) {
+          idx = scalars.index(after: idx)
+        }
+        rawURL = String(scalars[urlStart..<idx])
+        if idx < scalars.endIndex && scalars[idx] == quote {
+          idx = scalars.index(after: idx)
+        }
+        // Scan to closing ')' or EOF (CSS Syntax Level 3 auto-closes at EOF)
+        while idx < scalars.endIndex && scalars[idx] != ")" {
+          idx = scalars.index(after: idx)
+        }
+      } else {
+        let urlStart = idx
+        while idx < scalars.endIndex && scalars[idx] != ")" {
+          idx = scalars.index(after: idx)
+        }
+        rawURL = String(scalars[urlStart..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+
+      let callEnd = idx < scalars.endIndex ? scalars.index(after: idx) : scalars.endIndex
+      results.append((range: NSRange(callStart..<callEnd, in: css), rawURL: rawURL))
+      lastEnd = callEnd
+    }
+
+    return results
+  }
+
+  private static func extractCSSQuotedStrings(in input: String) -> [String] {
+    let scalars = input.unicodeScalars
+    var strings: [String] = []
+    var idx = scalars.startIndex
+    while idx < scalars.endIndex {
+      let s = scalars[idx]
+      if s == "\"" || s == "'" {
+        let quote = s
+        idx = scalars.index(after: idx)
+        let strStart = idx
+        while idx < scalars.endIndex && scalars[idx] != quote && !isCSSNewline(scalars[idx]) {
+          idx = scalars.index(after: idx)
+        }
+        strings.append(String(scalars[strStart..<idx]))
+        if idx < scalars.endIndex && scalars[idx] == quote {
+          idx = scalars.index(after: idx)
+        }
+      } else {
+        idx = scalars.index(after: idx)
+      }
+    }
+    return strings
+  }
+
   private static func sanitizeCSSURLs(
     _ css: String,
     policy: RemoteImagePolicy,
@@ -641,19 +784,14 @@ public struct HTMLSanitizer: Sendable {
       isRuleHiddenOrTiny: isRuleHiddenOrTiny
     )
 
-    let nsString = afterImageSets as NSString
-    let matches = Self.cssURLRegex.matches(
-      in: afterImageSets,
-      range: NSRange(location: 0, length: nsString.length)
-    )
-    guard !matches.isEmpty else { return afterImageSets }
+    let calls = scanCSSURLCalls(in: afterImageSets)
+    guard !calls.isEmpty else { return afterImageSets }
 
     var output = afterImageSets as NSString
-    for match in matches.reversed() {
-      let urlRange = match.range(at: 2)
-      let rawURL = nsString.substring(with: urlRange)
-      if !isAllowedCSSImageURI(rawURL, policy: policy, isRuleHiddenOrTiny: isRuleHiddenOrTiny) {
-        output = output.replacingCharacters(in: match.range, with: "none") as NSString
+    for call in calls.reversed() {
+      if !isAllowedCSSImageURI(call.rawURL, policy: policy, isRuleHiddenOrTiny: isRuleHiddenOrTiny)
+      {
+        output = output.replacingCharacters(in: call.range, with: "none") as NSString
       }
     }
     return output as String
@@ -671,8 +809,9 @@ public struct HTMLSanitizer: Sendable {
     )
     guard !matches.isEmpty else { return css }
 
+    let scalars = css.unicodeScalars
     var rangesToReplace: [NSRange] = []
-    var lastReplacedEnd = css.startIndex
+    var lastReplacedEnd = scalars.startIndex
     for match in matches {
       guard let matchRange = Range(match.range, in: css) else { continue }
       let callStart = matchRange.lowerBound
@@ -683,31 +822,31 @@ public struct HTMLSanitizer: Sendable {
 
       var idx = afterOpenParen
       var depth = 1
-      var activeQuote: Character?
-      while idx < css.endIndex && depth > 0 {
-        let ch = css[idx]
+      var activeQuote: UnicodeScalar?
+      while idx < scalars.endIndex && depth > 0 {
+        let s = scalars[idx]
         if let quote = activeQuote {
-          if ch == quote {
+          if s == quote || isCSSNewline(s) {
             activeQuote = nil
           }
         } else {
-          if ch == "\"" || ch == "'" {
-            activeQuote = ch
-          } else if ch == "(" {
+          if s == "\"" || s == "'" {
+            activeQuote = s
+          } else if s == "(" {
             depth += 1
-          } else if ch == ")" {
+          } else if s == ")" {
             depth -= 1
             if depth == 0 {
               break
             }
           }
         }
-        idx = css.index(after: idx)
+        idx = scalars.index(after: idx)
       }
 
-      let callEnd = idx < css.endIndex ? css.index(after: idx) : css.endIndex
-      let innerEnd = idx < css.endIndex ? idx : css.endIndex
-      let inner = String(css[afterOpenParen..<innerEnd])
+      let callEnd = idx < scalars.endIndex ? scalars.index(after: idx) : scalars.endIndex
+      let innerEnd = idx < scalars.endIndex ? idx : scalars.endIndex
+      let inner = String(scalars[afterOpenParen..<innerEnd])
 
       if isImageSetDisallowed(
         inner,
@@ -737,30 +876,22 @@ public struct HTMLSanitizer: Sendable {
       return true
     }
 
-    // Validate any nested url(...) arguments inside image-set(...)
-    let nsInner = inner as NSString
-    let urlMatches = Self.cssURLRegex.matches(
-      in: inner,
-      range: NSRange(location: 0, length: nsInner.length)
-    )
-    for match in urlMatches {
-      let rawURL = nsInner.substring(with: match.range(at: 2))
-      if !isAllowedCSSImageURI(rawURL, policy: policy, isRuleHiddenOrTiny: false) {
+    // Validate any nested url(...) arguments inside image-set(...), including EOF-unclosed calls
+    let urlCalls = scanCSSURLCalls(in: inner)
+    for call in urlCalls {
+      if !isAllowedCSSImageURI(call.rawURL, policy: policy, isRuleHiddenOrTiny: false) {
         return true
       }
     }
 
     // Strip url(...) and type(...) calls so only bare string arguments remain
-    var bareOnly = replacingRegex(in: inner, regex: Self.cssURLRegex, with: " ")
-    bareOnly = replacingRegex(in: bareOnly, regex: Self.cssTypeCallRegex, with: " ")
+    var bareNS = inner as NSString
+    for call in urlCalls.reversed() {
+      bareNS = bareNS.replacingCharacters(in: call.range, with: " ") as NSString
+    }
+    let bareOnly = replacingRegex(in: bareNS as String, regex: Self.cssTypeCallRegex, with: " ")
 
-    let nsBare = bareOnly as NSString
-    let quotedMatches = Self.quotedStringRegex.matches(
-      in: bareOnly,
-      range: NSRange(location: 0, length: nsBare.length)
-    )
-    for match in quotedMatches {
-      let rawURI = nsBare.substring(with: match.range(at: 2))
+    for rawURI in extractCSSQuotedStrings(in: bareOnly) {
       if !isAllowedCSSImageURI(rawURI, policy: policy, isRuleHiddenOrTiny: false) {
         return true
       }
@@ -789,58 +920,95 @@ public struct HTMLSanitizer: Sendable {
   }
 
   private static func stripHiddenRuleCSSImages(_ css: String) -> String {
-    // Quote-aware scanner extracting innermost declaration blocks so CSS string literals
-    // containing '}' (e.g. content: "}") cannot prematurely close a rule block, unescaped
-    // newlines terminate bad-string tokens per CSS Syntax Level 3, and unclosed blocks at
-    // EOF are auto-closed just as WebKit parses them.
-    var blockRanges: [Range<String.Index>] = []
-    var braceStack: [(bodyStart: String.Index, hasNestedBlock: Bool)] = []
-    var activeQuote: Character?
-    var idx = css.startIndex
+    // Scalar-level quote-aware scanner collecting each brace frame's direct declaration spans
+    // (excluding nested child `{...}` sub-blocks). This handles CSS string literals containing
+    // '}' or combining marks, CSS Syntax Level 3 bad-string newlines and EOF auto-closing,
+    // @media wrappers, AND CSS Nesting Level 1 rules (e.g. `.p { opacity: 0; ... & {} }`).
+    struct BraceFrame {
+      var currentSpanStart: String.Index
+      var directSpans: [Range<String.Index>]
+    }
 
-    while idx < css.endIndex {
-      let ch = css[idx]
+    let scalars = css.unicodeScalars
+    var frameDirectSpansList: [[Range<String.Index>]] = []
+    var braceStack: [BraceFrame] = []
+    var activeQuote: UnicodeScalar?
+    var idx = scalars.startIndex
+
+    while idx < scalars.endIndex {
+      let s = scalars[idx]
       if let quote = activeQuote {
-        if ch == quote || ch == "\n" || ch == "\r" || ch == "\u{000C}" {
+        if s == quote || isCSSNewline(s) {
           activeQuote = nil
         }
       } else {
-        if ch == "\"" || ch == "'" {
-          activeQuote = ch
-        } else if ch == "{" {
+        if s == "\"" || s == "'" {
+          activeQuote = s
+        } else if s == "{" {
           if !braceStack.isEmpty {
-            braceStack[braceStack.count - 1].hasNestedBlock = true
+            let parentIdx = braceStack.count - 1
+            if braceStack[parentIdx].currentSpanStart < idx {
+              braceStack[parentIdx].directSpans.append(braceStack[parentIdx].currentSpanStart..<idx)
+            }
           }
-          braceStack.append((bodyStart: css.index(after: idx), hasNestedBlock: false))
-        } else if ch == "}" {
-          if let frame = braceStack.popLast(), !frame.hasNestedBlock {
-            blockRanges.append(frame.bodyStart..<idx)
+          let afterBrace = scalars.index(after: idx)
+          braceStack.append(BraceFrame(currentSpanStart: afterBrace, directSpans: []))
+        } else if s == "}" {
+          if var frame = braceStack.popLast() {
+            if frame.currentSpanStart < idx {
+              frame.directSpans.append(frame.currentSpanStart..<idx)
+            }
+            if !frame.directSpans.isEmpty {
+              frameDirectSpansList.append(frame.directSpans)
+            }
+            if !braceStack.isEmpty {
+              braceStack[braceStack.count - 1].currentSpanStart = scalars.index(after: idx)
+            }
           }
         }
       }
-      idx = css.index(after: idx)
+      idx = scalars.index(after: idx)
     }
 
-    while let frame = braceStack.popLast() {
-      if !frame.hasNestedBlock {
-        blockRanges.append(frame.bodyStart..<css.endIndex)
+    while var frame = braceStack.popLast() {
+      if frame.currentSpanStart < scalars.endIndex {
+        frame.directSpans.append(frame.currentSpanStart..<scalars.endIndex)
+      }
+      if !frame.directSpans.isEmpty {
+        frameDirectSpansList.append(frame.directSpans)
       }
     }
 
-    guard !blockRanges.isEmpty else { return css }
+    guard !frameDirectSpansList.isEmpty else { return css }
+
+    var spansToStrip: [NSRange] = []
+    let nsCSS = css as NSString
+    for directSpans in frameDirectSpansList {
+      var joined = ""
+      for span in directSpans {
+        joined.append(contentsOf: css[span])
+      }
+      if containsHiddenOrTinyCSS(joined.lowercased()) {
+        for span in directSpans {
+          spansToStrip.append(NSRange(span, in: css))
+        }
+      }
+    }
+
+    guard !spansToStrip.isEmpty else { return css }
+
+    // Direct spans across all frames are mutually disjoint; sort descending by location for safe replacement.
+    spansToStrip.sort { $0.location > $1.location }
 
     var output = css as NSString
-    for blockRange in blockRanges.reversed() {
-      let nsRange = NSRange(blockRange, in: css)
-      let body = (css as NSString).substring(with: nsRange)
-      if containsHiddenOrTinyCSS(body.lowercased()) {
-        let strippedBody = sanitizeCSSURLs(
-          body,
-          policy: .smartTrackersAndPixels,
-          isRuleHiddenOrTiny: true
-        )
-        output = output.replacingCharacters(in: nsRange, with: strippedBody) as NSString
-      }
+    for nsRange in spansToStrip {
+      let body = nsCSS.substring(with: nsRange)
+      let strippedBody = sanitizeCSSURLs(
+        body,
+        policy: .smartTrackersAndPixels,
+        isRuleHiddenOrTiny: true
+      )
+      output = output.replacingCharacters(in: nsRange, with: strippedBody) as NSString
     }
     return output as String
   }
@@ -990,10 +1158,9 @@ public struct HTMLSanitizer: Sendable {
   private static let zIndexRegex = compileRegex(#"(?i)((?:^|[;\s{]))z-index\s*:[^;\}]+;?"#)
   private static let behaviorRegex = compileRegex(#"(?i)((?:^|[;\s{]))behavior\s*:[^;\}]+;?"#)
   private static let expressionRegex = compileRegex(#"(?i)expression\s*\([^)]*\)"#)
-  private static let cssURLRegex = compileRegex(#"(?i)url\s*\(\s*(['"]?)(.*?)\1\s*\)"#)
+  private static let cssURLStartRegex = compileRegex(#"(?i)(?<![A-Za-z0-9_-])url\s*\("#)
   private static let imageSetStartRegex = compileRegex(#"(?i)(?:-webkit-)?image-set\s*\("#)
-  private static let cssTypeCallRegex = compileRegex(#"(?i)type\s*\(\s*(['"]?).*?\1\s*\)"#)
-  private static let quotedStringRegex = compileRegex(#"(['"])(.*?)\1"#)
+  private static let cssTypeCallRegex = compileRegex(#"(?i)type\s*\(\s*(['"]?).*?\1\s*\)?"#)
   private static let colorSchemeContentRegex = compileRegex(#"^(?i)(?:light|dark|only|\s)+$"#)
 
   // MARK: - Allowlists

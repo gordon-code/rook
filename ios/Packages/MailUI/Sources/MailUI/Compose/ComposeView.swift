@@ -241,7 +241,11 @@ public struct ComposeView: View {
   }
 
   private var canSend: Bool {
-    !parseAddresses(toText).isEmpty && !fromAddress.isEmpty && !isSending
+    let hasRecipient =
+      !parseAddresses(toText).isEmpty
+      || !parseAddresses(ccText).isEmpty
+      || !parseAddresses(bccText).isEmpty
+    return hasRecipient && !fromAddress.isEmpty && !isSending
   }
 
   public var body: some View {
@@ -606,7 +610,8 @@ public struct ComposeView: View {
       localDraftId = draft.localDraftId
       serverDraftId = draft.serverDraftId
       draftVersion = draft.draftVersion
-      sendState = draft.sendState
+      // Reopening a failed draft returns it to .editing so subsequent edits sync cleanly.
+      sendState = draft.sendState == .failed ? .editing : draft.sendState
       selectedAccountId = draft.accountId
       fromAddress = draft.fromAddress
       toText = draft.to.joined(separator: ", ")

@@ -3,6 +3,7 @@ import GRDB
 import MailCore
 import MailProviders
 import MailStore
+import os
 
 public struct LoadedThreadContent: Sendable, Equatable {
   public let messages: [Message]
@@ -47,8 +48,10 @@ public actor SyncEngine {
   private var onUnreadCountChanged: (@Sendable () async -> Void)?
   private var inFlightSyncs: [UUID: Task<Void, Error>] = [:]
   private var backfillTasks: [UUID: Task<Void, Never>] = [:]
+  private var threadLoadTasks: [UUID: [UUID: Task<LoadedThreadContent, Error>]] = [:]
   private var debouncedDraftSaves: [UUID: DebouncedDraftSave] = [:]
   private var removedAccountIds: Set<UUID> = []
+  private let removedAccountsLock = OSAllocatedUnfairLock<Set<UUID>>(initialState: [])
   private var authUpdatesTask: Task<Void, Never>?
   internal var authStateProcessedCount: Int = 0
 
@@ -86,15 +89,22 @@ public actor SyncEngine {
     authUpdatesTask?.cancel()
     for task in inFlightSyncs.values { task.cancel() }
     for task in backfillTasks.values { task.cancel() }
+    for taskMap in threadLoadTasks.values {
+      for task in taskMap.values { task.cancel() }
+    }
     for save in debouncedDraftSaves.values { save.task.cancel() }
   }
 
   public func cancelAllWork(for accountId: UUID) {
     removedAccountIds.insert(accountId)
+    removedAccountsLock.withLock { _ = $0.insert(accountId) }
     inFlightSyncs[accountId]?.cancel()
     inFlightSyncs.removeValue(forKey: accountId)
     backfillTasks[accountId]?.cancel()
     backfillTasks.removeValue(forKey: accountId)
+    if let loads = threadLoadTasks.removeValue(forKey: accountId) {
+      for task in loads.values { task.cancel() }
+    }
     for (draftId, save) in debouncedDraftSaves where save.accountId == accountId {
       save.task.cancel()
       debouncedDraftSaves.removeValue(forKey: draftId)
@@ -824,6 +834,29 @@ public actor SyncEngine {
     threadId: String
   ) async throws -> LoadedThreadContent {
     try ensureAccountActive(accountId)
+    let loadId = UUID()
+    let task = Task<LoadedThreadContent, Error> {
+      try await self.executeLoadThreadContent(accountId: accountId, threadId: threadId)
+    }
+    threadLoadTasks[accountId, default: [:]][loadId] = task
+    defer {
+      threadLoadTasks[accountId]?.removeValue(forKey: loadId)
+      if threadLoadTasks[accountId]?.isEmpty == true {
+        threadLoadTasks.removeValue(forKey: accountId)
+      }
+    }
+    return try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: {
+      task.cancel()
+    }
+  }
+
+  private func executeLoadThreadContent(
+    accountId: UUID,
+    threadId: String
+  ) async throws -> LoadedThreadContent {
+    try ensureAccountActive(accountId)
     let account = try await database.writer.read { db in
       try MailDatabase.fetchAccount(id: accountId, in: db)
     }
@@ -842,10 +875,12 @@ public actor SyncEngine {
       messageIds: messageIds
     )
     let bodyStore = self.bodyDiskStore
+    let removedLock = self.removedAccountsLock
     let hydratedMessages = try await Self.persistMessageBodiesOffActor(
       fetched.messages,
       accountId: accountId,
-      bodyDiskStore: bodyStore
+      bodyDiskStore: bodyStore,
+      removedAccountsLock: removedLock
     )
     try ensureAccountActive(accountId)
     var (hydratedAttachments, inlineCIDDataByMessageId, downloadIndices) =
@@ -853,7 +888,8 @@ public actor SyncEngine {
         fetched.attachments,
         accountId: accountId,
         cachedPaths: existingLocalPaths,
-        bodyDiskStore: bodyStore
+        bodyDiskStore: bodyStore,
+        removedAccountsLock: removedLock
       )
     try ensureAccountActive(accountId)
 
@@ -870,7 +906,8 @@ public actor SyncEngine {
         accountId: accountId,
         attachments: hydratedAttachments,
         inlineCIDDataByMessageId: inlineCIDDataByMessageId,
-        bodyDiskStore: bodyStore
+        bodyDiskStore: bodyStore,
+        removedAccountsLock: removedLock
       )
       hydratedAttachments = stored.attachments
       inlineCIDDataByMessageId = stored.inlineCIDDataByMessageId
@@ -926,16 +963,33 @@ public actor SyncEngine {
     }
   }
 
+  private nonisolated static func runCancellableDetachedIO<T: Sendable>(
+    _ operation: @escaping @Sendable () throws -> T
+  ) async throws -> T {
+    let detached = Task.detached(priority: .userInitiated) {
+      try operation()
+    }
+    return try await withTaskCancellationHandler {
+      try await detached.value
+    } onCancel: {
+      detached.cancel()
+    }
+  }
+
   private nonisolated static func persistMessageBodiesOffActor(
     _ messages: [Message],
     accountId: UUID,
-    bodyDiskStore: BodyDiskStore
+    bodyDiskStore: BodyDiskStore,
+    removedAccountsLock: OSAllocatedUnfairLock<Set<UUID>>
   ) async throws -> [Message] {
-    try await Task.detached(priority: .userInitiated) {
+    try await runCancellableDetachedIO {
       var hydrated: [Message] = []
       hydrated.reserveCapacity(messages.count)
       for var msg in messages {
         try Task.checkCancellation()
+        guard !removedAccountsLock.withLock({ $0.contains(accountId) }) else {
+          throw CancellationError()
+        }
         if !msg.bodyText.isEmpty {
           let data = Data(msg.bodyText.utf8)
           msg.bodyFilePath = try bodyDiskStore.writeBody(accountId: accountId, data: data)
@@ -943,26 +997,30 @@ public actor SyncEngine {
         hydrated.append(msg)
       }
       return hydrated
-    }.value
+    }
   }
 
   private nonisolated static func resolveCachedInlineAttachmentsOffActor(
     _ attachments: [Attachment],
     accountId: UUID,
     cachedPaths: [String: String],
-    bodyDiskStore: BodyDiskStore
+    bodyDiskStore: BodyDiskStore,
+    removedAccountsLock: OSAllocatedUnfairLock<Set<UUID>>
   ) async throws -> (
     attachments: [Attachment],
     inlineCIDDataByMessageId: [String: [String: Data]],
     downloadIndices: [Int]
   ) {
-    try await Task.detached(priority: .userInitiated) {
+    try await runCancellableDetachedIO {
       var hydratedAttachments = attachments
       var inlineCIDDataByMessageId: [String: [String: Data]] = [:]
       var downloadIndices: [Int] = []
 
       for index in hydratedAttachments.indices {
         try Task.checkCancellation()
+        guard !removedAccountsLock.withLock({ $0.contains(accountId) }) else {
+          throw CancellationError()
+        }
         var attachment = hydratedAttachments[index]
         if attachment.localFilePath == nil,
           let cachedPath = cachedPaths["\(attachment.messageId)|\(attachment.id)"]
@@ -986,6 +1044,9 @@ public actor SyncEngine {
         if resolvedData == nil, let embedded = attachment.inlineData,
           embedded.count <= Self.maxInlineAttachmentBytes
         {
+          guard !removedAccountsLock.withLock({ $0.contains(accountId) }) else {
+            throw CancellationError()
+          }
           attachment.localFilePath = try bodyDiskStore.writeBody(
             accountId: accountId,
             data: embedded
@@ -1006,7 +1067,7 @@ public actor SyncEngine {
       }
 
       return (hydratedAttachments, inlineCIDDataByMessageId, downloadIndices)
-    }.value
+    }
   }
 
   private func downloadInlineAttachments(
@@ -1065,17 +1126,21 @@ public actor SyncEngine {
     accountId: UUID,
     attachments: [Attachment],
     inlineCIDDataByMessageId: [String: [String: Data]],
-    bodyDiskStore: BodyDiskStore
+    bodyDiskStore: BodyDiskStore,
+    removedAccountsLock: OSAllocatedUnfairLock<Set<UUID>>
   ) async throws -> (
     attachments: [Attachment],
     inlineCIDDataByMessageId: [String: [String: Data]]
   ) {
-    try await Task.detached(priority: .userInitiated) {
+    try await runCancellableDetachedIO {
       var updatedAttachments = attachments
       var updatedCIDMap = inlineCIDDataByMessageId
       for (idx, downloaded) in downloadedByIndex
       where downloaded.count <= Self.maxInlineAttachmentBytes {
         try Task.checkCancellation()
+        guard !removedAccountsLock.withLock({ $0.contains(accountId) }) else {
+          throw CancellationError()
+        }
         var attachment = updatedAttachments[idx]
         attachment.localFilePath = try bodyDiskStore.writeBody(
           accountId: accountId,
@@ -1089,7 +1154,7 @@ public actor SyncEngine {
         )
       }
       return (updatedAttachments, updatedCIDMap)
-    }.value
+    }
   }
 
   private func persistHydratedThread(
