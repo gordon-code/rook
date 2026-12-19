@@ -1,0 +1,94 @@
+import { DurableObject } from "cloudflare:workers";
+import { base64UrlEncode, stripPemHeaders } from "../crypto";
+import type { Env } from "../types";
+
+const APNS_JWT_TTL_SECONDS = 45 * 60; // 45 minutes (inside Apple's 20-60 min window)
+const APNS_JWT_CACHE_KEY = "apns_jwt_cache";
+const textEncoder = new TextEncoder();
+
+interface ApnsJwtCacheEntry {
+  jwt: string;
+  mintedAt: number;
+}
+
+export class ApnsAuthDO extends DurableObject<Env> {
+  private cachedJwt: string | null = null;
+  private mintedAtSec = 0;
+  private signingKey: CryptoKey | null = null;
+
+  private async getSigningKey(): Promise<CryptoKey> {
+    if (this.signingKey) {
+      return this.signingKey;
+    }
+    const pkcs8Bytes = stripPemHeaders(this.env.APNS_AUTH_KEY);
+    this.signingKey = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8Bytes,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["sign"],
+    );
+    return this.signingKey;
+  }
+
+  async getProviderToken(nowSec: number = Math.floor(Date.now() / 1000)): Promise<string> {
+    if (
+      this.cachedJwt !== null &&
+      nowSec >= this.mintedAtSec &&
+      nowSec - this.mintedAtSec < APNS_JWT_TTL_SECONDS
+    ) {
+      return this.cachedJwt;
+    }
+
+    const stored = await this.ctx.storage.get<ApnsJwtCacheEntry>(APNS_JWT_CACHE_KEY);
+    if (
+      stored &&
+      typeof stored.jwt === "string" &&
+      typeof stored.mintedAt === "number" &&
+      nowSec >= stored.mintedAt &&
+      nowSec - stored.mintedAt < APNS_JWT_TTL_SECONDS
+    ) {
+      this.cachedJwt = stored.jwt;
+      this.mintedAtSec = stored.mintedAt;
+      return stored.jwt;
+    }
+
+    const header = base64UrlEncode(
+      textEncoder.encode(
+        JSON.stringify({
+          alg: "ES256",
+          kid: this.env.APNS_KEY_ID,
+        }),
+      ),
+    );
+    const claims = base64UrlEncode(
+      textEncoder.encode(
+        JSON.stringify({
+          iss: this.env.APNS_TEAM_ID,
+          iat: nowSec,
+        }),
+      ),
+    );
+
+    const signingInput = `${header}.${claims}`;
+    const key = await this.getSigningKey();
+    const signature = await crypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-256" },
+      key,
+      textEncoder.encode(signingInput),
+    );
+
+    const jwt = `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`;
+    this.cachedJwt = jwt;
+    this.mintedAtSec = nowSec;
+    await this.ctx.storage.put<ApnsJwtCacheEntry>(APNS_JWT_CACHE_KEY, {
+      jwt,
+      mintedAt: nowSec,
+    });
+    return jwt;
+  }
+
+  override fetch(_request: Request): Promise<Response> {
+    return Promise.resolve(new Response("Not Found", { status: 404 }));
+  }
+}
