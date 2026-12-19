@@ -3,7 +3,7 @@ import GRDB
 import MailCore
 import MailProviders
 import MailStore
-import Testing
+import XCTest
 import os
 
 @testable import MailSync
@@ -201,8 +201,7 @@ final class MutableTestClock: @unchecked Sendable {
   }
 }
 
-@Suite("SyncEngine & OutboxProcessor Tests")
-struct SyncEngineTests {
+final class SyncEngineTests: XCTestCase {
   private func makeTestEnvironment() throws -> (
     db: MailDatabase,
     bodyStore: BodyDiskStore,
@@ -215,7 +214,6 @@ struct SyncEngineTests {
     return (db, bodyStore, tempDir)
   }
 
-  @Test("Outbox FIFO, isDraft exclusion, partial batch retry, and invalidGrant pause/resume")
   func testOutboxPartialBatchAndReauthPause() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -314,14 +312,14 @@ struct SyncEngineTests {
 
     // Verify isDraft message was NEVER sent to batchModify.
     let allBatchIds = provider.recordedBatchRequests.flatMap(\.messageIds)
-    #expect(!allBatchIds.contains("m-draft"))
-    #expect(provider.recordedBatchRequests.first?.messageIds == ["m1", "m2"])
+    XCTAssertFalse(allBatchIds.contains("m-draft"))
+    XCTAssertEqual(provider.recordedBatchRequests.first?.messageIds, ["m1", "m2"])
 
     // Verify account transitioned to .needsReauth and m1 is recently_confirmed while m2 is preserved as queued.
     let pausedAccount = try await env.db.writer.read { db in
       try MailDatabase.fetchAccount(id: account.id, in: db)
     }
-    #expect(pausedAccount?.authState == .needsReauth)
+    XCTAssertEqual(pausedAccount?.authState, .needsReauth)
 
     let m1Pending = try await env.db.writer.read { db in
       try OutboxStore.fetchPending(
@@ -339,8 +337,8 @@ struct SyncEngineTests {
         in: db
       )
     }
-    #expect(m1Pending.first?.state == .recentlyConfirmed)
-    #expect(m2Pending.first?.state == .queued)
+    XCTAssertEqual(m1Pending.first?.state, .recentlyConfirmed)
+    XCTAssertEqual(m2Pending.first?.state, .queued)
 
     // Re-authenticate and resume.
     try await env.db.updateAuthState(accountId: account.id, authState: .active)
@@ -355,10 +353,9 @@ struct SyncEngineTests {
         in: db
       )
     }
-    #expect(m2After.first?.state == .recentlyConfirmed)
+    XCTAssertEqual(m2After.first?.state, .recentlyConfirmed)
   }
 
-  @Test("Pending mutation overlay guard protects optimistic state across stale deltas")
   func testOverlayGuardAndPostDrainConvergence() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -448,10 +445,9 @@ struct SyncEngineTests {
     let protectedMsg = try await env.db.writer.read { db in
       try MailDatabase.fetchThreadMessages(accountId: account.id, threadId: "t1", in: db).first
     }
-    #expect(protectedMsg?.folderFlags == .archive)
+    XCTAssertEqual(protectedMsg?.folderFlags, .archive)
   }
 
-  @Test("Graph permanent delete removes empty-folderFlags messages from SQLite and FTS5")
   func testGraphPermanentDeleteCleanup() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -523,11 +519,10 @@ struct SyncEngineTests {
     let ftsHits = try await env.db.writer.read { db in
       try SearchStore.searchThreads(accountId: account.id, query: "UniqueDeleteToken", in: db)
     }
-    #expect(remaining.isEmpty)
-    #expect(ftsHits.isEmpty)
+    XCTAssertTrue(remaining.isEmpty)
+    XCTAssertTrue(ftsHits.isEmpty)
   }
 
-  @Test("Per-scope cursorExpired 404/410 recovery preserves unrelated folders and outbox")
   func testExpiredCursorRecovery() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -621,12 +616,11 @@ struct SyncEngineTests {
     let cursor = try await env.db.writer.read { db in
       try MailDatabase.fetchCursor(accountId: account.id, scope: "gmail_history", in: db)
     }
-    #expect(archiveThreads.count == 1)
-    #expect(inboxThreads.count == 1)
-    #expect(cursor?.cursor == "fresh-h")
+    XCTAssertEqual(archiveThreads.count, 1)
+    XCTAssertEqual(inboxThreads.count, 1)
+    XCTAssertEqual(cursor?.cursor, "fresh-h")
   }
 
-  @Test("Alias persistence and on-demand thread body + inline CID hydration")
   func testAliasAndThreadHydration() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -716,14 +710,13 @@ struct SyncEngineTests {
     let aliases = try await env.db.writer.read { db in
       try MailDatabase.fetchAliases(accountId: account.id, in: db)
     }
-    #expect(aliases.count == 2)
+    XCTAssertEqual(aliases.count, 2)
 
     let loaded = try await engine.loadThreadContent(accountId: account.id, threadId: "t-hyd")
-    #expect(loaded.messages.first?.bodyFilePath != nil)
-    #expect(loaded.inlineCIDDataByMessageId["m-hyd"]?["logo1"] == inlineData)
+    XCTAssertNotNil(loaded.messages.first?.bodyFilePath)
+    XCTAssertEqual(loaded.inlineCIDDataByMessageId["m-hyd"]?["logo1"], inlineData)
   }
 
-  @Test("Coalesced draft save, serverDraftId checkpoint before send, and cancelQueuedSend")
   func testDraftLifecycleAndCheckpointing() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -799,8 +792,8 @@ struct SyncEngineTests {
     // Reset saveDraftHandler so subsequent sendDraft doesn't block or alter recordedSaveDrafts unexpectedly
     provider.saveDraftHandler = nil
 
-    #expect(provider.recordedSaveDrafts.count == 1)
-    #expect(provider.recordedSaveDrafts.first?.subject == "V2")
+    XCTAssertEqual(provider.recordedSaveDrafts.count, 1)
+    XCTAssertEqual(provider.recordedSaveDrafts.first?.subject, "V2")
 
     // Now test checkpointing serverDraftId before sendMessage on a fresh draft without serverDraftId.
     let offlineDraftId = UUID()
@@ -818,8 +811,8 @@ struct SyncEngineTests {
 
     // saveDraft should have been called ONLY ONCE because serverDraftId was checkpointed before retry!
     let offlineSaves = provider.recordedSaveDrafts.filter { $0.localDraftId == offlineDraftId }
-    #expect(offlineSaves.count == 1)
-    #expect(provider.recordedSentDrafts.last?.serverDraftId != nil)
+    XCTAssertEqual(offlineSaves.count, 1)
+    XCTAssertNotNil(provider.recordedSentDrafts.last?.serverDraftId)
 
     // Verify cancelQueuedSend transitions .queuedToSend back to .editing.
     offlineDraft.sendState = .editing
@@ -850,11 +843,10 @@ struct SyncEngineTests {
     let restored = try await env.db.writer.read { db in
       try MailDatabase.fetchDraft(localDraftId: cancelableId, in: db)
     }
-    #expect(cancelled == true)
-    #expect(restored?.sendState == .editing)
+    XCTAssertTrue(cancelled)
+    XCTAssertEqual(restored?.sendState, .editing)
   }
 
-  @Test("Worker pushAuthState = .needsReauth never pauses iOS sync")
   func testPushAuthStateIsolation() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -896,10 +888,9 @@ struct SyncEngineTests {
     let cursor = try await env.db.writer.read { db in
       try MailDatabase.fetchCursor(accountId: account.id, scope: "gmail_history", in: db)
     }
-    #expect(cursor?.cursor == "h-iso")
+    XCTAssertEqual(cursor?.cursor, "h-iso")
   }
 
-  @Test("Graph sendDraft with existing serverDraftId calls saveDraft PATCH before sendMessage")
   func testGraphSendDraftWithExistingServerDraftIdPatchesFirst() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -952,14 +943,13 @@ struct SyncEngineTests {
     try await engine.sendDraft(editedDraft)
     await outbox.flushAccount(accountId: account.id)
 
-    #expect(provider.recordedSaveDrafts.count == 1)
-    #expect(provider.recordedSaveDrafts.first?.serverDraftId == "existing-srv-draft-1")
-    #expect(provider.recordedSaveDrafts.first?.htmlBody == "Edited Body")
-    #expect(provider.recordedSentDrafts.count == 2)
-    #expect(provider.recordedSentDrafts.last?.serverDraftId == "existing-srv-draft-1")
+    XCTAssertEqual(provider.recordedSaveDrafts.count, 1)
+    XCTAssertEqual(provider.recordedSaveDrafts.first?.serverDraftId, "existing-srv-draft-1")
+    XCTAssertEqual(provider.recordedSaveDrafts.first?.htmlBody, "Edited Body")
+    XCTAssertEqual(provider.recordedSentDrafts.count, 2)
+    XCTAssertEqual(provider.recordedSentDrafts.last?.serverDraftId, "existing-srv-draft-1")
   }
 
-  @Test("Routine .active auth event does not disturb in_flight rows or terminal failed sends")
   func testRoutineActiveAuthEventDoesNotDisturbInFlightOrTerminalFailures() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1078,15 +1068,14 @@ struct SyncEngineTests {
       )
       return (row?["state"], row?["nextAttemptAt"])
     }
-    #expect(inFlightAfter == "in_flight")
-    #expect(terminalAfter.0 == "failed")
-    #expect(
+    XCTAssertEqual(inFlightAfter, "in_flight")
+    XCTAssertEqual(terminalAfter.0, "failed")
+    XCTAssertTrue(
       terminalAfter.1 != nil
         && terminalAfter.1! >= Date.distantFuture.addingTimeInterval(-86_400).timeIntervalSince1970
     )
   }
 
-  @Test("Cold-start OutboxProcessor.start recovers orphaned in_flight rows")
   func testColdStartRecoversOrphanedInFlightRows() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1141,8 +1130,8 @@ struct SyncEngineTests {
     await outbox.start()
     await outbox.flushAccount(accountId: account.id)
 
-    #expect(provider.recordedBatchRequests.count == 1)
-    #expect(provider.recordedBatchRequests.first?.messageIds == ["m-orphan"])
+    XCTAssertEqual(provider.recordedBatchRequests.count, 1)
+    XCTAssertEqual(provider.recordedBatchRequests.first?.messageIds, ["m-orphan"])
     let pending = try await env.db.writer.read { db in
       try OutboxStore.fetchPending(
         accountId: account.id,
@@ -1151,10 +1140,9 @@ struct SyncEngineTests {
         in: db
       )
     }
-    #expect(pending.first?.state == .recentlyConfirmed)
+    XCTAssertEqual(pending.first?.state, .recentlyConfirmed)
   }
 
-  @Test("loadThreadContent returns overlay-guarded messages")
   func testLoadThreadContentReturnsOverlayGuardedMessages() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1223,12 +1211,11 @@ struct SyncEngineTests {
     )
 
     let loaded = try await engine.loadThreadContent(accountId: account.id, threadId: "t-ov")
-    #expect(loaded.messages.count == 1)
-    #expect(loaded.messages.first?.isRead == true)
-    #expect(loaded.messages.first?.folderFlags == .archive)
+    XCTAssertEqual(loaded.messages.count, 1)
+    XCTAssertEqual(loaded.messages.first?.isRead, true)
+    XCTAssertEqual(loaded.messages.first?.folderFlags, .archive)
   }
 
-  @Test("mergeRemoteDrafts does not resurrect a draft with an active deleteDraft mutation")
   func testMergeRemoteDraftsSkipsDeletedDrafts() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1328,11 +1315,10 @@ struct SyncEngineTests {
     let drafts = try await env.db.writer.read { db in
       try MailDatabase.fetchDrafts(accountId: account.id, in: db)
     }
-    #expect(!drafts.contains { $0.serverDraftId == "srv-del-confirmed" })
-    #expect(drafts.filter { $0.serverDraftId == "srv-del-queued" }.count == 1)
+    XCTAssertFalse(drafts.contains { $0.serverDraftId == "srv-del-confirmed" })
+    XCTAssertEqual(drafts.filter { $0.serverDraftId == "srv-del-queued" }.count, 1)
   }
 
-  @Test("deleteDraft immediately removes local draft row and deletes server draft via outbox")
   func testDeleteDraftEndToEnd() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1385,10 +1371,8 @@ struct SyncEngineTests {
     let localAfterDelete = try await env.db.writer.read { db in
       try MailDatabase.fetchDraft(localDraftId: localDraftId, in: db)
     }
-    #expect(localAfterDelete == nil)
-    #expect(throws: Error.self) {
-      _ = try env.bodyStore.readFile(atRelativePath: attachPath)
-    }
+    XCTAssertNil(localAfterDelete)
+    XCTAssertThrowsError(try env.bodyStore.readFile(atRelativePath: attachPath))
 
     // Once flushed, provider.deleteDraft receives the serverDraftId from payloadJson.
     let onlineOutbox = OutboxProcessor(
@@ -1398,10 +1382,9 @@ struct SyncEngineTests {
       networkMonitor: MockNetworkMonitor(connected: true)
     )
     await onlineOutbox.flushAccount(accountId: account.id)
-    #expect(provider.recordedDeletedDraftIds == ["srv-draft-del-1"])
+    XCTAssertEqual(provider.recordedDeletedDraftIds, ["srv-draft-del-1"])
   }
 
-  @Test("MockNetworkMonitor offline to online transition wakes pending outbox")
   func testOfflineToOnlineWake() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1450,16 +1433,15 @@ struct SyncEngineTests {
       threadIds: ["t-wake"],
       op: .archive
     )
-    #expect(provider.recordedBatchRequests.isEmpty)
+    XCTAssertTrue(provider.recordedBatchRequests.isEmpty)
 
     network.setConnected(true)
     var iter = batchStream.makeAsyncIterator()
     _ = await iter.next()
-    #expect(provider.recordedBatchRequests.count == 1)
-    #expect(provider.recordedBatchRequests.first?.messageIds == ["m-wake"])
+    XCTAssertEqual(provider.recordedBatchRequests.count, 1)
+    XCTAssertEqual(provider.recordedBatchRequests.first?.messageIds, ["m-wake"])
   }
 
-  @Test("cancelQueuedDraftSend serializes with withDraftLock during in-flight send")
   func testCancelQueuedDraftSendLockSafety() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1520,13 +1502,10 @@ struct SyncEngineTests {
     let finalDraft = try await env.db.writer.read { db in
       try MailDatabase.fetchDraft(localDraftId: draftId, in: db)
     }
-    #expect(finalDraft == nil)
-    #expect(provider.recordedSentDrafts.count == 1)
+    XCTAssertNil(finalDraft)
+    XCTAssertEqual(provider.recordedSentDrafts.count, 1)
   }
 
-  @Test(
-    "loadThreadContent isolates inline CIDs per message, reuses cached files, and tolerates 404"
-  )
   func testInlineCIDIsolationCacheReuseAnd404Tolerance() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1640,24 +1619,23 @@ struct SyncEngineTests {
     )
 
     let first = try await engine.loadThreadContent(accountId: account.id, threadId: "t-cid")
-    #expect(first.messages.count == 2)
-    #expect(first.inlineCIDDataByMessageId["m1"]?["shared"] == imgA)
-    #expect(first.inlineCIDDataByMessageId["m2"]?["shared"] == imgB)
-    #expect(first.inlineCIDDataByMessageId["m2"]?["embedded"] == embeddedData)
-    #expect(first.inlineCIDDataByMessageId["m2"]?["missing"] == nil)
+    XCTAssertEqual(first.messages.count, 2)
+    XCTAssertEqual(first.inlineCIDDataByMessageId["m1"]?["shared"], imgA)
+    XCTAssertEqual(first.inlineCIDDataByMessageId["m2"]?["shared"], imgB)
+    XCTAssertEqual(first.inlineCIDDataByMessageId["m2"]?["embedded"], embeddedData)
+    XCTAssertNil(first.inlineCIDDataByMessageId["m2"]?["missing"])
     // Embedded attachment must not trigger downloadAttachment.
-    #expect(!downloadCalls.withLock { $0.contains("m2|att-emb") })
+    XCTAssertFalse(downloadCalls.withLock { $0.contains("m2|att-emb") })
 
     // Second open: att-1 and att-2 are cached on disk and reused without re-downloading.
     downloadCalls.withLock { $0.removeAll() }
     let second = try await engine.loadThreadContent(accountId: account.id, threadId: "t-cid")
-    #expect(second.inlineCIDDataByMessageId["m1"]?["shared"] == imgA)
-    #expect(second.inlineCIDDataByMessageId["m2"]?["shared"] == imgB)
-    #expect(!downloadCalls.withLock { $0.contains("m1|att-1") })
-    #expect(!downloadCalls.withLock { $0.contains("m2|att-2") })
+    XCTAssertEqual(second.inlineCIDDataByMessageId["m1"]?["shared"], imgA)
+    XCTAssertEqual(second.inlineCIDDataByMessageId["m2"]?["shared"], imgB)
+    XCTAssertFalse(downloadCalls.withLock { $0.contains("m1|att-1") })
+    XCTAssertFalse(downloadCalls.withLock { $0.contains("m2|att-2") })
   }
 
-  @Test("performSync catches invalidGrant, sets needsReauth, and pauses outbox")
   func testPerformSyncInvalidGrantSetsNeedsReauth() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1687,17 +1665,20 @@ struct SyncEngineTests {
       outboxProcessor: outbox
     )
 
-    await #expect(throws: MailError.invalidGrant) {
+    do {
       try await engine.syncAccount(accountId: account.id)
+      XCTFail("Expected MailError.invalidGrant to be thrown")
+    } catch {
+      XCTAssertEqual(error as? MailError, .invalidGrant)
     }
     let updatedAccount = try await env.db.writer.read { db in
       try MailDatabase.fetchAccount(id: account.id, in: db)
     }
-    #expect(updatedAccount?.authState == .needsReauth)
-    #expect(await outbox.isPaused(accountId: account.id))
+    XCTAssertEqual(updatedAccount?.authState, .needsReauth)
+    let isPaused = await outbox.isPaused(accountId: account.id)
+    XCTAssertTrue(isPaused)
   }
 
-  @Test("Relative BodyDiskStore draft attachment paths are resolved before provider sendMessage")
   func testRelativeDraftAttachmentPathResolution() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1717,7 +1698,7 @@ struct SyncEngineTests {
       data: Data("hello".utf8),
       originalFilename: "hello.txt"
     )
-    #expect(!relPath.hasPrefix("/"))
+    XCTAssertFalse(relPath.hasPrefix("/"))
 
     let draft = Draft(
       localDraftId: localDraftId,
@@ -1755,13 +1736,12 @@ struct SyncEngineTests {
     try await engine.sendDraft(draft)
     await outbox.flushAccount(accountId: account.id)
 
-    let sent = try #require(provider.recordedSentDrafts.first)
-    #expect(sent.attachmentFilePaths.count == 1)
-    #expect(sent.attachmentFilePaths[0].hasPrefix("/"))
-    #expect(fileExistedDuringSend.withLock { $0 })
+    let sent = try XCTUnwrap(provider.recordedSentDrafts.first)
+    XCTAssertEqual(sent.attachmentFilePaths.count, 1)
+    XCTAssertTrue(sent.attachmentFilePaths[0].hasPrefix("/"))
+    XCTAssertTrue(fileExistedDuringSend.withLock { $0 })
   }
 
-  @Test("persistRemoteSearchMessages stores hits with overlay guard without clobbering bodies")
   func testPersistRemoteSearchMessages() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }
@@ -1854,8 +1834,8 @@ struct SyncEngineTests {
       try MailDatabase.fetchThreadMessages(accountId: account.id, threadId: "t-search-2", in: db)
         .first
     }
-    #expect(msg1?.folderFlags == .archive)
-    #expect(msg1?.bodyFilePath == "\(account.id.uuidString)/cached.bin")
-    #expect(msg2?.subject == "Remote Search Hit")
+    XCTAssertEqual(msg1?.folderFlags, .archive)
+    XCTAssertEqual(msg1?.bodyFilePath, "\(account.id.uuidString)/cached.bin")
+    XCTAssertEqual(msg2?.subject, "Remote Search Hit")
   }
 }

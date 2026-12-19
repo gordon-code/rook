@@ -3,7 +3,7 @@ import Foundation
 import MailCore
 import MailProviders
 import MailStore
-import Testing
+import XCTest
 import os
 
 @testable import MailSync
@@ -81,8 +81,12 @@ final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {
   }
 }
 
-@Suite("DeviceSigner & RelayClient Tests", .serialized)
-struct RelayClientTests {
+final class RelayClientTests: XCTestCase {
+  override func tearDown() {
+    RelayMockURLProtocol.requestHandler = nil
+    super.tearDown()
+  }
+
   private func makeSession() -> URLSession {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [RelayMockURLProtocol.self]
@@ -93,7 +97,6 @@ struct RelayClientTests {
     )
   }
 
-  @Test("RFC 7638 canonicalPublicKeyJwk and P-256 IEEE P1363 signature verification")
   func testCanonicalJWKAndP256Signature() throws {
     let privateKey = P256.Signing.PrivateKey()
     let keyBacking = InMemoryDeviceKeyBacking(privateKey: privateKey)
@@ -109,8 +112,8 @@ struct RelayClientTests {
     try signer.saveDeviceId("device-uuid-123")
 
     let canonicalJWK = try signer.canonicalPublicKeyJwk()
-    #expect(canonicalJWK.hasPrefix(#"{"crv":"P-256","kty":"EC","x":""#))
-    #expect(!canonicalJWK.contains(" "))
+    XCTAssertTrue(canonicalJWK.hasPrefix(#"{"crv":"P-256","kty":"EC","x":""#))
+    XCTAssertFalse(canonicalJWK.contains(" "))
 
     let body = Data(#"{"apns_token":"abcd"}"#.utf8)
     var req = URLRequest(
@@ -119,17 +122,17 @@ struct RelayClientTests {
     req.httpMethod = "POST"
     let signed = try signer.signRequest(req, bodyData: body)
 
-    let deviceId = try #require(signed.value(forHTTPHeaderField: "X-Device-Id"))
-    let timestamp = try #require(signed.value(forHTTPHeaderField: "X-Timestamp"))
-    let nonce = try #require(signed.value(forHTTPHeaderField: "X-Nonce"))
-    let sigB64Url = try #require(signed.value(forHTTPHeaderField: "X-Signature"))
+    let deviceId = try XCTUnwrap(signed.value(forHTTPHeaderField: "X-Device-Id"))
+    let timestamp = try XCTUnwrap(signed.value(forHTTPHeaderField: "X-Timestamp"))
+    let nonce = try XCTUnwrap(signed.value(forHTTPHeaderField: "X-Nonce"))
+    let sigB64Url = try XCTUnwrap(signed.value(forHTTPHeaderField: "X-Signature"))
 
-    #expect(deviceId == "device-uuid-123")
-    #expect(timestamp == "1700000123")
-    #expect(nonce.count == 32)
+    XCTAssertEqual(deviceId, "device-uuid-123")
+    XCTAssertEqual(timestamp, "1700000123")
+    XCTAssertEqual(nonce.count, 32)
 
-    let sigBytes = try #require(Data(base64URLEncoded: sigB64Url))
-    #expect(sigBytes.count == 64)
+    let sigBytes = try XCTUnwrap(Data(base64URLEncoded: sigB64Url))
+    XCTAssertEqual(sigBytes.count, 64)
 
     let canonicalMessage = [
       "POST",
@@ -141,10 +144,11 @@ struct RelayClientTests {
     ].joined(separator: "\n")
 
     let signature = try P256.Signing.ECDSASignature(rawRepresentation: sigBytes)
-    #expect(privateKey.publicKey.isValidSignature(signature, for: Data(canonicalMessage.utf8)))
+    XCTAssertTrue(
+      privateKey.publicKey.isValidSignature(signature, for: Data(canonicalMessage.utf8))
+    )
   }
 
-  @Test("signRequest hashes request.httpBody when bodyData defaults to empty")
   func testSignRequestHashesRequestHTTPBodyWhenBodyDataEmpty() throws {
     let privateKey = P256.Signing.PrivateKey()
     let keyBacking = InMemoryDeviceKeyBacking(privateKey: privateKey)
@@ -165,12 +169,12 @@ struct RelayClientTests {
     req.httpBody = body
 
     let signed = try signer.signRequest(req)
-    #expect(signed.httpBody == body)
+    XCTAssertEqual(signed.httpBody, body)
 
-    let timestamp = try #require(signed.value(forHTTPHeaderField: "X-Timestamp"))
-    let nonce = try #require(signed.value(forHTTPHeaderField: "X-Nonce"))
-    let sigB64Url = try #require(signed.value(forHTTPHeaderField: "X-Signature"))
-    let sigBytes = try #require(Data(base64URLEncoded: sigB64Url))
+    let timestamp = try XCTUnwrap(signed.value(forHTTPHeaderField: "X-Timestamp"))
+    let nonce = try XCTUnwrap(signed.value(forHTTPHeaderField: "X-Nonce"))
+    let sigB64Url = try XCTUnwrap(signed.value(forHTTPHeaderField: "X-Signature"))
+    let sigBytes = try XCTUnwrap(Data(base64URLEncoded: sigB64Url))
 
     let canonicalMessage = [
       "POST",
@@ -182,10 +186,11 @@ struct RelayClientTests {
     ].joined(separator: "\n")
 
     let signature = try P256.Signing.ECDSASignature(rawRepresentation: sigBytes)
-    #expect(privateKey.publicKey.isValidSignature(signature, for: Data(canonicalMessage.utf8)))
+    XCTAssertTrue(
+      privateKey.publicKey.isValidSignature(signature, for: Data(canonicalMessage.utf8))
+    )
   }
 
-  @Test("ensureDeviceRegistered retries on 409, persists deviceId, and gates APNs flush")
   func testRegistration409RetryAndAPNsGating() async throws {
     let db = try MailDatabase.openInMemoryQueue()
     let tempDir = FileManager.default.temporaryDirectory
@@ -253,7 +258,7 @@ struct RelayClientTests {
 
       if path == "/v1/devices/register" {
         let bodyObj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
-        #expect(bodyObj?["apns_token"] == nil)
+        XCTAssertNil(bodyObj?["apns_token"])
 
         let keyId = bodyObj?["key_id"] as? String ?? ""
         let jwk = bodyObj?["device_public_key_jwk"] as? [String: String] ?? [:]
@@ -284,7 +289,7 @@ struct RelayClientTests {
 
       if path == "/v1/devices/me/apns-token" {
         let bodyObj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
-        #expect(bodyObj?["apns_token"] as? String == "01020304")
+        XCTAssertEqual(bodyObj?["apns_token"] as? String, "01020304")
         counters.withLock { $0.apnsPutCount += 1 }
         let resp = HTTPURLResponse(
           url: req.url!,
@@ -306,26 +311,25 @@ struct RelayClientTests {
 
     // Token arrives while pushBadgesEnabled == false -> must NOT contact Worker.
     try await client.updateAPNsToken(Data([0x01, 0x02, 0x03, 0x04]))
-    #expect(counters.withLock { $0.apnsPutCount } == 0)
+    XCTAssertEqual(counters.withLock { $0.apnsPutCount }, 0)
 
     // Register device -> 409 triggers rotate + retry of BOTH App Attest key_id and P-256 JWK.
     let deviceId = try await client.ensureDeviceRegistered()
-    #expect(deviceId == "srv-dev-99")
-    #expect(try signer.loadDeviceId() == "srv-dev-99")
-    #expect(attestBacking.rotateFlags == [false, true])
+    XCTAssertEqual(deviceId, "srv-dev-99")
+    XCTAssertEqual(try signer.loadDeviceId(), "srv-dev-99")
+    XCTAssertEqual(attestBacking.rotateFlags, [false, true])
     let captured = counters.withLock { ($0.capturedKeyIds, $0.capturedJWKs) }
-    #expect(captured.0.count == 2)
-    #expect(captured.0[0] != captured.0[1])
-    #expect(captured.1.count == 2)
-    #expect(captured.1[0] != captured.1[1])
+    XCTAssertEqual(captured.0.count, 2)
+    XCTAssertNotEqual(captured.0[0], captured.0[1])
+    XCTAssertEqual(captured.1.count, 2)
+    XCTAssertNotEqual(captured.1[0], captured.1[1])
 
     // Commit pushBadgesEnabled = true -> flushPendingAPNsTokenIfNeeded sends PUT.
     pushEnabled.withLock { $0 = true }
     try await client.flushPendingAPNsTokenIfNeeded()
-    #expect(counters.withLock { $0.apnsPutCount } == 1)
+    XCTAssertEqual(counters.withLock { $0.apnsPutCount }, 1)
   }
 
-  @Test("Account push registration, status polling, disable, and foreground accountHash routing")
   func testAccountEndpointsAndPushHintRouting() async throws {
     let db = try MailDatabase.openInMemoryQueue()
     let tempDir = FileManager.default.temporaryDirectory
@@ -387,12 +391,15 @@ struct RelayClientTests {
       let path = req.url?.path ?? ""
       if path == "/v1/accounts", req.httpMethod == "POST" {
         let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
-        #expect(obj?["accountId"] as? String == account.id.uuidString)
-        #expect(obj?["provider"] as? String == "gmail")
-        #expect(obj?["expectedProviderSubject"] as? String == "google-sub-42")
-        #expect(obj?["authCode"] as? String == "test-auth-code")
-        #expect(obj?["codeVerifier"] as? String == "test-verifier")
-        #expect(obj?["redirectUri"] as? String == "https://relay.example.com/oauth/google/worker")
+        XCTAssertEqual(obj?["accountId"] as? String, account.id.uuidString)
+        XCTAssertEqual(obj?["provider"] as? String, "gmail")
+        XCTAssertEqual(obj?["expectedProviderSubject"] as? String, "google-sub-42")
+        XCTAssertEqual(obj?["authCode"] as? String, "test-auth-code")
+        XCTAssertEqual(obj?["codeVerifier"] as? String, "test-verifier")
+        XCTAssertEqual(
+          obj?["redirectUri"] as? String,
+          "https://relay.example.com/oauth/google/worker"
+        )
 
         let resp = HTTPURLResponse(
           url: req.url!,
@@ -447,14 +454,14 @@ struct RelayClientTests {
     var updated = try await db.writer.read { db in
       try MailDatabase.fetchAccount(id: account.id, in: db)
     }
-    #expect(updated?.pushAuthState == .active)
+    XCTAssertEqual(updated?.pushAuthState, .active)
 
     try await client.fetchAccountStatuses()
     updated = try await db.writer.read { db in
       try MailDatabase.fetchAccount(id: account.id, in: db)
     }
-    #expect(updated?.pushAuthState == .needsReauth)
-    #expect(updated?.authState == .active)
+    XCTAssertEqual(updated?.pushAuthState, .needsReauth)
+    XCTAssertEqual(updated?.authState, .active)
 
     // Foreground push hint with matching accountHash triggers single deduplicated sync.
     let expectedHash = Account.computeAccountHash(
@@ -467,12 +474,12 @@ struct RelayClientTests {
     let cursor = try await db.writer.read { db in
       try MailDatabase.fetchCursor(accountId: account.id, scope: "gmail_history", in: db)
     }
-    #expect(cursor?.cursor == "h-push")
+    XCTAssertEqual(cursor?.cursor, "h-push")
 
     try await client.disablePushBadges(accountId: account.id)
     updated = try await db.writer.read { db in
       try MailDatabase.fetchAccount(id: account.id, in: db)
     }
-    #expect(updated?.pushAuthState == .disabled)
+    XCTAssertEqual(updated?.pushAuthState, .disabled)
   }
 }
