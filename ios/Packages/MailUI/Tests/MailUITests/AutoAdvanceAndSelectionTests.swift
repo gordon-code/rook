@@ -310,4 +310,154 @@ final class AutoAdvanceAndSelectionTests: XCTestCase {
     store.pruneMissing(from: Set(inboxThreads.map(\.id)))
     XCTAssertTrue(store.selectedIDs.isEmpty)
   }
+
+  func testAttachmentSanitizationAndFiltering() {
+    // 1. Path separators, traversal, null bytes, ASCII controls, and full Unicode bidi set
+    let malicious =
+      "../..\\invoice\0\u{0007}\u{202E}gpj.\u{2066}exe\u{2069}\u{200E}\u{200F}\u{061C}.pdf"
+    let sanitized = AttachmentSecurity.sanitizeDisplayFilename(malicious)
+    XCTAssertFalse(sanitized.contains("/"))
+    XCTAssertFalse(sanitized.contains("\\"))
+    XCTAssertFalse(sanitized.contains(".."))
+    XCTAssertFalse(sanitized.contains("\0"))
+    XCTAssertFalse(sanitized.unicodeScalars.contains { $0.value <= 0x1F || $0.value == 0x7F })
+    XCTAssertFalse(
+      sanitized.unicodeScalars.contains {
+        (0x202A...0x202E).contains($0.value)
+          || (0x2066...0x2069).contains($0.value)
+          || $0.value == 0x200E
+          || $0.value == 0x200F
+          || $0.value == 0x061C
+      }
+    )
+    XCTAssertEqual(sanitized, "invoicegpj.exe.pdf")
+
+    // Empty / all-control fallback
+    XCTAssertEqual(AttachmentSecurity.sanitizeDisplayFilename("../../\u{202E}"), "attachment")
+
+    // 2. Dangerous extension & MIME classification
+    for ext in ["mobileconfig", "html", "htm", "svg", "webarchive", "shortcut", "ics"] {
+      XCTAssertTrue(
+        AttachmentSecurity.isDangerousAttachment(
+          filename: "file.\(ext)",
+          mimeType: "application/octet-stream"
+        ),
+        "Expected .\(ext) to be classified dangerous"
+      )
+    }
+    XCTAssertTrue(
+      AttachmentSecurity.isDangerousAttachment(filename: "doc.bin", mimeType: "image/svg+xml")
+    )
+    XCTAssertFalse(
+      AttachmentSecurity.isDangerousAttachment(filename: "report.pdf", mimeType: "application/pdf")
+    )
+    XCTAssertFalse(
+      AttachmentSecurity.isDangerousAttachment(filename: "archive.zip", mimeType: "application/zip")
+    )
+
+    // 3. Temp extension allowlist & .bin fallback
+    XCTAssertEqual(AttachmentSecurity.safeTempExtension(for: "report.PDF"), "pdf")
+    XCTAssertEqual(AttachmentSecurity.safeTempExtension(for: "payload.exe"), "bin")
+    XCTAssertEqual(AttachmentSecurity.safeTempExtension(for: "noext"), "bin")
+
+    // 4. Inline cid: vs downloadable attachment filtering
+    let inlineCID = Attachment(
+      id: "att-inline",
+      accountId: accountA,
+      messageId: "m1",
+      contentId: "logo@cid",
+      filename: "logo.png",
+      mimeType: "image/png",
+      sizeBytes: 1024,
+      isInline: true
+    )
+    let regular = Attachment(
+      id: "att-pdf",
+      accountId: accountA,
+      messageId: "m1",
+      contentId: nil,
+      filename: "statement.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 4096,
+      isInline: false
+    )
+    let downloadable = AttachmentSecurity.downloadableAttachments(from: [inlineCID, regular])
+    XCTAssertEqual(downloadable.map(\.id), ["att-pdf"])
+  }
+
+  func testComposeAliasSelectionReplyAllDedupAndAttachmentCap() {
+    let account = Account(
+      id: accountA,
+      provider: .graph,
+      providerSubject: "sub-1",
+      email: "primary@outlook.com",
+      displayName: "Primary"
+    )
+    let aliases = [
+      Alias(
+        id: "a1",
+        accountId: accountA,
+        address: "primary@outlook.com",
+        displayName: "Primary",
+        isDefault: true,
+        sendSupported: true
+      ),
+      Alias(
+        id: "a2",
+        accountId: accountA,
+        address: "work@outlook.com",
+        displayName: "Work",
+        isDefault: false,
+        sendSupported: true
+      ),
+      Alias(
+        id: "a3",
+        accountId: accountA,
+        address: "readonly-alias@outlook.com",
+        displayName: "ReadOnly",
+        isDefault: false,
+        sendSupported: false
+      ),
+    ]
+
+    // Selects addressed supported alias case-insensitively
+    XCTAssertEqual(
+      defaultReplyFromAddress(
+        account: account,
+        aliases: aliases,
+        originalRecipients: ["other@example.com", "WORK@OUTLOOK.COM"]
+      ),
+      "work@outlook.com"
+    )
+
+    // Ignores unsupported Outlook.com alias and falls back to default supported alias
+    XCTAssertEqual(
+      defaultReplyFromAddress(
+        account: account,
+        aliases: aliases,
+        originalRecipients: ["readonly-alias@outlook.com"]
+      ),
+      "primary@outlook.com"
+    )
+
+    // Reply-All strips self primary & all aliases case-insensitively and deduplicates To/Cc
+    let deduped = deduplicatedReplyAllRecipients(
+      to: [
+        "Sender@Example.com", "PRIMARY@outlook.com", "colleague@example.com", "sender@example.com",
+      ],
+      cc: [
+        "work@OUTLOOK.COM", "colleague@example.com", "cc-person@example.com",
+        "readonly-alias@outlook.com",
+      ],
+      selfAddresses: ["primary@outlook.com"] + aliases.map(\.address)
+    )
+    XCTAssertEqual(deduped.to, ["Sender@Example.com", "colleague@example.com"])
+    XCTAssertEqual(deduped.cc, ["cc-person@example.com"])
+
+    // 25 MB attachment size enforcement
+    let limit = 25 * 1024 * 1024
+    XCTAssertTrue(validateAttachmentSize(existingBytes: limit - 1024, addingBytes: 1024))
+    XCTAssertFalse(validateAttachmentSize(existingBytes: limit - 1024, addingBytes: 1025))
+    XCTAssertFalse(validateAttachmentSize(existingBytes: 0, addingBytes: limit + 1))
+  }
 }

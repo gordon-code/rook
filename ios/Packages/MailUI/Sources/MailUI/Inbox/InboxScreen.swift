@@ -1,5 +1,6 @@
 import GRDB
 import MailCore
+import MailRenderer
 import MailStore
 import MailSync
 import SwiftUI
@@ -55,6 +56,8 @@ public struct InboxActions: Sendable {
     @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary]
   public let onSyncNow: @Sendable () async -> Void
   public let onRemoveAccount: @Sendable (Account) async throws -> Void
+  public let onDownloadAttachment: @Sendable (Attachment) async throws -> Data
+  public let onDebugTriggerSync: (@Sendable () async -> Void)?
 
   public init(
     onAddAccount: @escaping @Sendable (MailProviderKind) async throws -> Void,
@@ -63,7 +66,11 @@ public struct InboxActions: Sendable {
     onSearchRemote:
       @escaping @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary],
     onSyncNow: @escaping @Sendable () async -> Void,
-    onRemoveAccount: @escaping @Sendable (Account) async throws -> Void
+    onRemoveAccount: @escaping @Sendable (Account) async throws -> Void,
+    onDownloadAttachment: @escaping @Sendable (Attachment) async throws -> Data = { _ in
+      throw MailError.networkUnavailable
+    },
+    onDebugTriggerSync: (@Sendable () async -> Void)? = nil
   ) {
     self.onAddAccount = onAddAccount
     self.onReauthAccount = onReauthAccount
@@ -71,6 +78,8 @@ public struct InboxActions: Sendable {
     self.onSearchRemote = onSearchRemote
     self.onSyncNow = onSyncNow
     self.onRemoveAccount = onRemoveAccount
+    self.onDownloadAttachment = onDownloadAttachment
+    self.onDebugTriggerSync = onDebugTriggerSync
   }
 }
 
@@ -80,8 +89,15 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   private let outboxProcessor: OutboxProcessor
   @Bindable private var selectionStore: SelectionStore
   private let actions: InboxActions
-  private let detailContent: (ThreadSummary, @escaping AutoAdvanceCallback) -> DetailView
-  private let composeSheet: (Draft?, @escaping () -> Void) -> ComposeSheetView
+  private let detailContent:
+    (
+      ThreadSummary,
+      FolderFlags,
+      AppSettings,
+      @escaping AutoAdvanceCallback,
+      @escaping (ComposeContext) -> Void
+    ) -> DetailView
+  private let composeSheet: (ComposeContext, @escaping () -> Void) -> ComposeSheetView
   private let settingsSheet: (@escaping () -> Void) -> SettingsSheetView
 
   @State private var accounts: [Account] = []
@@ -90,6 +106,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   @State private var selectedAccountId: UUID?
   @State private var selectedFolder: InboxFolder = .inbox
   @State private var selectedThread: ThreadSummary?
+  @State private var preferredColumn: NavigationSplitViewColumn = .content
   @State private var appSettings: AppSettings = AppSettings.load()
 
   @State private var searchQuery: String = ""
@@ -99,8 +116,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   @State private var searchTask: Task<Void, Never>?
 
   @State private var showAddAccountSheet: Bool = false
-  @State private var showComposeSheet: Bool = false
-  @State private var draftToEdit: Draft?
+  @State private var activeComposeContext: ComposeContext?
   @State private var showSettingsSheet: Bool = false
   @State private var queuedDraftPendingCancel: Draft?
   @State private var errorAlertMessage: String?
@@ -117,8 +133,14 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
     selectionStore: SelectionStore,
     actions: InboxActions,
     @ViewBuilder detailContent:
-      @escaping (ThreadSummary, @escaping AutoAdvanceCallback) -> DetailView,
-    @ViewBuilder composeSheet: @escaping (Draft?, @escaping () -> Void) -> ComposeSheetView,
+      @escaping (
+        ThreadSummary,
+        FolderFlags,
+        AppSettings,
+        @escaping AutoAdvanceCallback,
+        @escaping (ComposeContext) -> Void
+      ) -> DetailView,
+    @ViewBuilder composeSheet: @escaping (ComposeContext, @escaping () -> Void) -> ComposeSheetView,
     @ViewBuilder settingsSheet: @escaping (@escaping () -> Void) -> SettingsSheetView
   ) {
     self.database = database
@@ -157,7 +179,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   }
 
   public var body: some View {
-    NavigationSplitView {
+    NavigationSplitView(preferredCompactColumn: $preferredColumn) {
       sidebarContent
         .navigationTitle("Rook")
     } content: {
@@ -169,9 +191,18 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         }
     } detail: {
       if let selectedThread {
-        detailContent(selectedThread) { threadRowID, op in
-          performSingleThreadMutation(threadRowID: threadRowID, op: op)
-        }
+        detailContent(
+          selectedThread,
+          selectedFolder.folderFlags,
+          appSettings,
+          { threadRowID, op in
+            performSingleThreadMutation(threadRowID: threadRowID, op: op)
+          },
+          { composeContext in
+            activeComposeContext = composeContext
+          }
+        )
+        .id(selectedThread.id)
       } else {
         ContentUnavailableView(
           "Select a Message",
@@ -179,6 +210,9 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
           description: Text("Choose a conversation to read.")
         )
       }
+    }
+    .onChange(of: selectedThread) { _, newThread in
+      preferredColumn = newThread == nil ? .content : .detail
     }
     .searchable(text: $searchQuery, prompt: "Search mail")
     .onAppear {
@@ -232,15 +266,9 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         triggerSearch(query: trimmedSearchQuery)
       }
     }
-    .sheet(
-      isPresented: $showComposeSheet,
-      onDismiss: {
-        draftToEdit = nil
-      }
-    ) {
-      composeSheet(draftToEdit) {
-        draftToEdit = nil
-        showComposeSheet = false
+    .sheet(item: $activeComposeContext) { composeContext in
+      composeSheet(composeContext) {
+        activeComposeContext = nil
       }
     }
     .sheet(
@@ -505,8 +533,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         if draft.sendState == .queuedToSend {
           queuedDraftPendingCancel = draft
         } else if draft.sendState != .sending {
-          draftToEdit = draft
-          showComposeSheet = true
+          activeComposeContext = .existingDraft(draft)
         }
       } label: {
         HStack {
@@ -678,9 +705,17 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
       }
       .accessibilityIdentifier("sort-order-menu")
 
+      if let onDebugTriggerSync = actions.onDebugTriggerSync {
+        Button {
+          Task { await onDebugTriggerSync() }
+        } label: {
+          Image(systemName: "arrow.triangle.2.circlepath")
+        }
+        .accessibilityIdentifier("uitest-trigger-background-sync")
+      }
+
       Button {
-        draftToEdit = nil
-        showComposeSheet = true
+        activeComposeContext = .new
       } label: {
         Image(systemName: "square.and.pencil")
       }
@@ -943,8 +978,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         try await database.writer.read { db in
           try MailDatabase.fetchDraft(localDraftId: draft.localDraftId, in: db)
         } ?? draft
-      draftToEdit = refreshedDraft
-      showComposeSheet = true
+      activeComposeContext = .existingDraft(refreshedDraft)
     } catch {
       errorAlertMessage = error.localizedDescription
     }
@@ -969,16 +1003,21 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   }
 }
 
-// MARK: - Default Placeholder Slots (bound by Task 10)
+// MARK: - Default Full App Wiring (Task 10)
 
 extension InboxScreen
-where DetailView == AnyView, ComposeSheetView == AnyView, SettingsSheetView == AnyView {
+where
+  DetailView == ThreadDetailView, ComposeSheetView == ComposeView, SettingsSheetView == SettingsView
+{
   public init(
     database: MailDatabase,
     syncEngine: SyncEngine,
     outboxProcessor: OutboxProcessor,
+    bodyDiskStore: BodyDiskStore,
     selectionStore: SelectionStore,
-    actions: InboxActions
+    actions: InboxActions,
+    settingsActions: SettingsActions,
+    onAttachSampleFixture: (() -> (filename: String, data: Data)?)? = nil
   ) {
     self.init(
       database: database,
@@ -986,51 +1025,36 @@ where DetailView == AnyView, ComposeSheetView == AnyView, SettingsSheetView == A
       outboxProcessor: outboxProcessor,
       selectionStore: selectionStore,
       actions: actions,
-      detailContent: { thread, onAction in
-        AnyView(
-          VStack(spacing: 12) {
-            Text(thread.subject)
-              .font(.title3.bold())
-            Text(thread.snippet)
-              .foregroundStyle(.secondary)
-            HStack(spacing: 12) {
-              Button("Archive") { onAction(thread.id, .archive) }
-              Button("Delete", role: .destructive) { onAction(thread.id, .delete) }
-            }
-          }
-          .padding()
+      detailContent: { thread, folder, settings, onAction, onCompose in
+        ThreadDetailView(
+          thread: thread,
+          currentFolder: folder,
+          database: database,
+          syncEngine: syncEngine,
+          outboxProcessor: outboxProcessor,
+          bodyDiskStore: bodyDiskStore,
+          webViewPool: .shared,
+          appSettings: settings,
+          onAction: onAction,
+          onComposeAction: onCompose,
+          onDownloadAttachment: actions.onDownloadAttachment
         )
       },
-      composeSheet: { _, onDismiss in
-        AnyView(
-          NavigationStack {
-            ContentUnavailableView(
-              "Compose",
-              systemImage: "square.and.pencil",
-              description: Text("Compose view placeholder.")
-            )
-            .toolbar {
-              ToolbarItem(placement: .cancellationAction) {
-                Button("Close", action: onDismiss)
-              }
-            }
-          }
+      composeSheet: { composeContext, onDismiss in
+        ComposeView(
+          context: composeContext,
+          database: database,
+          syncEngine: syncEngine,
+          bodyDiskStore: bodyDiskStore,
+          onAttachSampleFixture: onAttachSampleFixture,
+          onDismiss: onDismiss
         )
       },
       settingsSheet: { onDismiss in
-        AnyView(
-          NavigationStack {
-            ContentUnavailableView(
-              "Settings",
-              systemImage: "gearshape",
-              description: Text("Settings view placeholder.")
-            )
-            .toolbar {
-              ToolbarItem(placement: .cancellationAction) {
-                Button("Done", action: onDismiss)
-              }
-            }
-          }
+        SettingsView(
+          database: database,
+          actions: settingsActions,
+          onDismiss: onDismiss
         )
       }
     )

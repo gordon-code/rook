@@ -86,3 +86,17 @@ targets:
           - CFBundleURLName: com.rookmail.Rook.oauth
             CFBundleURLSchemes:
               - "$(GOOGLE_IOS_REDIRECT_SCHEME)"
+    scheme:
+      testTargets:
+        - RookUITests
+  RookUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: Rook
+    settings:
+      base:
+        TEST_TARGET_NAME: Rook

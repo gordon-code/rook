@@ -1,5 +1,6 @@
 import MailCore
 import MailSync
+import MailUI
 import UIKit
 import UserNotifications
 
@@ -75,6 +76,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
       await relayClient.handleForegroundPushHint(accountHash: accountHash)
       completionHandler(accountHash == nil ? .noData : .newData)
     }
+  }
+
+  func applicationWillTerminate(_ application: UIApplication) {
+    AttachmentPreviewCoordinator.sweepTemporaryAttachments()
   }
 
   nonisolated func userNotificationCenter(
