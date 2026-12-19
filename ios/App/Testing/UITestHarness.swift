@@ -404,7 +404,7 @@
   // MARK: - Hermetic Mock URLProtocol
 
   public final class UITestMockURLProtocol: URLProtocol, @unchecked Sendable {
-    private nonisolated(unsafe) static let lock = NSLock()
+    private static let lock = NSLock()
     private nonisolated(unsafe) static var messagesByThread: [String: [Message]] = [:]
 
     public static func registerMessages(_ messages: [Message]) {

@@ -180,6 +180,11 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   }
 
   public var body: some View {
+    alertsAndSheetsApplied
+  }
+
+  @ViewBuilder
+  private var splitViewContent: some View {
     NavigationSplitView(preferredCompactColumn: $preferredColumn) {
       sidebarContent
         .navigationTitle("Rook")
@@ -191,156 +196,171 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
           listToolbarContent
         }
     } detail: {
-      if let selectedThread {
-        detailContent(
-          selectedThread,
-          selectedFolder.folderFlags,
-          appSettings,
-          { threadRowID, op in
-            performSingleThreadMutation(threadRowID: threadRowID, op: op)
-          },
-          { composeContext in
-            activeComposeContext = composeContext
-          }
-        )
-        .id(selectedThread.id)
-      } else {
-        ContentUnavailableView(
-          "Select a Message",
-          systemImage: "envelope",
-          description: Text("Choose a conversation to read.")
-        )
+      detailColumnContent
+    }
+  }
+
+  @ViewBuilder
+  private var detailColumnContent: some View {
+    if let selectedThread {
+      detailContent(
+        selectedThread,
+        selectedFolder.folderFlags,
+        appSettings,
+        { threadRowID, op in
+          performSingleThreadMutation(threadRowID: threadRowID, op: op)
+        },
+        { composeContext in
+          activeComposeContext = composeContext
+        }
+      )
+      .id(selectedThread.id)
+    } else {
+      ContentUnavailableView(
+        "Select a Message",
+        systemImage: "envelope",
+        description: Text("Choose a conversation to read.")
+      )
+    }
+  }
+
+  @ViewBuilder
+  private var lifecycleApplied: some View {
+    splitViewContent
+      .onChange(of: selectedThread) { _, newThread in
+        preferredColumn = newThread == nil ? .content : .detail
       }
-    }
-    .onChange(of: selectedThread) { _, newThread in
-      preferredColumn = newThread == nil ? .content : .detail
-    }
-    .searchable(text: $searchQuery, prompt: "Search mail")
-    .onAppear {
-      appSettings = AppSettings.load()
-      startAccountsObservation()
-      restartThreadsObservation()
-      restartDraftsObservation()
-    }
-    .onDisappear {
-      accountsObservation?.cancel()
-      threadsObservation?.cancel()
-      draftsObservation?.cancel()
-      searchTask?.cancel()
-    }
-    .onChange(of: selectedAccountId) { _, _ in
-      selectedThread = nil
-      preferredColumn = .content
-      selectionStore.clear()
-      restartThreadsObservation()
-      restartDraftsObservation()
-      if isSearchActive {
-        triggerSearch(query: trimmedSearchQuery)
+      .searchable(text: $searchQuery, prompt: "Search mail")
+      .onAppear {
+        appSettings = AppSettings.load()
+        startAccountsObservation()
+        restartThreadsObservation()
+        restartDraftsObservation()
       }
-    }
-    .onChange(of: selectedFolder) { _, _ in
-      selectedThread = nil
-      preferredColumn = .content
-      selectionStore.clear()
-      restartThreadsObservation()
-    }
-    .onChange(of: appSettings.sortOrder) { _, newOrder in
-      var updated = AppSettings.load()
-      updated.sortOrder = newOrder
-      updated.save()
-      restartThreadsObservation()
-    }
-    .onChange(of: searchQuery) { oldValue, newValue in
-      let wasActive = !oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-      let isNowActive = !trimmed.isEmpty
-      if wasActive != isNowActive {
-        selectionStore.clear()
-      }
-      if trimmed.isEmpty {
+      .onDisappear {
+        accountsObservation?.cancel()
+        threadsObservation?.cancel()
+        draftsObservation?.cancel()
         searchTask?.cancel()
-        searchResults = []
-        isSearchingRemote = false
-      } else {
-        triggerSearch(query: trimmed)
       }
-    }
-    .onChange(of: includeArchiveAndTrash) { _, _ in
-      if isSearchActive {
+      .onChange(of: selectedAccountId) { _, _ in
+        selectedThread = nil
+        preferredColumn = .content
         selectionStore.clear()
-        triggerSearch(query: trimmedSearchQuery)
-      }
-    }
-    .sheet(item: $activeComposeContext) { composeContext in
-      composeSheet(composeContext) {
-        activeComposeContext = nil
-      }
-    }
-    .sheet(
-      isPresented: $showSettingsSheet,
-      onDismiss: {
-        appSettings = AppSettings.load()
-      }
-    ) {
-      settingsSheet {
-        showSettingsSheet = false
-        appSettings = AppSettings.load()
-      }
-    }
-    .confirmationDialog(
-      "Add Account",
-      isPresented: $showAddAccountSheet,
-      titleVisibility: .visible
-    ) {
-      Button("Google (Gmail / Workspace)") {
-        Task { await addAccount(provider: .gmail) }
-      }
-      Button("Microsoft (Outlook.com)") {
-        Task { await addAccount(provider: .graph) }
-      }
-      Button("Cancel", role: .cancel) {}
-    }
-    .alert(
-      "Google Workspace Admin Approval Required",
-      isPresented: $isAdminPolicyAlertPresented
-    ) {
-      Button("OK", role: .cancel) {}
-    } message: {
-      Text(
-        "Your Google Workspace administrator blocked access (`admin_policy_enforced`). Allowlist both Rook iOS and Rook Push Relay OAuth Client IDs in Google Workspace Admin Console → Security → API Controls → App Access Control."
-      )
-    }
-    .alert(
-      "Error",
-      isPresented: Binding(
-        get: { errorAlertMessage != nil },
-        set: { if !$0 { errorAlertMessage = nil } }
-      )
-    ) {
-      Button("OK", role: .cancel) { errorAlertMessage = nil }
-    } message: {
-      Text(errorAlertMessage ?? "")
-    }
-    .alert(
-      "Cancel Queued Send?",
-      isPresented: Binding(
-        get: { queuedDraftPendingCancel != nil },
-        set: { if !$0 { queuedDraftPendingCancel = nil } }
-      ),
-      presenting: queuedDraftPendingCancel
-    ) { draft in
-      Button("Edit Draft", role: .destructive) {
-        queuedDraftPendingCancel = nil
-        Task {
-          await cancelQueuedSendAndEdit(draft)
+        restartThreadsObservation()
+        restartDraftsObservation()
+        if isSearchActive {
+          triggerSearch(query: trimmedSearchQuery)
         }
       }
-      Button("Keep Queued", role: .cancel) {
-        queuedDraftPendingCancel = nil
+      .onChange(of: selectedFolder) { _, _ in
+        selectedThread = nil
+        preferredColumn = .content
+        selectionStore.clear()
+        restartThreadsObservation()
       }
-    } message: { _ in
-      Text("This message is queued to send. Editing it will cancel the queued send.")
-    }
+      .onChange(of: appSettings.sortOrder) { _, newOrder in
+        var updated = AppSettings.load()
+        updated.sortOrder = newOrder
+        updated.save()
+        restartThreadsObservation()
+      }
+      .onChange(of: searchQuery) { oldValue, newValue in
+        let wasActive = !oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isNowActive = !trimmed.isEmpty
+        if wasActive != isNowActive {
+          selectionStore.clear()
+        }
+        if trimmed.isEmpty {
+          searchTask?.cancel()
+          searchResults = []
+          isSearchingRemote = false
+        } else {
+          triggerSearch(query: trimmed)
+        }
+      }
+      .onChange(of: includeArchiveAndTrash) { _, _ in
+        if isSearchActive {
+          selectionStore.clear()
+          triggerSearch(query: trimmedSearchQuery)
+        }
+      }
+  }
+
+  @ViewBuilder
+  private var alertsAndSheetsApplied: some View {
+    lifecycleApplied
+      .sheet(item: $activeComposeContext) { composeContext in
+        composeSheet(composeContext) {
+          activeComposeContext = nil
+        }
+      }
+      .sheet(
+        isPresented: $showSettingsSheet,
+        onDismiss: {
+          appSettings = AppSettings.load()
+        }
+      ) {
+        settingsSheet {
+          showSettingsSheet = false
+          appSettings = AppSettings.load()
+        }
+      }
+      .confirmationDialog(
+        "Add Account",
+        isPresented: $showAddAccountSheet,
+        titleVisibility: .visible
+      ) {
+        Button("Google (Gmail / Workspace)") {
+          Task { await addAccount(provider: .gmail) }
+        }
+        Button("Microsoft (Outlook.com)") {
+          Task { await addAccount(provider: .graph) }
+        }
+        Button("Cancel", role: .cancel) {}
+      }
+      .alert(
+        "Google Workspace Admin Approval Required",
+        isPresented: $isAdminPolicyAlertPresented
+      ) {
+        Button("OK", role: .cancel) {}
+      } message: {
+        Text(
+          "Your Google Workspace administrator blocked access (`admin_policy_enforced`). Allowlist both Rook iOS and Rook Push Relay OAuth Client IDs in Google Workspace Admin Console → Security → API Controls → App Access Control."
+        )
+      }
+      .alert(
+        "Error",
+        isPresented: Binding(
+          get: { errorAlertMessage != nil },
+          set: { if !$0 { errorAlertMessage = nil } }
+        )
+      ) {
+        Button("OK", role: .cancel) { errorAlertMessage = nil }
+      } message: {
+        Text(errorAlertMessage ?? "")
+      }
+      .alert(
+        "Cancel Queued Send?",
+        isPresented: Binding(
+          get: { queuedDraftPendingCancel != nil },
+          set: { if !$0 { queuedDraftPendingCancel = nil } }
+        ),
+        presenting: queuedDraftPendingCancel
+      ) { draft in
+        Button("Edit Draft", role: .destructive) {
+          queuedDraftPendingCancel = nil
+          Task {
+            await cancelQueuedSendAndEdit(draft)
+          }
+        }
+        Button("Keep Queued", role: .cancel) {
+          queuedDraftPendingCancel = nil
+        }
+      } message: { _ in
+        Text("This message is queued to send. Editing it will cancel the queued send.")
+      }
   }
 
   // MARK: - Sidebar

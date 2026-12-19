@@ -615,7 +615,7 @@ private final class AppRuntime: ObservableObject {
 
     foregroundTimerTask?.cancel()
     foregroundTimerTask = Task { [weak self] in
-      guard let self else { return }
+      guard self != nil else { return }
       if AppSettings.load().pushBadgesEnabled {
         try? await relayClient.fetchAccountStatuses()
       }
