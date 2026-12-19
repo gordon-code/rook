@@ -1794,29 +1794,7 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     const stubA = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(devA.deviceId));
     const stubB = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(devB.deviceId));
 
-    // Seed devA (expired APNs token -> due for uninstall teardown)
-    await runInDurableObject(stubA, async (instance: UserRelayDO) => {
-      instance.setDeviceIdForTest(devA.deviceId);
-      instance.setApnsClientForTest({
-        sendBadgePush() {
-          return Promise.resolve({ status: "invalid_token", reason: "Unregistered" });
-        },
-      });
-      instance.seedAccountForTest({
-        accountId: "acc-gm-a",
-        provider: "gmail",
-        providerSubject: "sub-shared-un",
-        lookupKey,
-        encRefreshToken: encA.ciphertext,
-        keyVersion: encA.keyVersion,
-        unreadCount: 1,
-        status: "active",
-      });
-      await instance.setApnsToken("a".repeat(64), clearedAt, devA.deviceId);
-      await instance.syncRoutesToD1();
-    });
-
-    // Seed devB (active APNs token -> NOT due for teardown)
+    // Seed devB FIRST (active APNs token -> already active in D1 before devA expires)
     await runInDurableObject(stubB, async (instance: UserRelayDO) => {
       instance.setDeviceIdForTest(devB.deviceId);
       instance.setApnsClientForTest({
@@ -1835,6 +1813,28 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
         status: "active",
       });
       await instance.setApnsToken("b".repeat(64), nowSec, devB.deviceId);
+      await instance.syncRoutesToD1();
+    });
+
+    // Seed devA (expired APNs token -> due for uninstall teardown while devB is active)
+    await runInDurableObject(stubA, async (instance: UserRelayDO) => {
+      instance.setDeviceIdForTest(devA.deviceId);
+      instance.setApnsClientForTest({
+        sendBadgePush() {
+          return Promise.resolve({ status: "invalid_token", reason: "Unregistered" });
+        },
+      });
+      instance.seedAccountForTest({
+        accountId: "acc-gm-a",
+        provider: "gmail",
+        providerSubject: "sub-shared-un",
+        lookupKey,
+        encRefreshToken: encA.ciphertext,
+        keyVersion: encA.keyVersion,
+        unreadCount: 1,
+        status: "active",
+      });
+      await instance.setApnsToken("a".repeat(64), clearedAt, devA.deviceId);
       await instance.syncRoutesToD1();
     });
 
