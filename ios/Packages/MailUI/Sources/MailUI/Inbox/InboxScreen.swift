@@ -1,0 +1,1038 @@
+import GRDB
+import MailCore
+import MailStore
+import MailSync
+import SwiftUI
+
+public typealias AutoAdvanceCallback =
+  @MainActor (_ threadID: ThreadRowID, _ op: MutationOp) -> Void
+
+public enum InboxFolder: String, CaseIterable, Identifiable, Sendable {
+  case inbox
+  case archive
+  case trash
+  case drafts
+  case sent
+
+  public var id: String { rawValue }
+
+  public var title: String {
+    switch self {
+    case .inbox: return "Inbox"
+    case .archive: return "Archive"
+    case .trash: return "Trash"
+    case .drafts: return "Drafts"
+    case .sent: return "Sent"
+    }
+  }
+
+  public var systemImage: String {
+    switch self {
+    case .inbox: return "tray"
+    case .archive: return "archivebox"
+    case .trash: return "trash"
+    case .drafts: return "doc.text"
+    case .sent: return "paperplane"
+    }
+  }
+
+  public var folderFlags: FolderFlags {
+    switch self {
+    case .inbox: return .inbox
+    case .archive: return .archive
+    case .trash: return .trash
+    case .drafts: return .draft
+    case .sent: return .sent
+    }
+  }
+}
+
+public struct InboxActions: Sendable {
+  public let onAddAccount: @Sendable (MailProviderKind) async throws -> Void
+  public let onReauthAccount: @Sendable (Account) async throws -> Void
+  public let onReauthPushBadges: @Sendable (Account) async throws -> Void
+  public let onSearchRemote:
+    @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary]
+  public let onSyncNow: @Sendable () async -> Void
+  public let onRemoveAccount: @Sendable (Account) async throws -> Void
+
+  public init(
+    onAddAccount: @escaping @Sendable (MailProviderKind) async throws -> Void,
+    onReauthAccount: @escaping @Sendable (Account) async throws -> Void,
+    onReauthPushBadges: @escaping @Sendable (Account) async throws -> Void,
+    onSearchRemote:
+      @escaping @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary],
+    onSyncNow: @escaping @Sendable () async -> Void,
+    onRemoveAccount: @escaping @Sendable (Account) async throws -> Void
+  ) {
+    self.onAddAccount = onAddAccount
+    self.onReauthAccount = onReauthAccount
+    self.onReauthPushBadges = onReauthPushBadges
+    self.onSearchRemote = onSearchRemote
+    self.onSyncNow = onSyncNow
+    self.onRemoveAccount = onRemoveAccount
+  }
+}
+
+public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsSheetView: View>: View {
+  private let database: MailDatabase
+  private let syncEngine: SyncEngine
+  private let outboxProcessor: OutboxProcessor
+  @Bindable private var selectionStore: SelectionStore
+  private let actions: InboxActions
+  private let detailContent: (ThreadSummary, @escaping AutoAdvanceCallback) -> DetailView
+  private let composeSheet: (Draft?, @escaping () -> Void) -> ComposeSheetView
+  private let settingsSheet: (@escaping () -> Void) -> SettingsSheetView
+
+  @State private var accounts: [Account] = []
+  @State private var threads: [ThreadSummary] = []
+  @State private var drafts: [Draft] = []
+  @State private var selectedAccountId: UUID?
+  @State private var selectedFolder: InboxFolder = .inbox
+  @State private var selectedThread: ThreadSummary?
+  @State private var appSettings: AppSettings = AppSettings.load()
+
+  @State private var searchQuery: String = ""
+  @State private var includeArchiveAndTrash: Bool = true
+  @State private var searchResults: [ThreadSummary] = []
+  @State private var isSearchingRemote: Bool = false
+  @State private var searchTask: Task<Void, Never>?
+
+  @State private var showAddAccountSheet: Bool = false
+  @State private var showComposeSheet: Bool = false
+  @State private var draftToEdit: Draft?
+  @State private var showSettingsSheet: Bool = false
+  @State private var queuedDraftPendingCancel: Draft?
+  @State private var errorAlertMessage: String?
+  @State private var isAdminPolicyAlertPresented: Bool = false
+
+  @State private var accountsObservation: AnyDatabaseCancellable?
+  @State private var threadsObservation: AnyDatabaseCancellable?
+  @State private var draftsObservation: AnyDatabaseCancellable?
+
+  public init(
+    database: MailDatabase,
+    syncEngine: SyncEngine,
+    outboxProcessor: OutboxProcessor,
+    selectionStore: SelectionStore,
+    actions: InboxActions,
+    @ViewBuilder detailContent:
+      @escaping (ThreadSummary, @escaping AutoAdvanceCallback) -> DetailView,
+    @ViewBuilder composeSheet: @escaping (Draft?, @escaping () -> Void) -> ComposeSheetView,
+    @ViewBuilder settingsSheet: @escaping (@escaping () -> Void) -> SettingsSheetView
+  ) {
+    self.database = database
+    self.syncEngine = syncEngine
+    self.outboxProcessor = outboxProcessor
+    self.selectionStore = selectionStore
+    self.actions = actions
+    self.detailContent = detailContent
+    self.composeSheet = composeSheet
+    self.settingsSheet = settingsSheet
+  }
+
+  private var trimmedSearchQuery: String {
+    searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private var isSearchActive: Bool {
+    !trimmedSearchQuery.isEmpty
+  }
+
+  private var displayedThreads: [ThreadSummary] {
+    isSearchActive ? searchResults : threads
+  }
+
+  private var showBatchMoveToInbox: Bool {
+    selectedFolder == .archive || selectedFolder == .trash || isSearchActive
+  }
+
+  private var navigationTitle: String {
+    if let accountId = selectedAccountId,
+      let account = accounts.first(where: { $0.id == accountId })
+    {
+      return "\(selectedFolder.title) · \(account.email)"
+    }
+    return selectedFolder == .inbox ? "Unified Inbox" : selectedFolder.title
+  }
+
+  public var body: some View {
+    NavigationSplitView {
+      sidebarContent
+        .navigationTitle("Rook")
+    } content: {
+      listColumnContent
+        .navigationTitle(navigationTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          listToolbarContent
+        }
+    } detail: {
+      if let selectedThread {
+        detailContent(selectedThread) { threadRowID, op in
+          performSingleThreadMutation(threadRowID: threadRowID, op: op)
+        }
+      } else {
+        ContentUnavailableView(
+          "Select a Message",
+          systemImage: "envelope",
+          description: Text("Choose a conversation to read.")
+        )
+      }
+    }
+    .searchable(text: $searchQuery, prompt: "Search mail")
+    .onAppear {
+      appSettings = AppSettings.load()
+      startAccountsObservation()
+      restartThreadsObservation()
+      restartDraftsObservation()
+    }
+    .onDisappear {
+      accountsObservation?.cancel()
+      threadsObservation?.cancel()
+      draftsObservation?.cancel()
+      searchTask?.cancel()
+    }
+    .onChange(of: selectedAccountId) { _, _ in
+      selectionStore.clear()
+      restartThreadsObservation()
+      restartDraftsObservation()
+      if isSearchActive {
+        triggerSearch(query: trimmedSearchQuery)
+      }
+    }
+    .onChange(of: selectedFolder) { _, _ in
+      selectionStore.clear()
+      restartThreadsObservation()
+    }
+    .onChange(of: appSettings.sortOrder) { _, newOrder in
+      var updated = AppSettings.load()
+      updated.sortOrder = newOrder
+      updated.save()
+      restartThreadsObservation()
+    }
+    .onChange(of: searchQuery) { oldValue, newValue in
+      let wasActive = !oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+      let isNowActive = !trimmed.isEmpty
+      if wasActive != isNowActive {
+        selectionStore.clear()
+      }
+      if trimmed.isEmpty {
+        searchTask?.cancel()
+        searchResults = []
+        isSearchingRemote = false
+      } else {
+        triggerSearch(query: trimmed)
+      }
+    }
+    .onChange(of: includeArchiveAndTrash) { _, _ in
+      if isSearchActive {
+        selectionStore.clear()
+        triggerSearch(query: trimmedSearchQuery)
+      }
+    }
+    .sheet(
+      isPresented: $showComposeSheet,
+      onDismiss: {
+        draftToEdit = nil
+      }
+    ) {
+      composeSheet(draftToEdit) {
+        draftToEdit = nil
+        showComposeSheet = false
+      }
+    }
+    .sheet(
+      isPresented: $showSettingsSheet,
+      onDismiss: {
+        appSettings = AppSettings.load()
+      }
+    ) {
+      settingsSheet {
+        showSettingsSheet = false
+        appSettings = AppSettings.load()
+      }
+    }
+    .confirmationDialog(
+      "Add Account",
+      isPresented: $showAddAccountSheet,
+      titleVisibility: .visible
+    ) {
+      Button("Google (Gmail / Workspace)") {
+        Task { await addAccount(provider: .gmail) }
+      }
+      Button("Microsoft (Outlook.com)") {
+        Task { await addAccount(provider: .graph) }
+      }
+      Button("Cancel", role: .cancel) {}
+    }
+    .alert(
+      "Google Workspace Admin Approval Required",
+      isPresented: $isAdminPolicyAlertPresented
+    ) {
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text(
+        "Your Google Workspace administrator blocked access (`admin_policy_enforced`). Allowlist both Rook iOS and Rook Push Relay OAuth Client IDs in Google Workspace Admin Console → Security → API Controls → App Access Control."
+      )
+    }
+    .alert(
+      "Error",
+      isPresented: Binding(
+        get: { errorAlertMessage != nil },
+        set: { if !$0 { errorAlertMessage = nil } }
+      )
+    ) {
+      Button("OK", role: .cancel) { errorAlertMessage = nil }
+    } message: {
+      Text(errorAlertMessage ?? "")
+    }
+    .alert(
+      "Cancel Queued Send?",
+      isPresented: Binding(
+        get: { queuedDraftPendingCancel != nil },
+        set: { if !$0 { queuedDraftPendingCancel = nil } }
+      ),
+      presenting: queuedDraftPendingCancel
+    ) { draft in
+      Button("Edit Draft", role: .destructive) {
+        queuedDraftPendingCancel = nil
+        Task {
+          await cancelQueuedSendAndEdit(draft)
+        }
+      }
+      Button("Keep Queued", role: .cancel) {
+        queuedDraftPendingCancel = nil
+      }
+    } message: { _ in
+      Text("This message is queued to send. Editing it will cancel the queued send.")
+    }
+  }
+
+  // MARK: - Sidebar
+
+  private var sidebarContent: some View {
+    List {
+      Section("Folders") {
+        ForEach(InboxFolder.allCases) { folder in
+          Button {
+            selectedFolder = folder
+          } label: {
+            Label(folder.title, systemImage: folder.systemImage)
+              .fontWeight(selectedFolder == folder ? .semibold : .regular)
+          }
+          .accessibilityIdentifier("folder-\(folder.rawValue)")
+        }
+      }
+
+      Section("Accounts") {
+        Button {
+          selectedAccountId = nil
+        } label: {
+          HStack {
+            Label("All Accounts", systemImage: "tray.2")
+            Spacer()
+            if selectedAccountId == nil {
+              Image(systemName: "checkmark")
+                .foregroundStyle(.tint)
+            }
+          }
+        }
+
+        ForEach(accounts) { account in
+          Button {
+            selectedAccountId = account.id
+          } label: {
+            HStack {
+              VStack(alignment: .leading, spacing: 2) {
+                Text(account.email)
+                  .lineLimit(1)
+                if account.inboxUnreadCount > 0 {
+                  Text("\(account.inboxUnreadCount) unread")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+              }
+              Spacer()
+              if selectedAccountId == account.id {
+                Image(systemName: "checkmark")
+                  .foregroundStyle(.tint)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // MARK: - List Column
+
+  @ViewBuilder
+  private var listColumnContent: some View {
+    if accounts.isEmpty {
+      ContentUnavailableView {
+        Label("Welcome to Rook", systemImage: "envelope.fill")
+      } description: {
+        Text(
+          "Connect a Gmail, Google Workspace, or Outlook.com account to start syncing your mail."
+        )
+      } actions: {
+        Button("Add Account") {
+          showAddAccountSheet = true
+        }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("add-account-button")
+      }
+    } else {
+      VStack(spacing: 0) {
+        reauthBanners
+
+        if isSearchActive {
+          searchOptionsBar
+        }
+
+        if selectedFolder == .drafts && !isSearchActive {
+          draftsListView
+        } else {
+          MessageListViewRepresentable(
+            threads: displayedThreads,
+            selectedIDs: selectionStore.selectedIDs,
+            swipeConfig: appSettings.swipeConfig,
+            autoAdvanceDirection: appSettings.autoAdvanceDirection,
+            currentFolder: selectedFolder.folderFlags,
+            showFolderBadges: isSearchActive || selectedFolder != .inbox,
+            onSelectThread: { thread in
+              selectedThread = thread
+            },
+            onToggleSelection: { rowID in
+              selectionStore.toggle(rowID)
+            },
+            onSwipeAction: { result in
+              handleSwipeResult(result)
+            },
+            onRefresh: {
+              await actions.onSyncNow()
+            }
+          )
+        }
+
+        if !selectionStore.selectedIDs.isEmpty {
+          batchActionToolbar
+        }
+      }
+    }
+  }
+
+  // MARK: - Re-auth Banners
+
+  @ViewBuilder
+  private var reauthBanners: some View {
+    let iosReauthAccounts = accounts.filter { $0.authState == .needsReauth }
+    let pushReauthAccounts = accounts.filter {
+      $0.authState == .active && $0.pushAuthState == .needsReauth
+    }
+
+    ForEach(iosReauthAccounts) { account in
+      HStack(spacing: 8) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .foregroundStyle(.orange)
+        Text("Sign-in expired for \(account.email)")
+          .font(.footnote)
+          .lineLimit(2)
+        Spacer()
+        Button("Re-auth") {
+          Task {
+            await runAuthAction {
+              try await actions.onReauthAccount(account)
+            }
+          }
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+      .background(Color.orange.opacity(0.12))
+    }
+
+    ForEach(pushReauthAccounts) { account in
+      HStack(spacing: 8) {
+        Image(systemName: "bell.slash.fill")
+          .foregroundStyle(.yellow)
+        Text("Push Badges paused for \(account.email) — Re-authorize")
+          .font(.footnote)
+          .lineLimit(2)
+        Spacer()
+        Button("Re-authorize") {
+          Task {
+            await runAuthAction {
+              try await actions.onReauthPushBadges(account)
+            }
+          }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+      .background(Color.yellow.opacity(0.12))
+    }
+  }
+
+  private var searchOptionsBar: some View {
+    HStack {
+      Toggle("Include Archive & Trash", isOn: $includeArchiveAndTrash)
+        .toggleStyle(.button)
+        .controlSize(.small)
+        .accessibilityIdentifier("search-include-archive-trash-toggle")
+      Spacer()
+      if isSearchingRemote {
+        ProgressView()
+          .controlSize(.small)
+      }
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 6)
+    .background(Color(uiColor: .secondarySystemBackground))
+  }
+
+  // MARK: - Drafts List
+
+  private var draftsListView: some View {
+    List(drafts) { draft in
+      Button {
+        if draft.sendState == .queuedToSend {
+          queuedDraftPendingCancel = draft
+        } else if draft.sendState != .sending {
+          draftToEdit = draft
+          showComposeSheet = true
+        }
+      } label: {
+        HStack {
+          VStack(alignment: .leading, spacing: 4) {
+            Text(draft.to.isEmpty ? "(No Recipients)" : draft.to.joined(separator: ", "))
+              .font(.headline)
+              .lineLimit(1)
+            Text(draft.subject.isEmpty ? "(No Subject)" : draft.subject)
+              .font(.subheadline)
+              .lineLimit(1)
+          }
+          Spacer()
+          draftStateBadge(for: draft.sendState)
+        }
+      }
+      .buttonStyle(.plain)
+      .disabled(draft.sendState == .sending)
+      .accessibilityIdentifier("draft-row-\(draft.localDraftId.uuidString)")
+    }
+    .listStyle(.plain)
+    .overlay {
+      if drafts.isEmpty {
+        ContentUnavailableView(
+          "No Drafts",
+          systemImage: "doc.text",
+          description: Text("Drafts you compose or save will appear here.")
+        )
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func draftStateBadge(for state: DraftSendState) -> some View {
+    switch state {
+    case .editing:
+      Text("Draft")
+        .font(.caption2)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.secondary.opacity(0.15), in: Capsule())
+    case .queuedToSend:
+      Text("Queued")
+        .font(.caption2)
+        .foregroundStyle(.orange)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.orange.opacity(0.15), in: Capsule())
+    case .sending:
+      HStack(spacing: 4) {
+        ProgressView()
+          .controlSize(.mini)
+        Text("Sending")
+          .font(.caption2)
+      }
+      .foregroundStyle(.blue)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 2)
+      .background(Color.blue.opacity(0.15), in: Capsule())
+    case .failed:
+      Text("Failed")
+        .font(.caption2)
+        .foregroundStyle(.red)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.red.opacity(0.15), in: Capsule())
+    }
+  }
+
+  // MARK: - Batch Toolbar
+
+  private var batchActionToolbar: some View {
+    let selectedThreads = displayedThreads.filter { selectionStore.selectedIDs.contains($0.id) }
+    let hasUnread = selectedThreads.contains { $0.unreadCount > 0 }
+
+    return HStack(spacing: 16) {
+      Button {
+        performBatchMutation(op: hasUnread ? .markRead : .markUnread)
+      } label: {
+        Label(
+          hasUnread ? "Read" : "Unread",
+          systemImage: hasUnread ? "envelope.open" : "envelope.badge"
+        )
+        .labelStyle(.iconOnly)
+      }
+      .accessibilityIdentifier("batch-toggle-read-button")
+
+      if showBatchMoveToInbox {
+        Button {
+          performBatchMutation(op: .moveToInbox)
+        } label: {
+          Label("Move to Inbox", systemImage: "tray.and.arrow.down")
+            .labelStyle(.iconOnly)
+        }
+        .accessibilityIdentifier("batch-move-to-inbox-button")
+      }
+
+      if selectedFolder != .archive {
+        Button {
+          performBatchMutation(op: .archive)
+        } label: {
+          Label("Archive", systemImage: "archivebox")
+            .labelStyle(.iconOnly)
+        }
+        .accessibilityIdentifier("batch-archive-button")
+      }
+
+      Button(role: .destructive) {
+        performBatchMutation(op: .delete)
+      } label: {
+        Label("Delete", systemImage: "trash")
+          .labelStyle(.iconOnly)
+      }
+      .accessibilityIdentifier("batch-delete-button")
+
+      Spacer()
+
+      Text("\(selectionStore.selectedIDs.count) selected")
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+
+      Button("Clear") {
+        selectionStore.clear()
+      }
+      .font(.footnote)
+      .accessibilityIdentifier("batch-clear-selection-button")
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 10)
+    .background(.bar)
+    .overlay(alignment: .top) {
+      Divider()
+    }
+  }
+
+  // MARK: - Toolbar
+
+  @ToolbarContentBuilder
+  private var listToolbarContent: some ToolbarContent {
+    ToolbarItem(placement: .topBarLeading) {
+      Menu {
+        Picker("Folder", selection: $selectedFolder) {
+          ForEach(InboxFolder.allCases) { folder in
+            Label(folder.title, systemImage: folder.systemImage).tag(folder)
+          }
+        }
+        if !accounts.isEmpty {
+          Divider()
+          Button("All Accounts") { selectedAccountId = nil }
+          ForEach(accounts) { account in
+            Button(account.email) { selectedAccountId = account.id }
+          }
+        }
+      } label: {
+        Image(systemName: selectedFolder.systemImage)
+      }
+      .accessibilityIdentifier("folder-switcher-menu")
+    }
+
+    ToolbarItemGroup(placement: .topBarTrailing) {
+      Menu {
+        Picker("Sort Order", selection: $appSettings.sortOrder) {
+          Text("Newest First").tag(SortOrder.newest)
+          Text("Oldest First").tag(SortOrder.oldest)
+          Text("Unread First").tag(SortOrder.unreadFirst)
+          Text("Sender").tag(SortOrder.sender)
+        }
+      } label: {
+        Image(systemName: "arrow.up.arrow.down")
+      }
+      .accessibilityIdentifier("sort-order-menu")
+
+      Button {
+        draftToEdit = nil
+        showComposeSheet = true
+      } label: {
+        Image(systemName: "square.and.pencil")
+      }
+      .disabled(accounts.isEmpty)
+      .accessibilityIdentifier("compose-button")
+
+      Button {
+        showSettingsSheet = true
+      } label: {
+        Image(systemName: "gearshape")
+      }
+      .accessibilityIdentifier("settings-button")
+    }
+  }
+
+  // MARK: - GRDB Observations
+
+  private func startAccountsObservation() {
+    let observation = ValueObservation.tracking { db in
+      try MailDatabase.fetchAccounts(in: db)
+    }
+    accountsObservation = observation.start(
+      in: database.writer,
+      onError: { _ in },
+      onChange: { updated in
+        accounts = updated
+        let activeIDs = Set(updated.map(\.id))
+        if let currentAccountId = selectedAccountId, !activeIDs.contains(currentAccountId) {
+          selectedAccountId = nil
+        }
+        if let currentThread = selectedThread, !activeIDs.contains(currentThread.accountId) {
+          selectedThread = nil
+        }
+      }
+    )
+  }
+
+  private func restartThreadsObservation() {
+    threadsObservation?.cancel()
+    guard selectedFolder != .drafts else {
+      threads = []
+      return
+    }
+    let accountId = selectedAccountId
+    let folder = selectedFolder.folderFlags
+    let sortOrder = appSettings.sortOrder
+
+    let observation = ValueObservation.tracking { db in
+      try MailDatabase.fetchThreads(
+        accountId: accountId,
+        folder: folder,
+        sortOrder: sortOrder,
+        limit: 200,
+        in: db
+      )
+    }
+    threadsObservation = observation.start(
+      in: database.writer,
+      onError: { _ in },
+      onChange: { updated in
+        threads = updated
+        if !isSearchActive {
+          selectionStore.pruneMissing(from: Set(updated.map(\.id)))
+        }
+      }
+    )
+  }
+
+  private func restartDraftsObservation() {
+    draftsObservation?.cancel()
+    let accountId = selectedAccountId
+    let observation = ValueObservation.tracking { db -> [Draft] in
+      if let accountId {
+        return try MailDatabase.fetchDrafts(accountId: accountId, in: db)
+      }
+      let allAccounts = try MailDatabase.fetchAccounts(in: db)
+      var collected: [Draft] = []
+      for account in allAccounts {
+        collected.append(contentsOf: try MailDatabase.fetchDrafts(accountId: account.id, in: db))
+      }
+      return collected.sorted { $0.updatedAt > $1.updatedAt }
+    }
+    draftsObservation = observation.start(
+      in: database.writer,
+      onError: { _ in },
+      onChange: { updated in
+        drafts = updated
+      }
+    )
+  }
+
+  // MARK: - Hybrid Search
+
+  private func triggerSearch(query: String) {
+    searchTask?.cancel()
+    let accountId = selectedAccountId
+    let includeArchiveTrash = includeArchiveAndTrash
+
+    searchTask = Task {
+      try? await Task.sleep(for: .milliseconds(300))
+      guard !Task.isCancelled else { return }
+
+      let localHits =
+        (try? await database.writer.read { db in
+          try SearchStore.searchThreads(
+            accountId: accountId,
+            query: query,
+            includeArchiveAndTrash: includeArchiveTrash,
+            limit: 50,
+            in: db
+          )
+        }) ?? []
+
+      guard !Task.isCancelled else { return }
+
+      searchResults = localHits
+      selectionStore.pruneMissing(from: Set(localHits.map(\.id)))
+      isSearchingRemote = true
+
+      let remoteHits = await actions.onSearchRemote(query, includeArchiveTrash)
+      guard !Task.isCancelled else { return }
+
+      isSearchingRemote = false
+      let filteredRemote =
+        accountId == nil ? remoteHits : remoteHits.filter { $0.accountId == accountId }
+      let merged = mergeSearchResults(local: localHits, remote: filteredRemote)
+      searchResults = merged
+      selectionStore.pruneMissing(from: Set(merged.map(\.id)))
+    }
+  }
+
+  // MARK: - Mutations & Auto-Advance
+
+  private func handleSwipeResult(_ result: ThreadListSwipeResult) {
+    switch result {
+    case .toggleRead(let rowID, let markRead):
+      enqueueMutation(
+        accountId: rowID.accountId,
+        threadIDs: [rowID.threadId],
+        op: markRead ? .markRead : .markUnread
+      )
+
+    case .archive(let rowID, let nextTarget):
+      enqueueMutation(accountId: rowID.accountId, threadIDs: [rowID.threadId], op: .archive)
+      advanceSelectionIfNeeded(removed: [rowID], nextTarget: nextTarget)
+
+    case .delete(let rowID, let nextTarget):
+      enqueueMutation(accountId: rowID.accountId, threadIDs: [rowID.threadId], op: .delete)
+      advanceSelectionIfNeeded(removed: [rowID], nextTarget: nextTarget)
+
+    case .moveToInbox(let rowID, let nextTarget):
+      enqueueMutation(accountId: rowID.accountId, threadIDs: [rowID.threadId], op: .moveToInbox)
+      advanceSelectionIfNeeded(removed: [rowID], nextTarget: nextTarget)
+    }
+  }
+
+  private func performSingleThreadMutation(threadRowID: ThreadRowID, op: MutationOp) {
+    let isRemoval = op == .archive || op == .delete || op == .moveToInbox
+    let nextTarget: ThreadRowID? =
+      isRemoval
+      ? resolveAutoAdvanceTarget(
+        currentIDs: displayedThreads.map(\.id),
+        removing: [threadRowID],
+        direction: appSettings.autoAdvanceDirection
+      )
+      : selectedThread?.id
+
+    enqueueMutation(accountId: threadRowID.accountId, threadIDs: [threadRowID.threadId], op: op)
+    if isRemoval {
+      advanceSelectionIfNeeded(removed: [threadRowID], nextTarget: nextTarget)
+    }
+  }
+
+  private func performBatchMutation(op: MutationOp) {
+    let selected = selectionStore.selectedIDs
+    guard !selected.isEmpty else { return }
+
+    let isRemoval = op == .archive || op == .delete || op == .moveToInbox
+    let nextTarget: ThreadRowID? =
+      isRemoval
+      ? resolveAutoAdvanceTarget(
+        currentIDs: displayedThreads.map(\.id),
+        removing: selected,
+        direction: appSettings.autoAdvanceDirection
+      )
+      : selectedThread?.id
+
+    let grouped = Dictionary(grouping: selected, by: \.accountId)
+    for (accountId, rowIDs) in grouped {
+      enqueueMutation(accountId: accountId, threadIDs: rowIDs.map(\.threadId), op: op)
+    }
+
+    selectionStore.clear()
+    if isRemoval {
+      advanceSelectionIfNeeded(removed: selected, nextTarget: nextTarget)
+    }
+  }
+
+  private func advanceSelectionIfNeeded(removed: Set<ThreadRowID>, nextTarget: ThreadRowID?) {
+    guard let current = selectedThread, removed.contains(current.id) else { return }
+    if let nextTarget {
+      selectedThread = displayedThreads.first(where: { $0.id == nextTarget })
+    } else {
+      selectedThread = nil
+    }
+  }
+
+  private func enqueueMutation(accountId: UUID, threadIDs: [String], op: MutationOp) {
+    let rowIDs = Set(threadIDs.map { ThreadRowID(accountId: accountId, threadId: $0) })
+    if isSearchActive {
+      searchResults = applyOptimisticMutation(
+        to: searchResults,
+        threadRowIDs: rowIDs,
+        op: op,
+        includeArchiveAndTrash: includeArchiveAndTrash
+      )
+      selectionStore.pruneMissing(from: Set(searchResults.map(\.id)))
+    }
+
+    let activeQuery = isSearchActive ? trimmedSearchQuery : nil
+    let searchAccountId = selectedAccountId
+    let includeArchiveTrash = includeArchiveAndTrash
+
+    Task {
+      try? await outboxProcessor.enqueueThreadMutation(
+        accountId: accountId,
+        threadIds: threadIDs,
+        op: op
+      )
+      if let activeQuery, activeQuery == trimmedSearchQuery {
+        let freshLocal =
+          (try? await database.writer.read { db in
+            try SearchStore.searchThreads(
+              accountId: searchAccountId,
+              query: activeQuery,
+              includeArchiveAndTrash: includeArchiveTrash,
+              limit: 50,
+              in: db
+            )
+          }) ?? []
+        guard activeQuery == trimmedSearchQuery else { return }
+        let refreshed = mergeSearchResults(local: freshLocal, remote: searchResults)
+        searchResults = refreshed
+        selectionStore.pruneMissing(from: Set(refreshed.map(\.id)))
+      }
+    }
+  }
+
+  private func cancelQueuedSendAndEdit(_ draft: Draft) async {
+    do {
+      let cancelled = try await syncEngine.cancelQueuedSend(
+        accountId: draft.accountId,
+        localDraftId: draft.localDraftId
+      )
+      guard cancelled else {
+        errorAlertMessage = "This message is already sending and cannot be edited."
+        return
+      }
+      let refreshedDraft =
+        try await database.writer.read { db in
+          try MailDatabase.fetchDraft(localDraftId: draft.localDraftId, in: db)
+        } ?? draft
+      draftToEdit = refreshedDraft
+      showComposeSheet = true
+    } catch {
+      errorAlertMessage = error.localizedDescription
+    }
+  }
+
+  private func addAccount(provider: MailProviderKind) async {
+    await runAuthAction {
+      try await actions.onAddAccount(provider)
+    }
+  }
+
+  private func runAuthAction(_ operation: () async throws -> Void) async {
+    do {
+      try await operation()
+    } catch MailError.cancelled {
+      // User dismissed ASWebAuthenticationSession
+    } catch MailError.adminPolicyEnforced {
+      isAdminPolicyAlertPresented = true
+    } catch {
+      errorAlertMessage = error.localizedDescription
+    }
+  }
+}
+
+// MARK: - Default Placeholder Slots (bound by Task 10)
+
+extension InboxScreen
+where DetailView == AnyView, ComposeSheetView == AnyView, SettingsSheetView == AnyView {
+  public init(
+    database: MailDatabase,
+    syncEngine: SyncEngine,
+    outboxProcessor: OutboxProcessor,
+    selectionStore: SelectionStore,
+    actions: InboxActions
+  ) {
+    self.init(
+      database: database,
+      syncEngine: syncEngine,
+      outboxProcessor: outboxProcessor,
+      selectionStore: selectionStore,
+      actions: actions,
+      detailContent: { thread, onAction in
+        AnyView(
+          VStack(spacing: 12) {
+            Text(thread.subject)
+              .font(.title3.bold())
+            Text(thread.snippet)
+              .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+              Button("Archive") { onAction(thread.id, .archive) }
+              Button("Delete", role: .destructive) { onAction(thread.id, .delete) }
+            }
+          }
+          .padding()
+        )
+      },
+      composeSheet: { _, onDismiss in
+        AnyView(
+          NavigationStack {
+            ContentUnavailableView(
+              "Compose",
+              systemImage: "square.and.pencil",
+              description: Text("Compose view placeholder.")
+            )
+            .toolbar {
+              ToolbarItem(placement: .cancellationAction) {
+                Button("Close", action: onDismiss)
+              }
+            }
+          }
+        )
+      },
+      settingsSheet: { onDismiss in
+        AnyView(
+          NavigationStack {
+            ContentUnavailableView(
+              "Settings",
+              systemImage: "gearshape",
+              description: Text("Settings view placeholder.")
+            )
+            .toolbar {
+              ToolbarItem(placement: .cancellationAction) {
+                Button("Done", action: onDismiss)
+              }
+            }
+          }
+        )
+      }
+    )
+  }
+}

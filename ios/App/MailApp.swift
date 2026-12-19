@@ -3,6 +3,7 @@ import MailCore
 import MailProviders
 import MailStore
 import MailSync
+import MailUI
 import SwiftUI
 import UIKit
 import UserNotifications
@@ -11,14 +12,18 @@ import UserNotifications
 private final class AppRuntime: ObservableObject {
   let database: MailDatabase
   let keychainStore: KeychainStore
+  let selectionStore = SelectionStore()
+
   private(set) var bodyDiskStore: BodyDiskStore?
   private(set) var tokenManager: TokenManager?
+  private(set) var pkceAuthSession: PKCEAuthSession?
+  private(set) var providers: [MailProviderKind: any MailProvider] = [:]
   private(set) var outboxProcessor: OutboxProcessor?
   private(set) var syncEngine: SyncEngine?
   private(set) var deviceSigner: DeviceSigner?
   private(set) var relayClient: RelayClient?
 
-  private var isProtectedDataReady = false
+  @Published private(set) var isProtectedDataReady = false
   private var isSceneActive = false
   private weak var appDelegate: AppDelegate?
   private var protectedDataObserver: NSObjectProtocol?
@@ -87,6 +92,7 @@ private final class AppRuntime: ObservableObject {
       keychainStore: keychainStore,
       configuration: clientConfig
     )
+    let pkceAuthSession = PKCEAuthSession(configuration: clientConfig)
     let providers: [MailProviderKind: any MailProvider] = [
       .gmail: GmailProvider(tokenManager: tokenManager),
       .graph: GraphProvider(tokenManager: tokenManager),
@@ -115,6 +121,8 @@ private final class AppRuntime: ObservableObject {
 
     self.bodyDiskStore = bodyDiskStore
     self.tokenManager = tokenManager
+    self.pkceAuthSession = pkceAuthSession
+    self.providers = providers
     self.outboxProcessor = outboxProcessor
     self.syncEngine = syncEngine
     self.deviceSigner = deviceSigner
@@ -130,6 +138,150 @@ private final class AppRuntime: ObservableObject {
     if isSceneActive {
       startForegroundSyncLoop()
     }
+  }
+
+  func makeInboxActions() -> InboxActions {
+    let database = self.database
+    let pkceAuthSession = self.pkceAuthSession
+    let tokenManager = self.tokenManager
+    let outboxProcessor = self.outboxProcessor
+    let syncEngine = self.syncEngine
+    let relayClient = self.relayClient
+    let bodyDiskStore = self.bodyDiskStore
+    let providers = self.providers
+
+    return InboxActions(
+      onAddAccount: { providerKind in
+        guard let pkceAuthSession, let tokenManager, let syncEngine else { return }
+        let result = try await pkceAuthSession.signIn(
+          provider: providerKind,
+          intent: .addAccount
+        )
+        let existingAccounts = try await database.fetchAccounts()
+        let existing = existingAccounts.first {
+          $0.provider == providerKind && $0.providerSubject == result.claims.subject
+        }
+        let account = Account(
+          id: existing?.id ?? UUID(),
+          provider: providerKind,
+          providerSubject: result.claims.subject,
+          email: result.claims.email,
+          displayName: result.claims.name ?? result.claims.email,
+          authState: .active,
+          pushAuthState: existing?.pushAuthState ?? .disabled,
+          inboxUnreadCount: existing?.inboxUnreadCount ?? 0,
+          createdAt: existing?.createdAt ?? Date()
+        )
+        try await tokenManager.storeTokens(result.tokenBundle, for: account)
+        try await database.upsertAccount(account)
+
+        if AppSettings.load().pushBadgesEnabled, let relayClient {
+          _ = try? await relayClient.ensureDeviceRegistered()
+          if let handoff = try? await pkceAuthSession.requestWorkerMetadataConsent(
+            provider: providerKind,
+            loginHint: account.email
+          ) {
+            try? await relayClient.enablePushBadges(
+              account: account,
+              metadataAuthCode: handoff.authCode,
+              codeVerifier: handoff.codeVerifier,
+              redirectURI: handoff.redirectURI
+            )
+          }
+        }
+
+        try? await syncEngine.syncAccount(accountId: account.id)
+      },
+      onReauthAccount: { account in
+        guard let pkceAuthSession, let tokenManager, let syncEngine else { return }
+        let result = try await pkceAuthSession.signIn(
+          provider: account.provider,
+          intent: .reauth(loginHint: account.email)
+        )
+        guard result.claims.subject == account.providerSubject else {
+          throw NSError(
+            domain: "MailApp.Reauth",
+            code: 1,
+            userInfo: [
+              NSLocalizedDescriptionKey:
+                "Signed in as \(result.claims.email), which does not match \(account.email). Please sign in with the original account."
+            ]
+          )
+        }
+        try await tokenManager.storeTokens(result.tokenBundle, for: account)
+        try await database.updateAuthState(accountId: account.id, authState: .active)
+        await outboxProcessor?.resumeAfterReauth(accountId: account.id)
+
+        if account.pushAuthState == .needsReauth, let relayClient {
+          do {
+            let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
+              provider: account.provider,
+              loginHint: account.email
+            )
+            try await relayClient.enablePushBadges(
+              account: account,
+              metadataAuthCode: handoff.authCode,
+              codeVerifier: handoff.codeVerifier,
+              redirectURI: handoff.redirectURI
+            )
+          } catch MailError.cancelled {
+            // Optional secondary push re-auth cancelled; proceed to sync mail.
+          } catch {
+            try? await syncEngine.syncAccount(accountId: account.id)
+            throw error
+          }
+        }
+
+        try? await syncEngine.syncAccount(accountId: account.id)
+      },
+      onReauthPushBadges: { account in
+        guard let pkceAuthSession, let relayClient else { return }
+        let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
+          provider: account.provider,
+          loginHint: account.email
+        )
+        try await relayClient.enablePushBadges(
+          account: account,
+          metadataAuthCode: handoff.authCode,
+          codeVerifier: handoff.codeVerifier,
+          redirectURI: handoff.redirectURI
+        )
+      },
+      onSearchRemote: { query, includeArchiveAndTrash in
+        let accounts = (try? await database.fetchAccounts()) ?? []
+        let activeAccounts = accounts.filter { $0.authState == .active }
+        return await withTaskGroup(of: [ThreadSummary].self) { group in
+          for account in activeAccounts {
+            guard let provider = providers[account.provider] else { continue }
+            group.addTask {
+              (try? await provider.searchMessages(
+                account: account,
+                query: query,
+                includeArchiveAndTrash: includeArchiveAndTrash
+              ).threads) ?? []
+            }
+          }
+          var allHits: [ThreadSummary] = []
+          for await hits in group {
+            allHits.append(contentsOf: hits)
+          }
+          return allHits
+        }
+      },
+      onSyncNow: {
+        await syncEngine?.syncAllAccounts()
+      },
+      onRemoveAccount: { account in
+        if account.pushAuthState != .disabled, let relayClient {
+          try? await relayClient.disablePushBadges(accountId: account.id)
+        }
+        if let tokenManager {
+          try? await tokenManager.revokeAndClear(account: account)
+        }
+        try await database.deleteAccountAndData(accountId: account.id)
+        try? bodyDiskStore?.purgeAccount(accountId: account.id)
+      }
+    )
   }
 
   private func startBadgeObservation() {
@@ -200,11 +352,22 @@ struct MailApp: App {
 
   var body: some Scene {
     WindowGroup {
-      ContentUnavailableView(
-        "Rook",
-        systemImage: "envelope.fill",
-        description: Text("Email client scaffold ready.")
-      )
+      Group {
+        if runtime.isProtectedDataReady,
+          let syncEngine = runtime.syncEngine,
+          let outboxProcessor = runtime.outboxProcessor
+        {
+          InboxScreen(
+            database: runtime.database,
+            syncEngine: syncEngine,
+            outboxProcessor: outboxProcessor,
+            selectionStore: runtime.selectionStore,
+            actions: runtime.makeInboxActions()
+          )
+        } else {
+          ProgressView("Unlocking Mail...")
+        }
+      }
       .onAppear {
         runtime.attach(appDelegate: appDelegate)
       }

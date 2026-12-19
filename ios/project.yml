@@ -36,6 +36,10 @@ packages:
     path: Packages/MailProviders
   MailSync:
     path: Packages/MailSync
+  MailRenderer:
+    path: Packages/MailRenderer
+  MailUI:
+    path: Packages/MailUI
 targets:
   Rook:
     type: application
@@ -48,6 +52,8 @@ targets:
       - package: MailStore
       - package: MailProviders
       - package: MailSync
+      - package: MailRenderer
+      - package: MailUI
     entitlements:
       path: App/Entitlements/Rook.entitlements
       properties:
