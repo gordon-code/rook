@@ -1,0 +1,38 @@
+name: iOS CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    paths:
+      - "ios/**"
+      - "scripts/test-ios.sh"
+      - ".swift-format"
+      - ".github/workflows/ios-ci.yml"
+  pull_request:
+    paths:
+      - "ios/**"
+      - "scripts/test-ios.sh"
+      - ".swift-format"
+      - ".github/workflows/ios-ci.yml"
+
+jobs:
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 16.3+
+        run: |
+          SELECTED="$(ls -d /Applications/Xcode_16.[3-9]*.app /Applications/Xcode_1[7-9]*.app /Applications/Xcode_2*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$SELECTED" ]]; then
+            sudo xcode-select -s "$SELECTED/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Lint Swift formatting
+        run: swift format lint --strict --recursive ios/
+      - name: Build and test iOS
+        run: ./scripts/test-ios.sh

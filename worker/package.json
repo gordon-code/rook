@@ -1,0 +1,27 @@
+{
+  "name": "rook-relay-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint --no-error-on-unmatched-pattern src test",
+    "test": "vitest run --passWithNoTests",
+    "dev": "wrangler dev --env dev"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "~0.21.3",
+    "@cloudflare/workers-types": "5.20261201.1",
+    "@eslint/js": "~9.39.0",
+    "eslint": "~9.39.0",
+    "typescript": "~5.8.3",
+    "typescript-eslint": "~8.65.0",
+    "vitest": "~4.1.0",
+    "wrangler": "~4.150.0"
+  },
+  "dependencies": {
+    "@abraham/reflection": "^0.14.0",
+    "@peculiar/x509": "^3.1.0",
+    "cborg": "7.0.0"
+  }
+}

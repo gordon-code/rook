@@ -1,0 +1,50 @@
+# Pre-commit configuration for rook
+# Formatters run at priority 0; read-only validators run at priority 10.
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "swift-format"
+name = "Format Swift files"
+entry = "swift format format --in-place --recursive ios/"
+language = "system"
+files = "\\.swift$"
+pass_filenames = false
+priority = 0
+
+[[repos.hooks]]
+id = "swift-format-lint"
+name = "Lint Swift files"
+entry = "swift format lint --strict --recursive ios/"
+language = "system"
+files = "\\.swift$"
+pass_filenames = false
+priority = 10
+
+[[repos.hooks]]
+id = "worker-typecheck"
+name = "Worker TypeScript typecheck"
+entry = "npm --prefix worker run typecheck"
+language = "system"
+files = "^worker/"
+pass_filenames = false
+priority = 10
+
+[[repos.hooks]]
+id = "worker-lint"
+name = "Worker ESLint"
+entry = "npm --prefix worker run lint"
+language = "system"
+files = "^worker/"
+pass_filenames = false
+priority = 10
+
+[[repos.hooks]]
+id = "block-secrets"
+name = "Block private keys, .p8 files, and OAuth client secrets"
+entry = "bash -c 'for f in \"$@\"; do base=\"$(basename \"$f\")\"; case \"$base\" in .env.example) ;; *.p8|*.pem|*.key|.dev.vars|.env|.env.*) echo \"Blocked secret file: $f\" >&2; exit 1;; esac; if grep -E -n \"(BEGIN (EC |RSA )?PRIVATE KEY|GOOGLE_WORKER_CLIENT_SECRET=|MICROSOFT_WORKER_CLIENT_SECRET=|TOKEN_ENCRYPTION_KEY_V[0-9]+=|WEBHOOK_LOOKUP_HMAC_KEY=)\" \"$f\" 2>/dev/null; then echo \"Potential secret detected in $f\" >&2; exit 1; fi; done' _"
+language = "system"
+types = ["text"]
+exclude = "^prek\\.toml$"
+priority = 10

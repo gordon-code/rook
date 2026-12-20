@@ -1,0 +1,707 @@
+import GRDB
+import MailCore
+import MailProviders
+import MailRenderer
+import MailStore
+import MailSync
+import MailUI
+import SwiftUI
+import UIKit
+import UserNotifications
+
+@MainActor
+private final class AppRuntime: ObservableObject {
+  private(set) var database: MailDatabase?
+  let keychainStore: KeychainStore
+  let selectionStore = SelectionStore()
+
+  private(set) var bodyDiskStore: BodyDiskStore?
+  private(set) var tokenManager: TokenManager?
+  private(set) var pkceAuthSession: PKCEAuthSession?
+  private(set) var providers: [MailProviderKind: any MailProvider] = [:]
+  private(set) var outboxProcessor: OutboxProcessor?
+  private(set) var syncEngine: SyncEngine?
+  private(set) var deviceSigner: DeviceSigner?
+  private(set) var relayClient: RelayClient?
+
+  @Published private(set) var isProtectedDataReady = false
+  @Published private(set) var startupError: String?
+  private var isSceneActive = false
+  private weak var appDelegate: AppDelegate?
+  private var protectedDataObserver: NSObjectProtocol?
+  private var willTerminateObserver: NSObjectProtocol?
+  private var badgeObservationCancellable: AnyDatabaseCancellable?
+  private var foregroundTimerTask: Task<Void, Never>?
+  private var customBodiesDir: URL?
+
+  init() {
+    // Unconditionally sweep orphaned temp attachment previews on every launch (SEC-03/SEC-05).
+    AttachmentPreviewCoordinator.sweepTemporaryAttachments()
+    willTerminateObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.willTerminateNotification,
+      object: nil,
+      queue: .main
+    ) { _ in
+      MainActor.assumeIsolated {
+        AttachmentPreviewCoordinator.sweepTemporaryAttachments()
+      }
+    }
+
+    #if DEBUG
+      if UITestHarness.isActive {
+        self.keychainStore = KeychainStore(backing: UITestKeychainBacking())
+        UITestHarness.resetAppSettings()
+        let dirs = UITestHarness.prepareCleanDirectories()
+        self.customBodiesDir = dirs.bodiesDir
+        do {
+          self.database = try MailDatabase.openProductionPool(at: dirs.dbDir)
+        } catch {
+          self.startupError = error.localizedDescription
+          return
+        }
+        completeProtectedDataSetup()
+        startBadgeObservation()
+        return
+      }
+    #endif
+
+    let keychainStore = KeychainStore()
+    self.keychainStore = keychainStore
+
+    guard
+      let appSupport = FileManager.default.urls(
+        for: .applicationSupportDirectory,
+        in: .userDomainMask
+      ).first
+    else {
+      self.startupError = "Application Support directory unavailable."
+      return
+    }
+    let dbDir = appSupport.appendingPathComponent("RookDatabase", isDirectory: true)
+    do {
+      self.database = try MailDatabase.openProductionPool(at: dbDir)
+    } catch {
+      self.startupError = error.localizedDescription
+      return
+    }
+
+    if UIApplication.shared.isProtectedDataAvailable {
+      completeProtectedDataSetup()
+    } else {
+      protectedDataObserver = NotificationCenter.default.addObserver(
+        forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          guard let self, UIApplication.shared.isProtectedDataAvailable else { return }
+          self.completeProtectedDataSetup()
+          if let observer = self.protectedDataObserver {
+            NotificationCenter.default.removeObserver(observer)
+            self.protectedDataObserver = nil
+          }
+        }
+      }
+    }
+
+    startBadgeObservation()
+  }
+
+  func attach(appDelegate: AppDelegate) {
+    self.appDelegate = appDelegate
+    if let relayClient {
+      appDelegate.relayClient = relayClient
+    }
+  }
+
+  private func completeProtectedDataSetup() {
+    guard !isProtectedDataReady, let database else { return }
+    #if DEBUG
+      let isUITesting = UITestHarness.isActive
+    #else
+      let isUITesting = false
+    #endif
+
+    if !isUITesting {
+      guard UIApplication.shared.isProtectedDataAvailable else { return }
+      _ = try? keychainStore.cleanupOrphansIfReinstalled(
+        keyApplicationTags: [DeviceSigner.keyApplicationTag],
+        isProtectedDataAvailable: true
+      )
+    }
+
+    let bodyDiskStore: BodyDiskStore
+    do {
+      bodyDiskStore = try BodyDiskStore(rootURL: customBodiesDir)
+    } catch {
+      self.startupError = error.localizedDescription
+      return
+    }
+    let oauthConfig = try? OAuthConfig.fromMainBundle()
+    let clientConfig = OAuthClientConfiguration(
+      googleIOSClientID: oauthConfig?.googleIOSClientID ?? "",
+      googleIOSRedirectScheme: oauthConfig?.googleIOSRedirectScheme ?? "",
+      googleWorkerClientID: oauthConfig?.googleWorkerClientID ?? "",
+      microsoftIOSClientID: oauthConfig?.microsoftIOSClientID ?? "",
+      microsoftWorkerClientID: oauthConfig?.microsoftWorkerClientID ?? "",
+      workerHost: oauthConfig?.workerHost ?? "dev-relay.example.com"
+    )
+
+    let session: URLSession
+    #if DEBUG
+      if isUITesting {
+        session = UITestHarness.makeMockURLSession()
+      } else {
+        session = URLSession(
+          configuration: .ephemeral,
+          delegate: RedirectBlockingSessionDelegate(),
+          delegateQueue: nil
+        )
+      }
+    #else
+      session = URLSession(
+        configuration: .ephemeral,
+        delegate: RedirectBlockingSessionDelegate(),
+        delegateQueue: nil
+      )
+    #endif
+
+    let tokenManager = TokenManager(
+      keychainStore: keychainStore,
+      configuration: clientConfig,
+      urlSession: session
+    )
+    let pkceAuthSession = PKCEAuthSession(configuration: clientConfig)
+    let providers: [MailProviderKind: any MailProvider] = [
+      .gmail: GmailProvider(tokenManager: tokenManager, urlSession: session),
+      .graph: GraphProvider(tokenManager: tokenManager, urlSession: session),
+    ]
+
+    let outboxProcessor = OutboxProcessor(
+      database: database,
+      bodyDiskStore: bodyDiskStore,
+      providers: providers
+    )
+    let syncEngine = SyncEngine(
+      database: database,
+      bodyDiskStore: bodyDiskStore,
+      providers: providers,
+      outboxProcessor: outboxProcessor,
+      tokenManager: tokenManager
+    )
+    let deviceSigner = DeviceSigner()
+    let relayURL = oauthConfig?.workerBaseURL ?? URL(string: "https://dev-relay.example.com")!
+    let relayClient = RelayClient(
+      baseURL: relayURL,
+      deviceSigner: deviceSigner,
+      database: database,
+      syncEngine: syncEngine,
+      urlSession: session
+    )
+
+    self.bodyDiskStore = bodyDiskStore
+    self.tokenManager = tokenManager
+    self.pkceAuthSession = pkceAuthSession
+    self.providers = providers
+    self.outboxProcessor = outboxProcessor
+    self.syncEngine = syncEngine
+    self.deviceSigner = deviceSigner
+    self.relayClient = relayClient
+
+    appDelegate?.relayClient = relayClient
+
+    #if DEBUG
+      if isUITesting {
+        Task {
+          try? await UITestHarness.seedFixtures(
+            database: database,
+            bodyDiskStore: bodyDiskStore,
+            tokenManager: tokenManager
+          )
+          await syncEngine.start()
+          self.isProtectedDataReady = true
+        }
+        return
+      }
+    #endif
+
+    self.isProtectedDataReady = true
+
+    Task {
+      await syncEngine.start()
+    }
+
+    if isSceneActive {
+      startForegroundSyncLoop()
+    }
+  }
+
+  // MARK: - Actions
+
+  func makeInboxActions(database: MailDatabase) -> InboxActions {
+    let pkceAuthSession = self.pkceAuthSession
+    let tokenManager = self.tokenManager
+    let outboxProcessor = self.outboxProcessor
+    let syncEngine = self.syncEngine
+    let relayClient = self.relayClient
+    let bodyDiskStore = self.bodyDiskStore
+    let providers = self.providers
+
+    let debugTrigger: (@Sendable () async -> Void)?
+    #if DEBUG
+      if UITestHarness.isActive {
+        debugTrigger = {
+          await UITestHarness.triggerBackgroundSync(database: database)
+        }
+      } else {
+        debugTrigger = nil
+      }
+    #else
+      debugTrigger = nil
+    #endif
+
+    return InboxActions(
+      onAddAccount: { providerKind in
+        try await Self.performAddAccount(
+          providerKind: providerKind,
+          database: database,
+          pkceAuthSession: pkceAuthSession,
+          tokenManager: tokenManager,
+          syncEngine: syncEngine,
+          relayClient: relayClient
+        )
+      },
+      onReauthAccount: { account in
+        guard let pkceAuthSession, let tokenManager, let syncEngine else { return }
+        let result = try await pkceAuthSession.signIn(
+          provider: account.provider,
+          intent: .reauth(loginHint: account.email)
+        )
+        guard result.claims.subject == account.providerSubject else {
+          throw NSError(
+            domain: "MailApp.Reauth",
+            code: 1,
+            userInfo: [
+              NSLocalizedDescriptionKey:
+                "Signed in as \(result.claims.email), which does not match \(account.email). Please sign in with the original account."
+            ]
+          )
+        }
+        try await tokenManager.storeTokens(result.tokenBundle, for: account)
+        try await database.updateAuthState(accountId: account.id, authState: .active)
+        await outboxProcessor?.resumeAfterReauth(accountId: account.id)
+
+        if account.pushAuthState == .needsReauth, let relayClient {
+          do {
+            let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
+              provider: account.provider,
+              loginHint: account.email
+            )
+            try await relayClient.enablePushBadges(
+              account: account,
+              metadataAuthCode: handoff.authCode,
+              codeVerifier: handoff.codeVerifier,
+              redirectURI: handoff.redirectURI
+            )
+          } catch MailError.cancelled {
+            // Optional secondary push re-auth cancelled; proceed to sync mail.
+          } catch {
+            try? await syncEngine.syncAccount(accountId: account.id)
+            throw error
+          }
+        }
+
+        try? await syncEngine.syncAccount(accountId: account.id)
+      },
+      onReauthPushBadges: { account in
+        try await Self.enrollPushBadges(
+          for: account,
+          pkceAuthSession: pkceAuthSession,
+          relayClient: relayClient
+        )
+      },
+      onSearchRemote: { query, includeArchiveAndTrash in
+        let accounts = (try? await database.fetchAccounts()) ?? []
+        let activeAccounts = accounts.filter { $0.authState == .active }
+        return await withTaskGroup(of: [ThreadSummary].self) { group in
+          for account in activeAccounts {
+            guard let provider = providers[account.provider] else { continue }
+            group.addTask {
+              do {
+                let page = try await provider.searchMessages(
+                  account: account,
+                  query: query,
+                  includeArchiveAndTrash: includeArchiveAndTrash
+                )
+                if account.provider == .gmail {
+                  try? await syncEngine?.persistRemoteSearchMessages(
+                    page.messages,
+                    accountId: account.id
+                  )
+                }
+                return page.threads
+              } catch {
+                return []
+              }
+            }
+          }
+          var allHits: [ThreadSummary] = []
+          for await hits in group {
+            allHits.append(contentsOf: hits)
+          }
+          return allHits
+        }
+      },
+      onSyncNow: {
+        await syncEngine?.syncAllAccounts()
+      },
+      onRemoveAccount: { account in
+        try await Self.performRemoveAccount(
+          account: account,
+          database: database,
+          syncEngine: syncEngine,
+          outboxProcessor: outboxProcessor,
+          tokenManager: tokenManager,
+          relayClient: relayClient,
+          bodyDiskStore: bodyDiskStore
+        )
+      },
+      onDownloadAttachment: { attachment in
+        let account = try await database.writer.read { db in
+          try MailDatabase.fetchAccount(id: attachment.accountId, in: db)
+        }
+        guard let account, let provider = providers[account.provider] else {
+          throw MailError.networkUnavailable
+        }
+        return try await provider.downloadAttachment(
+          account: account,
+          messageId: attachment.messageId,
+          attachmentId: attachment.id
+        )
+      },
+      onDebugTriggerSync: debugTrigger
+    )
+  }
+
+  func makeSettingsActions(database: MailDatabase) -> SettingsActions {
+    let pkceAuthSession = self.pkceAuthSession
+    let tokenManager = self.tokenManager
+    let outboxProcessor = self.outboxProcessor
+    let syncEngine = self.syncEngine
+    let relayClient = self.relayClient
+    let bodyDiskStore = self.bodyDiskStore
+
+    return SettingsActions(
+      onAddAccount: { providerKind in
+        try await Self.performAddAccount(
+          providerKind: providerKind,
+          database: database,
+          pkceAuthSession: pkceAuthSession,
+          tokenManager: tokenManager,
+          syncEngine: syncEngine,
+          relayClient: relayClient
+        )
+      },
+      onRemoveAccount: { account in
+        try await Self.performRemoveAccount(
+          account: account,
+          database: database,
+          syncEngine: syncEngine,
+          outboxProcessor: outboxProcessor,
+          tokenManager: tokenManager,
+          relayClient: relayClient,
+          bodyDiskStore: bodyDiskStore
+        )
+      },
+      onTogglePushBadges: { enable, accounts in
+        guard let pkceAuthSession, let relayClient else { return }
+
+        if enable {
+          _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.badge])
+          await MainActor.run {
+            UIApplication.shared.registerForRemoteNotifications()
+          }
+          _ = try await relayClient.ensureDeviceRegistered()
+
+          var enrolledThisPass: [Account] = []
+          do {
+            for account in accounts {
+              try await Self.enrollPushBadges(
+                for: account,
+                pkceAuthSession: pkceAuthSession,
+                relayClient: relayClient
+              )
+              enrolledThisPass.append(account)
+            }
+            var settings = AppSettings.load()
+            settings.pushBadgesEnabled = true
+            settings.save()
+            try? await relayClient.flushPendingAPNsTokenIfNeeded()
+          } catch {
+            // Atomic rollback on partial cancel/failure so mixed-account badge overwrites never occur.
+            var settings = AppSettings.load()
+            settings.pushBadgesEnabled = false
+            settings.save()
+            for enrolled in enrolledThisPass {
+              try? await relayClient.disablePushBadges(accountId: enrolled.id)
+            }
+            throw error
+          }
+        } else {
+          for account in accounts where account.pushAuthState != .disabled {
+            try await relayClient.disablePushBadges(accountId: account.id)
+          }
+          var settings = AppSettings.load()
+          settings.pushBadgesEnabled = false
+          settings.save()
+        }
+      },
+      onFinishPushBadgeSetup: { account in
+        try await Self.enrollPushBadges(
+          for: account,
+          pkceAuthSession: pkceAuthSession,
+          relayClient: relayClient
+        )
+        try? await relayClient?.flushPendingAPNsTokenIfNeeded()
+      }
+    )
+  }
+
+  private static func performAddAccount(
+    providerKind: MailProviderKind,
+    database: MailDatabase,
+    pkceAuthSession: PKCEAuthSession?,
+    tokenManager: TokenManager?,
+    syncEngine: SyncEngine?,
+    relayClient: RelayClient?
+  ) async throws {
+    guard let pkceAuthSession, let tokenManager, let syncEngine else { return }
+    let result = try await pkceAuthSession.signIn(
+      provider: providerKind,
+      intent: .addAccount
+    )
+    let existingAccounts = try await database.fetchAccounts()
+    let existing = existingAccounts.first {
+      $0.provider == providerKind && $0.providerSubject == result.claims.subject
+    }
+    let account = Account(
+      id: existing?.id ?? UUID(),
+      provider: providerKind,
+      providerSubject: result.claims.subject,
+      email: result.claims.email,
+      displayName: result.claims.name ?? result.claims.email,
+      authState: .active,
+      pushAuthState: existing?.pushAuthState ?? .disabled,
+      inboxUnreadCount: existing?.inboxUnreadCount ?? 0,
+      createdAt: existing?.createdAt ?? Date()
+    )
+    try await tokenManager.storeTokens(result.tokenBundle, for: account)
+    try await database.upsertAccount(account)
+
+    if AppSettings.load().pushBadgesEnabled, let relayClient {
+      do {
+        _ = try await relayClient.ensureDeviceRegistered()
+        try await enrollPushBadges(
+          for: account,
+          pkceAuthSession: pkceAuthSession,
+          relayClient: relayClient
+        )
+      } catch {
+        // Leave pushAuthState = .disabled so Settings surfaces the persistent Finish Push Badge Setup banner.
+        try? await database.updatePushAuthState(accountId: account.id, pushAuthState: .disabled)
+      }
+    }
+
+    try? await syncEngine.syncAccount(accountId: account.id)
+  }
+
+  private static func enrollPushBadges(
+    for account: Account,
+    pkceAuthSession: PKCEAuthSession?,
+    relayClient: RelayClient?
+  ) async throws {
+    guard let pkceAuthSession, let relayClient else { return }
+    _ = try await relayClient.ensureDeviceRegistered()
+    let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
+      provider: account.provider,
+      loginHint: account.email
+    )
+    try await relayClient.enablePushBadges(
+      account: account,
+      metadataAuthCode: handoff.authCode,
+      codeVerifier: handoff.codeVerifier,
+      redirectURI: handoff.redirectURI
+    )
+  }
+
+  private static func performRemoveAccount(
+    account: Account,
+    database: MailDatabase,
+    syncEngine: SyncEngine?,
+    outboxProcessor: OutboxProcessor?,
+    tokenManager: TokenManager?,
+    relayClient: RelayClient?,
+    bodyDiskStore: BodyDiskStore?
+  ) async throws {
+    await syncEngine?.cancelAllWork(for: account.id)
+    await outboxProcessor?.cancelAllWork(for: account.id)
+    if account.pushAuthState != .disabled, let relayClient {
+      try? await relayClient.disablePushBadges(accountId: account.id)
+    }
+    if let tokenManager {
+      try? await tokenManager.revokeAndClear(account: account)
+    }
+    try await database.deleteAccountAndData(accountId: account.id)
+    try? bodyDiskStore?.purgeAccount(accountId: account.id)
+    await MainActor.run {
+      AttachmentPreviewCoordinator.sweepTemporaryAttachments()
+    }
+    await WKWebViewPool.shared.clearAll()
+  }
+
+  // MARK: - Badge & Scene Lifecycle
+
+  private func startBadgeObservation() {
+    guard let database else { return }
+    let observation = ValueObservation.tracking { db -> Int in
+      try Int.fetchOne(
+        db,
+        sql: "SELECT COALESCE(SUM(inboxUnreadCount), 0) FROM accounts"
+      ) ?? 0
+    }
+    badgeObservationCancellable = observation.start(
+      in: database.writer,
+      onError: { _ in },
+      onChange: { totalUnread in
+        Task {
+          try? await UNUserNotificationCenter.current().setBadgeCount(max(0, totalUnread))
+        }
+      }
+    )
+  }
+
+  func handleScenePhaseChange(_ phase: ScenePhase) {
+    switch phase {
+    case .active:
+      isSceneActive = true
+      NotificationCenter.default.post(name: Database.resumeNotification, object: nil)
+      let processor = outboxProcessor
+      Task {
+        await processor?.resumeFromForeground()
+      }
+      startForegroundSyncLoop()
+    case .background:
+      isSceneActive = false
+      stopForegroundSyncLoop()
+      AttachmentPreviewCoordinator.sweepTemporaryAttachments()
+      let processor = outboxProcessor
+      Task { [weak self] in
+        await processor?.quiesceForBackground()
+        guard let self, !self.isSceneActive else { return }
+        NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
+      }
+    case .inactive:
+      break
+    @unknown default:
+      break
+    }
+  }
+
+  private func startForegroundSyncLoop() {
+    guard isProtectedDataReady, let syncEngine, let relayClient else { return }
+    #if DEBUG
+      if UITestHarness.isActive { return }
+    #endif
+
+    foregroundTimerTask?.cancel()
+    foregroundTimerTask = Task { [weak self] in
+      guard self != nil else { return }
+      if AppSettings.load().pushBadgesEnabled {
+        try? await relayClient.fetchAccountStatuses()
+      }
+      await syncEngine.syncAllAccounts()
+
+      while !Task.isCancelled {
+        let intervalSeconds: UInt64 = AppSettings.load().pushBadgesEnabled ? 120 : 60
+        try? await Task.sleep(for: .seconds(intervalSeconds))
+        if Task.isCancelled { break }
+        await syncEngine.syncAllAccounts()
+      }
+    }
+  }
+
+  private func stopForegroundSyncLoop() {
+    foregroundTimerTask?.cancel()
+    foregroundTimerTask = nil
+  }
+}
+
+@main
+struct MailApp: App {
+  @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+  @StateObject private var runtime = AppRuntime()
+  @Environment(\.scenePhase) private var scenePhase
+
+  var body: some Scene {
+    WindowGroup {
+      rootView
+        .onAppear {
+          runtime.attach(appDelegate: appDelegate)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+          runtime.handleScenePhaseChange(newPhase)
+        }
+    }
+  }
+
+  @ViewBuilder
+  private var rootView: some View {
+    #if DEBUG
+      if UITestHarness.isActive {
+        mainContent
+          .preferredColorScheme(.dark)
+      } else {
+        mainContent
+      }
+    #else
+      mainContent
+    #endif
+  }
+
+  @ViewBuilder
+  private var mainContent: some View {
+    if let startupError = runtime.startupError {
+      ContentUnavailableView(
+        "Unable to Start Mail",
+        systemImage: "exclamationmark.triangle",
+        description: Text(startupError)
+      )
+    } else if runtime.isProtectedDataReady,
+      let database = runtime.database,
+      let syncEngine = runtime.syncEngine,
+      let outboxProcessor = runtime.outboxProcessor,
+      let bodyDiskStore = runtime.bodyDiskStore
+    {
+      let sampleFixture: (() -> (filename: String, data: Data)?)? = {
+        #if DEBUG
+          return UITestHarness.isActive ? { UITestHarness.sampleAttachmentFixture() } : nil
+        #else
+          return nil
+        #endif
+      }()
+
+      InboxScreen(
+        database: database,
+        syncEngine: syncEngine,
+        outboxProcessor: outboxProcessor,
+        bodyDiskStore: bodyDiskStore,
+        selectionStore: runtime.selectionStore,
+        actions: runtime.makeInboxActions(database: database),
+        settingsActions: runtime.makeSettingsActions(database: database),
+        onAttachSampleFixture: sampleFixture
+      )
+    } else {
+      ProgressView("Unlocking Mail...")
+    }
+  }
+}
