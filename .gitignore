@@ -1,0 +1,26 @@
+# Xcode & SwiftPM
+ios/Rook.xcodeproj
+ios/Rook.xcworkspace/
+DerivedData/
+.build/
+ios/.build/
+xcuserdata/
+*.xcuserstate
+*.xcconfig.local
+
+# Secrets & local environment
+*.p8
+.dev.vars
+.env*
+!.env.example
+
+# Worker / Node
+node_modules/
+.wrangler/
+worker/dist/
+coverage/
+*.tsbuildinfo
+
+# OS & Project Memory
+.DS_Store
+hack/

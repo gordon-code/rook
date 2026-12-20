@@ -1,0 +1,102 @@
+name: Rook
+options:
+  bundleIdPrefix: com.rookmail
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+configs:
+  Debug: debug
+  Release: release
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    TARGETED_DEVICE_FAMILY: "1,2"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    GOOGLE_IOS_CLIENT_ID: "PLACEHOLDER_GOOGLE_IOS_CLIENT_ID.apps.googleusercontent.com"
+    GOOGLE_IOS_REDIRECT_SCHEME: "com.googleusercontent.apps.PLACEHOLDER_GOOGLE_IOS_CLIENT_ID"
+    GOOGLE_WORKER_CLIENT_ID: "PLACEHOLDER_GOOGLE_WORKER_CLIENT_ID.apps.googleusercontent.com"
+    MICROSOFT_IOS_CLIENT_ID: "00000000-0000-0000-0000-000000000001"
+    MICROSOFT_WORKER_CLIENT_ID: "00000000-0000-0000-0000-000000000002"
+  configs:
+    Debug:
+      APS_ENVIRONMENT: development
+      APP_ATTEST_ENVIRONMENT: development
+      WORKER_HOST: dev-relay.example.com
+    Release:
+      APS_ENVIRONMENT: production
+      APP_ATTEST_ENVIRONMENT: production
+      WORKER_HOST: relay.example.com
+packages:
+  MailCore:
+    path: Packages/MailCore
+  MailStore:
+    path: Packages/MailStore
+  MailProviders:
+    path: Packages/MailProviders
+  MailSync:
+    path: Packages/MailSync
+  MailRenderer:
+    path: Packages/MailRenderer
+  MailUI:
+    path: Packages/MailUI
+targets:
+  Rook:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: App
+    dependencies:
+      - package: MailCore
+      - package: MailStore
+      - package: MailProviders
+      - package: MailSync
+      - package: MailRenderer
+      - package: MailUI
+    entitlements:
+      path: App/Entitlements/Rook.entitlements
+      properties:
+        aps-environment: "$(APS_ENVIRONMENT)"
+        com.apple.developer.devicecheck.appattest-environment: "$(APP_ATTEST_ENVIRONMENT)"
+        com.apple.developer.associated-domains:
+          - "webcredentials:$(WORKER_HOST)"
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Rook
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        GOOGLE_IOS_CLIENT_ID: "$(GOOGLE_IOS_CLIENT_ID)"
+        GOOGLE_IOS_REDIRECT_SCHEME: "$(GOOGLE_IOS_REDIRECT_SCHEME)"
+        GOOGLE_WORKER_CLIENT_ID: "$(GOOGLE_WORKER_CLIENT_ID)"
+        MICROSOFT_IOS_CLIENT_ID: "$(MICROSOFT_IOS_CLIENT_ID)"
+        MICROSOFT_WORKER_CLIENT_ID: "$(MICROSOFT_WORKER_CLIENT_ID)"
+        WORKER_HOST: "$(WORKER_HOST)"
+        WORKER_BASE_URL: "https://$(WORKER_HOST)"
+        CFBundleURLTypes:
+          - CFBundleURLName: com.rookmail.Rook.oauth
+            CFBundleURLSchemes:
+              - "$(GOOGLE_IOS_REDIRECT_SCHEME)"
+    scheme:
+      testTargets:
+        - RookUITests
+  RookUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: Rook
+    settings:
+      base:
+        TEST_TARGET_NAME: Rook

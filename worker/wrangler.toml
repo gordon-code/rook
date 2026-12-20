@@ -1,0 +1,115 @@
+name = "rook-relay"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserRelayDO", "ApnsAuthDO"]
+
+[triggers]
+crons = ["0 3 * * *"]
+
+# Top-level dev defaults for local vitest / wrangler dev
+[[d1_databases]]
+binding = "DB"
+database_name = "rook-relay-dev"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[durable_objects]
+bindings = [
+  { name = "USER_RELAY_DO", class_name = "UserRelayDO" },
+  { name = "APNS_AUTH_DO", class_name = "ApnsAuthDO" },
+]
+
+[[ratelimits]]
+name = "ENROLL_RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+[vars]
+ENVIRONMENT = "dev"
+APNS_HOST = "https://api.sandbox.push.apple.com"
+ALLOW_SIMULATOR_ATTEST_BYPASS = "false"
+APNS_KEY_ID = "PLACEHOLDER_APNS_KEY_ID"
+APNS_TEAM_ID = "PLACEHOLDER_TEAM_ID"
+APNS_BUNDLE_ID = "com.rookmail.Rook"
+WORKER_BASE_URL = "https://dev-relay.example.com"
+GMAIL_WEBHOOK_AUDIENCE = "https://dev-relay.example.com/webhooks/gmail"
+PUBSUB_PUSH_SA_EMAIL = "rook-pubsub@placeholder-project.iam.gserviceaccount.com"
+PUBSUB_SUBSCRIPTION_NAME = "projects/placeholder-project/subscriptions/rook-gmail-push"
+GMAIL_PUBSUB_TOPIC = "projects/placeholder-project/topics/rook-gmail-events"
+GOOGLE_WORKER_CLIENT_ID = "PLACEHOLDER_GOOGLE_WORKER_CLIENT_ID.apps.googleusercontent.com"
+MICROSOFT_WORKER_CLIENT_ID = "00000000-0000-0000-0000-000000000002"
+ALLOWED_GOOGLE_REDIRECT_URI = "https://dev-relay.example.com/oauth/google/worker"
+ALLOWED_MICROSOFT_REDIRECT_URI = "https://dev-relay.example.com/oauth/microsoft/worker"
+
+# Named dev environment (bindings and vars are non-inheritable in Wrangler)
+[[env.dev.d1_databases]]
+binding = "DB"
+database_name = "rook-relay-dev"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[env.dev.durable_objects]
+bindings = [
+  { name = "USER_RELAY_DO", class_name = "UserRelayDO" },
+  { name = "APNS_AUTH_DO", class_name = "ApnsAuthDO" },
+]
+
+[[env.dev.ratelimits]]
+name = "ENROLL_RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+[env.dev.vars]
+ENVIRONMENT = "dev"
+APNS_HOST = "https://api.sandbox.push.apple.com"
+ALLOW_SIMULATOR_ATTEST_BYPASS = "true"
+APNS_KEY_ID = "PLACEHOLDER_APNS_KEY_ID"
+APNS_TEAM_ID = "PLACEHOLDER_TEAM_ID"
+APNS_BUNDLE_ID = "com.rookmail.Rook"
+WORKER_BASE_URL = "https://dev-relay.example.com"
+GMAIL_WEBHOOK_AUDIENCE = "https://dev-relay.example.com/webhooks/gmail"
+PUBSUB_PUSH_SA_EMAIL = "rook-pubsub@placeholder-project.iam.gserviceaccount.com"
+PUBSUB_SUBSCRIPTION_NAME = "projects/placeholder-project/subscriptions/rook-gmail-push"
+GMAIL_PUBSUB_TOPIC = "projects/placeholder-project/topics/rook-gmail-events"
+GOOGLE_WORKER_CLIENT_ID = "PLACEHOLDER_GOOGLE_WORKER_CLIENT_ID.apps.googleusercontent.com"
+MICROSOFT_WORKER_CLIENT_ID = "00000000-0000-0000-0000-000000000002"
+ALLOWED_GOOGLE_REDIRECT_URI = "https://dev-relay.example.com/oauth/google/worker"
+ALLOWED_MICROSOFT_REDIRECT_URI = "https://dev-relay.example.com/oauth/microsoft/worker"
+
+# Named prod environment (bindings and vars are non-inheritable in Wrangler)
+[[env.prod.d1_databases]]
+binding = "DB"
+database_name = "rook-relay-prod"
+database_id = "00000000-0000-0000-0000-000000000001"
+migrations_dir = "migrations"
+
+[env.prod.durable_objects]
+bindings = [
+  { name = "USER_RELAY_DO", class_name = "UserRelayDO" },
+  { name = "APNS_AUTH_DO", class_name = "ApnsAuthDO" },
+]
+
+[[env.prod.ratelimits]]
+name = "ENROLL_RATE_LIMITER"
+namespace_id = "1002"
+simple = { limit = 30, period = 60 }
+
+[env.prod.vars]
+ENVIRONMENT = "prod"
+APNS_HOST = "https://api.push.apple.com"
+ALLOW_SIMULATOR_ATTEST_BYPASS = "false"
+APNS_KEY_ID = "PLACEHOLDER_APNS_KEY_ID"
+APNS_TEAM_ID = "PLACEHOLDER_TEAM_ID"
+APNS_BUNDLE_ID = "com.rookmail.Rook"
+WORKER_BASE_URL = "https://relay.example.com"
+GMAIL_WEBHOOK_AUDIENCE = "https://relay.example.com/webhooks/gmail"
+PUBSUB_PUSH_SA_EMAIL = "rook-pubsub@placeholder-project.iam.gserviceaccount.com"
+PUBSUB_SUBSCRIPTION_NAME = "projects/placeholder-project/subscriptions/rook-gmail-push"
+GMAIL_PUBSUB_TOPIC = "projects/placeholder-project/topics/rook-gmail-events"
+GOOGLE_WORKER_CLIENT_ID = "PLACEHOLDER_GOOGLE_WORKER_CLIENT_ID.apps.googleusercontent.com"
+MICROSOFT_WORKER_CLIENT_ID = "00000000-0000-0000-0000-000000000002"
+ALLOWED_GOOGLE_REDIRECT_URI = "https://relay.example.com/oauth/google/worker"
+ALLOWED_MICROSOFT_REDIRECT_URI = "https://relay.example.com/oauth/microsoft/worker"
