@@ -2,5 +2,13 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
     "Managed by khepri-deps/renovate — global config provides weekly Monday schedule, 14-day release cooldown, and vulnerability alert bypass."
+  ],
+  "packageRules": [
+    {
+      "description": "As of 8.77, typescript-eslint declares peer typescript >=4.8.4 <6.1.0, so newer TypeScript fails npm resolution (ERESOLVE) and Renovate cannot update worker/package-lock.json. Raise or remove this cap once a typescript-eslint release widens that peer range: https://github.com/typescript-eslint/typescript-eslint/issues/10940",
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "<6.1.0"
+    }
   ]
 }
