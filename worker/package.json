@@ -10,7 +10,7 @@
     "dev": "wrangler dev --env dev"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "~0.21.3",
+    "@cloudflare/vitest-plugin": "~1.10.4",
     "@cloudflare/workers-types": "5.20261201.1",
     "@eslint/js": "~9.39.0",
     "eslint": "~9.39.0",
