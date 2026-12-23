@@ -618,10 +618,10 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         Text("Sending")
           .font(.caption2)
       }
-      .foregroundStyle(.blue)
+      .foregroundStyle(.tint)
       .padding(.horizontal, 6)
       .padding(.vertical, 2)
-      .background(Color.blue.opacity(0.15), in: Capsule())
+      .background(.tint.opacity(0.15), in: Capsule())
     case .failed:
       Text("Failed")
         .font(.caption2)
