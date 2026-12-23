@@ -1,9 +1,18 @@
 import Foundation
 import MailCore
 
-public enum BodyDiskStoreError: Error, Sendable, Equatable {
+public enum BodyDiskStoreError: Error, LocalizedError, Sendable, Equatable {
   case invalidPathSegment
   case pathOutsideRoot
+
+  public var errorDescription: String? {
+    switch self {
+    case .invalidPathSegment:
+      return "The message storage path is invalid."
+    case .pathOutsideRoot:
+      return "The message storage path is outside Rook's mail folder."
+    }
+  }
 }
 
 public struct BodyDiskStore: Sendable {
@@ -93,10 +102,9 @@ public struct BodyDiskStore: Sendable {
       .appendingPathComponent(accountSegment, isDirectory: true)
       .appendingPathComponent("drafts", isDirectory: true)
       .appendingPathComponent(draftSegment, isDirectory: true)
-    try ensureProtectedDirectory(draftDir)
-
     let fileURL = draftDir.appendingPathComponent(filename, isDirectory: false)
     try verifyInsideRoot(fileURL)
+    try ensureProtectedDirectory(draftDir)
     try writeProtectedFile(data, to: fileURL)
 
     return "\(accountSegment)/drafts/\(draftSegment)/\(filename)"
@@ -233,12 +241,36 @@ public struct BodyDiskStore: Sendable {
   }
 
   private func verifyInsideRoot(_ url: URL) throws {
-    let rootPath = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
-    let targetPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+    let rootPath = try Self.canonicalPath(of: rootURL)
+    let targetPath = try Self.canonicalPath(of: url)
     let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
     guard targetPath.hasPrefix(prefix) else {
       throw BodyDiskStoreError.pathOutsideRoot
     }
+  }
+
+  /// Resolves symlinks in the deepest existing ancestor, then appends the remaining components.
+  /// Foundation maps `/private/var` to `/var` only for paths that exist, so resolving a
+  /// not-yet-written file directly yields a different prefix than its existing root.
+  private static func canonicalPath(of url: URL) throws -> String {
+    var ancestor = url.standardizedFileURL
+    var missingComponents: [String] = []
+    // `attributesOfItem` does not follow a trailing symlink, so dangling links count as existing.
+    while ancestor.path != "/",
+      (try? FileManager.default.attributesOfItem(atPath: ancestor.path)) == nil
+    {
+      missingComponents.append(ancestor.lastPathComponent)
+      ancestor.deleteLastPathComponent()
+    }
+    // `fileExists` follows symlinks, so this rejects links whose destination can't be resolved.
+    guard FileManager.default.fileExists(atPath: ancestor.path) else {
+      throw BodyDiskStoreError.pathOutsideRoot
+    }
+    var resolved = ancestor.resolvingSymlinksInPath().standardizedFileURL
+    for component in missingComponents.reversed() {
+      resolved.appendPathComponent(component)
+    }
+    return resolved.path
   }
 
   private func ensureProtectedDirectory(_ dirURL: URL) throws {
