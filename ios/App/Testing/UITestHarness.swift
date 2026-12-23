@@ -275,7 +275,28 @@
         ),
       ]
 
-      UITestMockURLProtocol.registerMessages(seededMessages)
+      // Stored locally with only a snippet; the full body loads on the second request.
+      let unloadedMessage = Message(
+        accountId: gmailAccountId,
+        messageId: "m-inbox-6",
+        threadId: "t-inbox-6",
+        internetMessageId: "<m-inbox-6@gmail.com>",
+        fromAddress: "frank@example.com",
+        fromName: "Frank Travel",
+        toAddresses: ["alice@gmail.com"],
+        date: now.addingTimeInterval(-360),
+        isRead: true,
+        folderFlags: .inbox,
+        subject: "Trip Itinerary",
+        snippet: "Your trip is booked."
+      )
+      var unloadedMessageOnServer = unloadedMessage
+      unloadedMessageOnServer.bodyText = "Your trip is booked. The full itinerary follows."
+
+      UITestMockURLProtocol.registerMessages(
+        seededMessages + [unloadedMessageOnServer],
+        failingFirstLoadOf: [unloadedMessage.threadId]
+      )
 
       try await database.upsertAccount(gmailAccount)
       try await database.upsertAccount(graphAccount)
@@ -340,7 +361,7 @@
             in: db
           )
         }
-        try ThreadMaterializer.upsertMessages(seededMessages, in: db)
+        try ThreadMaterializer.upsertMessages(seededMessages + [unloadedMessage], in: db)
       }
     }
 
@@ -406,9 +427,14 @@
   public final class UITestMockURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var messagesByThread: [String: [Message]] = [:]
+    private nonisolated(unsafe) static var threadIdsFailingNextLoad: Set<String> = []
 
-    public static func registerMessages(_ messages: [Message]) {
+    public static func registerMessages(
+      _ messages: [Message],
+      failingFirstLoadOf threadIds: Set<String>
+    ) {
       lock.lock()
+      threadIdsFailingNextLoad = threadIds
       messagesByThread = Dictionary(grouping: messages, by: \.threadId)
       lock.unlock()
     }
@@ -462,7 +488,11 @@
           let threadId = url.lastPathComponent
           lock.lock()
           let msgs = messagesByThread[threadId] ?? []
+          let shouldFail = threadIdsFailingNextLoad.remove(threadId) != nil
           lock.unlock()
+          if shouldFail {
+            return (500, [:])
+          }
           let gmailMsgs: [[String: Any]] = msgs.map { msg in
             let rawData = Data(msg.bodyText.utf8)
             let b64 = rawData.base64URLEncodedString()

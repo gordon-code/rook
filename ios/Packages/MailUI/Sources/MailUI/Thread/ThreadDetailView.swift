@@ -35,6 +35,7 @@ public struct ThreadDetailView: View {
   @State private var blockedImageCountByMessageId: [String: Int] = [:]
   @State private var isLoadingContent: Bool = false
   @State private var loadErrorMessage: String?
+  @State private var loadAttempt: Int = 0
 
   @State private var safariURL: IdentifiableURL?
   @State private var pendingWarningURL: URL?
@@ -90,12 +91,23 @@ public struct ThreadDetailView: View {
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.vertical, 32)
         } else if let loadErrorMessage, messages.isEmpty {
-          ContentUnavailableView(
-            "Unable to Load Thread",
-            systemImage: "exclamationmark.triangle",
-            description: Text(loadErrorMessage)
-          )
+          ContentUnavailableView {
+            Label("Unable to Load Thread", systemImage: "exclamationmark.triangle")
+          } description: {
+            Text(loadErrorMessage)
+          } actions: {
+            retryButton
+          }
         } else {
+          if hasMissingBody {
+            if let loadErrorMessage {
+              missingBodyBanner(loadErrorMessage)
+            } else if isLoadingContent, loadAttempt > 0 {
+              ProgressView("Loading full message...")
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(12)
+            }
+          }
           ForEach(messages, id: \.messageId) { message in
             messageCard(for: message)
           }
@@ -108,7 +120,7 @@ public struct ThreadDetailView: View {
     .toolbar {
       toolbarContent
     }
-    .task(id: thread.id) {
+    .task(id: LoadRequest(threadId: thread.id, attempt: loadAttempt)) {
       await loadThread()
     }
     .onDisappear {
@@ -203,6 +215,39 @@ public struct ThreadDetailView: View {
   }
 
   // MARK: - Header & Toolbar
+
+  private var hasMissingBody: Bool {
+    messages.contains { $0.bodyFilePath == nil && $0.bodyText.isEmpty }
+  }
+
+  private func missingBodyBanner(_ detail: String) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Label("Couldn't load the full message", systemImage: "exclamationmark.triangle")
+        .font(.subheadline.weight(.semibold))
+      Text("Showing a short preview. \(detail)")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .textSelection(.enabled)
+      retryButton
+        .controlSize(.small)
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      Color(uiColor: .secondarySystemGroupedBackground),
+      in: RoundedRectangle(cornerRadius: 12)
+    )
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("thread-missing-body-banner")
+  }
+
+  private var retryButton: some View {
+    Button("Try Again") {
+      loadAttempt += 1
+    }
+    .buttonStyle(.bordered)
+    .accessibilityIdentifier("thread-retry-load-button")
+  }
 
   private var headerSection: some View {
     VStack(alignment: .leading, spacing: 4) {
@@ -550,9 +595,21 @@ public struct ThreadDetailView: View {
         )
       }
     } catch {
-      if messages.isEmpty {
-        loadErrorMessage = error.localizedDescription
+      if !Task.isCancelled, !(error is CancellationError) {
+        loadErrorMessage = Self.loadErrorDescription(for: error)
       }
+    }
+  }
+
+  /// Replaces error text that describes queued changes or raw decoding details.
+  private static func loadErrorDescription(for error: Error) -> String {
+    switch error as? MailError {
+    case .networkUnavailable:
+      return "Check your internet connection and try again."
+    case .decodingError:
+      return "Rook couldn't read the mail server's response."
+    default:
+      return error.localizedDescription
     }
   }
 
@@ -777,6 +834,12 @@ private struct PooledWebViewHost: UIViewRepresentable {
     coordinator.loadTask?.cancel()
     coordinator.loadTask = nil
   }
+}
+
+/// Identifies one load, so switching threads or retrying cancels the load in progress.
+private struct LoadRequest: Hashable {
+  let threadId: ThreadSummary.ID
+  let attempt: Int
 }
 
 private struct IdentifiableURL: Identifiable {
