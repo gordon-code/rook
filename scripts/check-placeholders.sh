@@ -27,6 +27,7 @@ import json
 import os
 import plistlib
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -36,6 +37,8 @@ project_path, wrangler_path, info_path, entitlements_path = sys.argv[1:]
 HOSTS = {"dev-relay.example.com", "relay.example.com"}
 URL_HOSTS = HOSTS | {"api.push.apple.com", "api.sandbox.push.apple.com", "api.day.app"}
 UUIDS = {f"00000000-0000-0000-0000-00000000000{n}" for n in range(3)}
+# Microsoft's shared tenant for personal accounts; the same for every app.
+PUBLIC_UUIDS = {"9188040d-6c67-4c5b-b112-36a304b66dad"}
 URL_SCHEMES = {"$(GOOGLE_IOS_REDIRECT_SCHEME)", "com.rookmail.rook", "rook"}
 
 PLACEHOLDERS = {
@@ -59,7 +62,9 @@ REQUIRED_WORKER = ["GOOGLE_WORKER_CLIENT_ID", "MICROSOFT_WORKER_CLIENT_ID", "WOR
 
 FORBIDDEN_IOS = {
     "configFiles",
+    "include",
     "DEVELOPMENT_TEAM",
+    "DevelopmentTeam",
     "PROVISIONING_PROFILE",
     "PROVISIONING_PROFILE_SPECIFIER",
 }
@@ -70,6 +75,9 @@ FORBIDDEN_WORKER = re.compile(
 
 UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.IGNORECASE)
 GOOGLE_CLIENT = re.compile(r"\b\d{6,}-[a-z0-9]+(?=\.apps\.googleusercontent\.com)|(?<=apps\.)\d{6,}-")
+HEX_ID = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
+BARE_HOST = re.compile(r"^(?!com\.rookmail\.)[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$", re.IGNORECASE)
+TEAM_PREFIX = re.compile(r"^[A-Z0-9]{10}\.")
 URL_HOST = re.compile(r"https?://([^/\s\"']+)")
 
 errors: list[str] = []
@@ -120,9 +128,12 @@ def check_common(source, data):
             fail(path, "contains a non-placeholder UUID")
         if GOOGLE_CLIENT.search(text):
             fail(path, "contains a real Google client ID")
-        for host in URL_HOST.findall(text):
-            if host != "$(WORKER_HOST)" and host not in URL_HOSTS:
-                fail(path, "contains a non-placeholder host")
+        if TEAM_PREFIX.match(text):
+            fail(path, "starts with an Apple team ID")
+        if path[0] != "packages":
+            for host in URL_HOST.findall(text):
+                if host != "$(WORKER_HOST)" and host not in URL_HOSTS:
+                    fail(path, "contains a non-placeholder host")
 
 
 def require(source, data, keys):
@@ -161,6 +172,9 @@ if Path(entitlements_path).exists():
 with open(wrangler_path, "rb") as handle:
     wrangler = tomllib.load(handle)
 check_common(wrangler_path, wrangler)
+for path, key, value in walk(wrangler):
+    if isinstance(value, str) and (HEX_ID.match(value) or BARE_HOST.match(value)) and value not in HOSTS:
+        errors.append(f"{wrangler_path}: {'.'.join(map(str, path))}: looks like a real ID or hostname")
 for path, key, value in all_keys(wrangler):
     where = f"{wrangler_path}: {'.'.join(map(str, path))}"
     if FORBIDDEN_WORKER.match(key):
@@ -176,9 +190,32 @@ for name, scope in scopes.items():
         if "database_id" not in database:
             errors.append(f"{wrangler_path} {name}: missing d1_databases database_id")
 
+# Comments and other files are read as plain text.
+CONFIG_OR_DOC = re.compile(r"(\.(md|toml|ya?ml|jsonc?|plist|entitlements|xcconfig)$)")
+tracked = subprocess.run(
+    ["git", "ls-files", "-z"], check=True, capture_output=True, text=True
+).stdout.split("\0")
+for name in filter(None, tracked):
+    path = Path(name)
+    if not path.is_file():
+        continue
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError:
+        continue
+    for number, line in enumerate(lines, 1):
+        if GOOGLE_CLIENT.search(line):
+            errors.append(f"{name}:{number}: contains a real Google client ID")
+        if CONFIG_OR_DOC.search(name) and any(
+            match.lower() not in UUIDS | PUBLIC_UUIDS for match in UUID.findall(line)
+        ):
+            errors.append(f"{name}:{number}: contains a non-placeholder UUID")
+        if name == wrangler_path and any(host not in URL_HOSTS for host in URL_HOST.findall(line)):
+            errors.append(f"{name}:{number}: contains a non-placeholder host")
+
 if errors:
     print("Tracked configuration holds non-placeholder values:", file=sys.stderr)
-    for error in errors:
+    for error in dict.fromkeys(errors):
         print(f"  {error}", file=sys.stderr)
     print("Keep real values in ios/Local.xcconfig.local or worker/wrangler.local.toml.", file=sys.stderr)
     sys.exit(1)

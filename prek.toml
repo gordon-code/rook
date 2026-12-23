@@ -50,7 +50,7 @@ priority = 10
 [[repos.hooks]]
 id = "block-secret-patterns"
 name = "Block private keys and Worker secret assignments"
-entry = "bash -c 'if grep -E -n \"(BEGIN ([A-Z]+ )*PRIVATE KEY|(GOOGLE|MICROSOFT)_WORKER_CLIENT_SECRET=|TOKEN_ENCRYPTION_KEY_V[0-9]+=|WEBHOOK_LOOKUP_HMAC_KEY=|ENROLL_SECRET=)\" \"$@\" /dev/null; then echo \"Potential secret detected\" >&2; exit 1; fi' _"
+entry = "bash -c 'if grep -E -n \"(BEGIN ([A-Z]+ )*PRIVATE KEY|((GOOGLE|MICROSOFT)_WORKER_CLIENT_SECRET|TOKEN_ENCRYPTION_KEY_V[0-9]+|WEBHOOK_LOOKUP_HMAC_KEY|ENROLL_SECRET)=|[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34})\" \"$@\" /dev/null; then echo \"Potential secret detected\" >&2; exit 1; elif [ $? -gt 1 ]; then exit 1; fi' _"
 language = "system"
 types = ["text"]
 exclude = "^prek\\.toml$"
@@ -71,6 +71,6 @@ id = "check-placeholders"
 name = "Check tracked config holds only placeholders"
 entry = "scripts/check-placeholders.sh"
 language = "system"
-files = "^(ios/project\\.yml|worker/wrangler\\.toml|ios/App/Info\\.plist|ios/App/Entitlements/.*|scripts/(check-placeholders|block-secret-files)\\.sh)$"
 pass_filenames = false
+always_run = true
 priority = 10

@@ -16,6 +16,7 @@ on:
       - "scripts/test-ios.sh"
       - ".swift-format"
       - ".github/workflows/ios-ci.yml"
+  workflow_dispatch:
 
 jobs:
   ios:

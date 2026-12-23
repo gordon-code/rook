@@ -43,8 +43,9 @@ Install [prek](https://github.com/j178/prek), [uv](https://docs.astral.sh/uv/) a
 
 ## CI Workflows
 
+- **`.github/workflows/security-ci.yml`**: Runs on every PR; repeats the secret and placeholder checks from `prek.toml` over all tracked files and the PR's commits.
 - **`.github/workflows/worker-ci.yml`**: Path-filtered on `worker/**`; runs `npm ci`, `typecheck`, `lint`, and `test` on `ubuntu-latest`.
-- **`.github/workflows/ios-ci.yml`**: Path-filtered on `ios/**`, `scripts/test-ios.sh`, and `.swift-format`; selects Xcode 16.3+ on `macos-15`, runs `swift format lint --strict --recursive ios/`, and runs `./scripts/test-ios.sh`.
+- **`.github/workflows/ios-ci.yml`**: Path-filtered on `ios/**`, `scripts/test-ios.sh`, and `.swift-format`; selects Xcode 16.3+ on `macos-26`, runs `swift format lint --strict --recursive ios/`, and runs `./scripts/test-ios.sh`.
 
 ## Documentation
 

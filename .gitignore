@@ -6,18 +6,25 @@ DerivedData/
 ios/.build/
 xcuserdata/
 *.xcuserstate
-*.xcconfig.local
+*.xcconfig
+*.xcconfig.*
 
 # Secrets & local environment
-*.p8
-*.p12
+*.p8*
+*.p12*
 *.pfx
 *.pem
 *.key
 *.mobileprovision
+*.ipa
+client_secret*
+client_*.plist
+GoogleService-Info.plist
+ExportOptions*.plist
 .dev.vars*
-wrangler.local.toml
-wrangler.*.local.toml
+wrangler*.toml
+wrangler*.json*
+!worker/wrangler.toml
 .env*
 !.env.example
 

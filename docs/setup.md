@@ -12,10 +12,12 @@ GOOGLE_IOS_REDIRECT_SCHEME = <your reversed iOS client ID>
 GOOGLE_WORKER_CLIENT_ID = <your Worker client ID>
 MICROSOFT_IOS_CLIENT_ID = <your iOS app ID>
 MICROSOFT_WORKER_CLIENT_ID = <your Worker app ID>
-WORKER_HOST = <your Worker hostname, without https://>
+WORKER_HOST[config=Debug] = <your dev Worker hostname, without https://>
+WORKER_HOST[config=Release] = <your prod Worker hostname, without https://>
+DEVELOPMENT_TEAM = <your Apple team ID, for device builds>
 ```
 
-Pass it to every build. Its values override the project's, for both Debug and Release:
+Pass it to every build. Its values override the project's:
 
 ```bash
 xcodegen generate --spec ios/project.yml
@@ -32,7 +34,7 @@ cp worker/wrangler.toml worker/wrangler.local.toml
 
 Edit the copy and pass `-c worker/wrangler.local.toml` to every `wrangler` command that touches your Cloudflare account. Upload secrets with `wrangler secret put`; never write them in either file.
 
-Leave `ALLOW_SIMULATOR_ATTEST_BYPASS` at `"false"` in both files. With it on, a deployed `dev` Worker accepts devices that have not passed App Attest. To test with the iOS Simulator, turn it on only for a local session:
+Leave `ALLOW_SIMULATOR_ATTEST_BYPASS` at `"false"` in both files. With it on, a deployed `dev` Worker accepts devices that have not passed App Attest. To send unattested requests to a Worker on your own machine, turn it on for that session only (the app itself needs an HTTPS relay, which `wrangler dev` does not serve by default):
 
 ```bash
 npx --prefix worker wrangler dev -c worker/wrangler.toml --env dev --var ALLOW_SIMULATOR_ATTEST_BYPASS:true

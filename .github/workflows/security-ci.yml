@@ -1,0 +1,52 @@
+name: Security CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BETTERLEAKS_VERSION: "2.0.3"
+      BETTERLEAKS_SHA256: 08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install betterleaks
+        run: |
+          dir="$RUNNER_TEMP/betterleaks"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/betterleaks.tar.gz" \
+            "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$BETTERLEAKS_SHA256  $dir/betterleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/betterleaks.tar.gz" -C "$dir" betterleaks
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Check config placeholders and file names
+        run: ./scripts/check-placeholders.sh
+      # Offline scans: never add --validate or --analyze, which send findings to provider APIs.
+      - name: Scan commits for secrets
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          args=(--redact --no-allow-signatures --no-banner --ignore-file .betterleaksignore
+            "--include=history,merges,commit-messages")
+          if [[ -n "$BASE_SHA" ]]; then
+            args+=("--revision=${BASE_SHA}..${HEAD_SHA}")
+          fi
+          betterleaks git "${args[@]}" .
+      - name: Scan files for secrets
+        run: betterleaks fs --redact --no-allow-signatures --no-banner --ignore-file .betterleaksignore .

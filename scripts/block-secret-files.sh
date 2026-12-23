@@ -5,11 +5,10 @@ set -euo pipefail
 shopt -s nocasematch
 
 if [[ $# -eq 0 ]]; then
-  files=()
-  while IFS= read -r -d '' file; do
-    files+=("$file")
-  done < <(git ls-files -z)
-  set -- ${files[@]+"${files[@]}"}
+  tracked="$(git -c core.quotePath=false ls-files)"
+  while IFS= read -r file; do
+    set -- "$@" "$file"
+  done <<<"$tracked"
 fi
 
 status=0
@@ -17,14 +16,17 @@ for file in "$@"; do
   blocked=false
   case "${file##*/}" in
     .env.example) ;;
-    *.p8 | *.p12 | *.pfx | *.pem | *.key | *.mobileprovision | \
-      *.xcconfig.local | wrangler.local.toml | wrangler.*.local.toml | \
-      .dev.vars* | .env | .env.*)
+    *.p8* | *.p12* | *.pfx | *.pem | *.key | *.mobileprovision | *.ipa | \
+      *.xcconfig | *.xcconfig.* | client_secret* | client_*.plist | \
+      GoogleService-Info.plist | ExportOptions*.plist | \
+      .dev.vars* | .env | .env.* | .envrc)
       blocked=true
       ;;
   esac
   case "$file" in
     ios/Rook.xcodeproj/*) blocked=true ;;
+    worker/wrangler.toml) ;;
+    wrangler*.toml | wrangler*.json* | */wrangler*.toml | */wrangler*.json*) blocked=true ;;
   esac
   if [[ "$blocked" == true ]]; then
     echo "Blocked secret or local-only file: $file" >&2
