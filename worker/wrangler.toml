@@ -65,7 +65,7 @@ simple = { limit = 30, period = 60 }
 [env.dev.vars]
 ENVIRONMENT = "dev"
 APNS_HOST = "https://api.sandbox.push.apple.com"
-ALLOW_SIMULATOR_ATTEST_BYPASS = "true"
+ALLOW_SIMULATOR_ATTEST_BYPASS = "false"
 APNS_KEY_ID = "PLACEHOLDER_APNS_KEY_ID"
 APNS_TEAM_ID = "PLACEHOLDER_TEAM_ID"
 APNS_BUNDLE_ID = "com.rookmail.Rook"

@@ -41,10 +41,36 @@ pass_filenames = false
 priority = 10
 
 [[repos.hooks]]
-id = "block-secrets"
-name = "Block private keys, .p8 files, and OAuth client secrets"
-entry = "bash -c 'for f in \"$@\"; do base=\"$(basename \"$f\")\"; case \"$base\" in .env.example) ;; *.p8|*.pem|*.key|.dev.vars|.env|.env.*) echo \"Blocked secret file: $f\" >&2; exit 1;; esac; if grep -E -n \"(BEGIN (EC |RSA )?PRIVATE KEY|GOOGLE_WORKER_CLIENT_SECRET=|MICROSOFT_WORKER_CLIENT_SECRET=|TOKEN_ENCRYPTION_KEY_V[0-9]+=|WEBHOOK_LOOKUP_HMAC_KEY=)\" \"$f\" 2>/dev/null; then echo \"Potential secret detected in $f\" >&2; exit 1; fi; done' _"
+id = "block-secret-files"
+name = "Block key, signing and local config files"
+entry = "scripts/block-secret-files.sh"
+language = "system"
+priority = 10
+
+[[repos.hooks]]
+id = "block-secret-patterns"
+name = "Block private keys and Worker secret assignments"
+entry = "bash -c 'if grep -E -n \"(BEGIN ([A-Z]+ )*PRIVATE KEY|((GOOGLE|MICROSOFT)_WORKER_CLIENT_SECRET|TOKEN_ENCRYPTION_KEY_V[0-9]+|WEBHOOK_LOOKUP_HMAC_KEY|ENROLL_SECRET)=|[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34})\" \"$@\" /dev/null; then echo \"Potential secret detected\" >&2; exit 1; elif [ $? -gt 1 ]; then exit 1; fi' _"
 language = "system"
 types = ["text"]
 exclude = "^prek\\.toml$"
+priority = 10
+
+# Offline scan: never add --validate or --analyze, which send findings to provider APIs.
+[[repos.hooks]]
+id = "betterleaks"
+name = "Scan staged changes for secrets (betterleaks)"
+entry = "bash -c 'set -euo pipefail; git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | betterleaks stdin --git-diff --redact --no-allow-signatures --no-banner --ignore-file .betterleaksignore'"
+language = "system"
+pass_filenames = false
+always_run = true
+priority = 10
+
+[[repos.hooks]]
+id = "check-placeholders"
+name = "Check tracked config holds only placeholders"
+entry = "scripts/check-placeholders.sh"
+language = "system"
+pass_filenames = false
+always_run = true
 priority = 10

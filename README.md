@@ -34,14 +34,28 @@ npm --prefix worker test
 
 ### Pre-commit Hooks
 
-`prek.toml` runs `swift format` (priority `0`) followed by read-only `swift format lint`, Worker `typecheck` + `lint`, and secret scanning (priority `10`).
+Install [prek](https://github.com/j178/prek), [uv](https://docs.astral.sh/uv/) and betterleaks (`brew install betterleaks`), then run `prek install`. `prek.toml` runs `swift format` first, then these read-only checks:
+
+- `swift format lint`, and Worker `typecheck` + `lint`
+- `block-secret-files`: rejects key files, signing assets and local config files by name
+- `block-secret-patterns` and `betterleaks`: scan file contents and staged changes for secrets, fully offline
+- `check-placeholders`: rejects real deployment values in tracked config; see [Keep Real Values Out of Git](docs/setup.md#keep-real-values-out-of-git)
 
 ## CI Workflows
 
+- **`.github/workflows/security-ci.yml`**: Runs on every PR; repeats the secret and placeholder checks from `prek.toml` over all tracked files and the PR's commits.
 - **`.github/workflows/worker-ci.yml`**: Path-filtered on `worker/**`; runs `npm ci`, `typecheck`, `lint`, and `test` on `ubuntu-latest`.
-- **`.github/workflows/ios-ci.yml`**: Path-filtered on `ios/**`, `scripts/test-ios.sh`, and `.swift-format`; selects Xcode 16.3+ on `macos-15`, runs `swift format lint --strict --recursive ios/`, and runs `./scripts/test-ios.sh`.
+- **`.github/workflows/ios-ci.yml`**: Path-filtered on `ios/**`, `scripts/test-ios.sh`, and `.swift-format`; selects Xcode 16.3+ on `macos-26`, runs `swift format lint --strict --recursive ios/`, and runs `./scripts/test-ios.sh`.
 
 ## Documentation
 
 - [Cloud & OAuth Setup + Secret Rotation Runbooks](docs/setup.md)
 - [Pre-TestFlight Platform Verification Spikes](docs/spikes/README.md)
+
+## Security
+
+Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
