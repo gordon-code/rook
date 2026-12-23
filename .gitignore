@@ -10,7 +10,14 @@ xcuserdata/
 
 # Secrets & local environment
 *.p8
-.dev.vars
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+.dev.vars*
+wrangler.local.toml
+wrangler.*.local.toml
 .env*
 !.env.example
 
