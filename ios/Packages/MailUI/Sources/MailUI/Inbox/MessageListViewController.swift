@@ -537,14 +537,14 @@ private final class ThreadListCell: UICollectionViewListCell {
     }
 
     if isSelected {
-      avatarButton.backgroundColor = .systemBlue
+      avatarButton.backgroundColor = .tintColor
       avatarButton.setTitle(nil, for: .normal)
+      // `.tintColor` resolves against the button itself, so the checkmark carries its own white.
       avatarButton.setImage(
-        UIImage(systemName: "checkmark")?.withRenderingMode(.alwaysTemplate),
+        UIImage(systemName: "checkmark")?.withTintColor(.white, renderingMode: .alwaysOriginal),
         for: .normal
       )
-      avatarButton.tintColor = .white
-      contentView.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.08)
+      contentView.backgroundColor = UIColor.tintColor.withAlphaComponent(0.08)
     } else {
       avatarButton.backgroundColor = .secondarySystemFill
       avatarButton.setImage(nil, for: .normal)
