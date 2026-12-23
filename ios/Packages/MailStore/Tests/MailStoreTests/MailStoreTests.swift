@@ -748,4 +748,108 @@ final class MailStoreTests: XCTestCase {
     let modDate = attrs[.modificationDate] as? Date
     XCTAssertEqual(modDate, sentinelDate, "writeBody should skip rewriting already-cached content")
   }
+
+  func testBodyDiskStoreWritesOnFirstLaunchUnderPrivateVar() throws {
+    // iOS app containers live under /var, a symlink to /private/var.
+    let base = URL(fileURLWithPath: "/private/var/tmp", isDirectory: true)
+      .appendingPathComponent("MailStorePrivateVar-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+
+    let store = try BodyDiskStore(
+      rootURL: base.appendingPathComponent("MailBodies", isDirectory: true)
+    )
+    let accountId = UUID()
+    let payload = Data("<p>Hello</p>".utf8)
+
+    let relPath = try store.writeBody(accountId: accountId, data: payload)
+    XCTAssertEqual(try store.readBody(accountId: accountId, relativePath: relPath), payload)
+  }
+
+  func testBodyDiskStoreRejectsAccountFolderSymlinkedOutsideRoot() throws {
+    let base = FileManager.default.temporaryDirectory
+      .appendingPathComponent("MailStoreSymlinkEscape-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+
+    let store = try BodyDiskStore(
+      rootURL: base.appendingPathComponent("MailBodies", isDirectory: true)
+    )
+    let outside = base.appendingPathComponent("Outside", isDirectory: true)
+    try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+    let accountId = UUID()
+    try FileManager.default.createSymbolicLink(
+      at: store.rootURL.appendingPathComponent(accountId.uuidString),
+      withDestinationURL: outside
+    )
+
+    XCTAssertThrowsError(try store.writeBody(accountId: accountId, data: Data("x".utf8))) {
+      XCTAssertEqual($0 as? BodyDiskStoreError, .pathOutsideRoot)
+    }
+    XCTAssertThrowsError(
+      try store.writeDraftAttachment(
+        accountId: accountId,
+        localDraftId: UUID(),
+        data: Data("x".utf8)
+      )
+    ) {
+      XCTAssertEqual($0 as? BodyDiskStoreError, .pathOutsideRoot)
+    }
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.path), [])
+  }
+
+  func testBodyDiskStoreRejectsSymlinksToMissingTargetsOutsideRoot() throws {
+    let base = FileManager.default.temporaryDirectory
+      .appendingPathComponent("MailStoreDanglingLink-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+
+    let store = try BodyDiskStore(
+      rootURL: base.appendingPathComponent("MailBodies", isDirectory: true)
+    )
+    let accountId = UUID()
+    let accountDir = store.rootURL.appendingPathComponent(accountId.uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: accountDir, withIntermediateDirectories: true)
+    for link in ["file.bin", "folder"] {
+      try FileManager.default.createSymbolicLink(
+        at: accountDir.appendingPathComponent(link),
+        withDestinationURL: base.appendingPathComponent("Missing-\(link)")
+      )
+    }
+
+    for path in ["file.bin", "folder/nested.bin"] {
+      XCTAssertThrowsError(
+        try store.resolvedURL(forRelativePath: "\(accountId.uuidString)/\(path)"),
+        path
+      ) {
+        XCTAssertEqual($0 as? BodyDiskStoreError, .pathOutsideRoot)
+      }
+    }
+  }
+
+  func testBodyDiskStoreRejectsSiblingFolderAndParentTraversal() throws {
+    let base = FileManager.default.temporaryDirectory
+      .appendingPathComponent("MailStoreSibling-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+
+    let store = try BodyDiskStore(
+      rootURL: base.appendingPathComponent("MailBodies", isDirectory: true)
+    )
+    // Shares the root's name as a string prefix without being inside it.
+    let sibling = base.appendingPathComponent("MailBodies-Other", isDirectory: true)
+    try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+    let accountId = UUID()
+    try FileManager.default.createSymbolicLink(
+      at: store.rootURL.appendingPathComponent(accountId.uuidString),
+      withDestinationURL: sibling
+    )
+
+    XCTAssertThrowsError(
+      try store.resolvedURL(forRelativePath: "\(accountId.uuidString)/file.bin")
+    ) {
+      XCTAssertEqual($0 as? BodyDiskStoreError, .pathOutsideRoot)
+    }
+    XCTAssertThrowsError(
+      try store.resolvedURL(forRelativePath: "\(accountId.uuidString)/../../file.bin")
+    ) {
+      XCTAssertEqual($0 as? BodyDiskStoreError, .invalidPathSegment)
+    }
+  }
 }
