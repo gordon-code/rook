@@ -99,8 +99,14 @@ public struct ThreadDetailView: View {
             retryButton
           }
         } else {
-          if let loadErrorMessage, hasMissingBody {
-            missingBodyBanner(loadErrorMessage)
+          if hasMissingBody {
+            if let loadErrorMessage {
+              missingBodyBanner(loadErrorMessage)
+            } else if isLoadingContent, loadAttempt > 0 {
+              ProgressView("Loading full message...")
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(12)
+            }
           }
           ForEach(messages, id: \.messageId) { message in
             messageCard(for: message)
@@ -590,8 +596,20 @@ public struct ThreadDetailView: View {
       }
     } catch {
       if !Task.isCancelled, !(error is CancellationError) {
-        loadErrorMessage = error.localizedDescription
+        loadErrorMessage = Self.loadErrorDescription(for: error)
       }
+    }
+  }
+
+  /// Replaces error text that describes queued changes or raw decoding details.
+  private static func loadErrorDescription(for error: Error) -> String {
+    switch error as? MailError {
+    case .networkUnavailable:
+      return "Check your internet connection and try again."
+    case .decodingError:
+      return "Rook couldn't read the mail server's response."
+    default:
+      return error.localizedDescription
     }
   }
 

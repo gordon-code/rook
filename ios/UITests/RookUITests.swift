@@ -242,6 +242,29 @@ final class RookUITests: XCTestCase {
     XCTAssertTrue(loadRemoteBtn.waitForNonExistence(timeout: 5))
   }
 
+  // MARK: - Flow 6: Full Message Load Failure & Retry
+
+  func testFlow6FailedMessageLoadShowsReasonAndRetries() {
+    waitForInboxReady()
+
+    app.cells["thread-row-t-inbox-6"].tap()
+
+    let retryButton = app.buttons["thread-retry-load-button"]
+    XCTAssertTrue(retryButton.waitForExistence(timeout: 5))
+    let reason = app.staticTexts.matching(
+      NSPredicate(format: "label CONTAINS 'HTTP 500'")
+    ).firstMatch
+    XCTAssertTrue(reason.exists)
+
+    retryButton.tap()
+
+    let fullBody = app.webViews.staticTexts.matching(
+      NSPredicate(format: "label CONTAINS 'full itinerary follows'")
+    ).firstMatch
+    XCTAssertTrue(fullBody.waitForExistence(timeout: 10))
+    XCTAssertFalse(retryButton.exists)
+  }
+
   private enum ScrollDirection {
     case up
     case down
