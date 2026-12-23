@@ -12,11 +12,11 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "~1.10.4",
     "@cloudflare/workers-types": "5.20261201.1",
-    "@eslint/js": "~9.39.0",
-    "eslint": "~9.39.0",
-    "typescript": "~5.8.3",
+    "@eslint/js": "~10.0.0",
+    "eslint": "~10.16.0",
+    "typescript": "~6.0.0",
     "typescript-eslint": "~8.76.0",
-    "vitest": "~4.1.0",
+    "vitest": "~5.1.0",
     "wrangler": "~4.150.0"
   },
   "dependencies": {
