@@ -236,7 +236,7 @@ public final class MessageListViewController: UIViewController, UICollectionView
         self.onSwipeAction?(.moveToInbox(rowID, nextTarget: nextTarget))
         completion(true)
       }
-      moveToInbox.backgroundColor = .systemBlue
+      moveToInbox.backgroundColor = view.tintColor
       moveToInbox.image = UIImage(systemName: "tray.and.arrow.down")
       actions.append(moveToInbox)
     }
@@ -293,7 +293,7 @@ public final class MessageListViewController: UIViewController, UICollectionView
         self.onSwipeAction?(.archive(rowID, nextTarget: nextTarget))
         completion(true)
       }
-      action.backgroundColor = .systemTeal
+      action.backgroundColor = .systemGreen
       action.image = UIImage(systemName: "archivebox")
       return action
 
@@ -376,7 +376,7 @@ private final class ThreadListCell: UICollectionViewListCell {
 
     unreadDot.translatesAutoresizingMaskIntoConstraints = false
     unreadDot.layer.cornerRadius = 4
-    unreadDot.backgroundColor = .systemBlue
+    unreadDot.backgroundColor = .tintColor
 
     senderLabel.translatesAutoresizingMaskIntoConstraints = false
     senderLabel.font = .preferredFont(forTextStyle: .headline)
