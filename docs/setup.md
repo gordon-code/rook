@@ -1,5 +1,7 @@
 # Rook Setup & Operations Guide
 
+Reference and runbooks for running Rook. For a first installation, follow the [install guide](bark-install-guide.md).
+
 ## Keep Real Values Out of Git
 
 `ios/project.yml` and `worker/wrangler.toml` are public and hold only placeholders. The pre-commit hooks reject real client IDs, hostnames, team IDs, database IDs and key files. Put real values in two gitignored files instead:
@@ -24,7 +26,7 @@ xcodegen generate --spec ios/project.yml
 xcodebuild -project ios/Rook.xcodeproj -scheme Rook -xcconfig ios/Local.xcconfig.local ...
 ```
 
-`xcodegen generate` rewrites `ios/Rook.xcodeproj`, so settings changed in the Xcode window are lost the next time it runs.
+`xcodegen generate` rewrites `ios/Rook.xcodeproj`, so settings changed in the Xcode window are lost the next time it runs. Builds made from the Xcode window do not read this file; see Path A in the [install guide](bark-install-guide.md#path-a-xcode).
 
 **Worker: `worker/wrangler.local.toml`**
 
@@ -34,108 +36,186 @@ cp worker/wrangler.toml worker/wrangler.local.toml
 
 Edit the copy and pass `-c worker/wrangler.local.toml` to every `wrangler` command that touches your Cloudflare account. Upload secrets with `wrangler secret put`; never write them in either file.
 
-Leave `ALLOW_SIMULATOR_ATTEST_BYPASS` at `"false"` in both files. With it on, a deployed `dev` Worker accepts devices that have not passed App Attest. To send unattested requests to a Worker on your own machine, turn it on for that session only (the app itself needs an HTTPS relay, which `wrangler dev` does not serve by default):
-
-```bash
-npx --prefix worker wrangler dev -c worker/wrangler.toml --env dev --var ALLOW_SIMULATOR_ATTEST_BYPASS:true
-```
-
 ## 1. OAuth Client Provisioning
 
 Rook strictly separates **iOS full-access OAuth clients** (public PKCE, tokens stored only in iOS Keychain) from **Worker metadata-only OAuth clients** (confidential Web clients used only when the user opts into Immediate Push Badges).
 
 ### Google (Gmail & Google Workspace)
 
-1. **iOS Native Client (Full Access — iOS App Only)**
+1. **iOS Native Client (Full Access, iOS App Only)**
    - Create an **iOS** OAuth 2.0 Client ID in your primary GCP project.
    - Set the iOS bundle ID (`com.rookmail.Rook` or your chosen bundle ID).
-   - Copy the client ID into `GOOGLE_IOS_CLIENT_ID` and its reversed form into `GOOGLE_IOS_REDIRECT_SCHEME` in `ios/Local.xcconfig.local`.
+   - Copy the client ID into `GOOGLE_IOS_CLIENT_ID` and its reversed form into `GOOGLE_IOS_REDIRECT_SCHEME`.
    - Uses `.customScheme` PKCE (`ASWebAuthenticationSession`); no client secret is issued or used.
 
-2. **Worker Metadata Client (Separate GCP Project — Confidential Web)**
-   - Create a **separate GCP project** for the Cloudflare Worker relay so its OAuth consent screen and scopes (`gmail.metadata`, `openid`, `email`) are isolated from the iOS app's full-access grant.
-   - Create a **Web application** OAuth 2.0 Client ID with authorized redirect URI:
-     - Dev: `https://dev-relay.example.com/oauth/google/worker`
-     - Prod: `https://relay.example.com/oauth/google/worker`
-   - Set `GOOGLE_WORKER_CLIENT_ID` in `ios/Local.xcconfig.local` and `worker/wrangler.local.toml`, and upload `GOOGLE_WORKER_CLIENT_SECRET` via `wrangler secret put`.
+2. **Worker Metadata Client (Separate GCP Project, Confidential Web)**
+   - Create a **separate GCP project** for the relay so its OAuth consent screen and scopes (`gmail.metadata`, `openid`, `email`) are isolated from the iOS app's full-access grant.
+   - Create a **Web application** OAuth 2.0 Client ID with authorized redirect URI `https://<WORKER_HOST>/oauth/google/worker`.
+   - Set `GOOGLE_WORKER_CLIENT_ID` in both local files and upload `GOOGLE_WORKER_CLIENT_SECRET` via `wrangler secret put`.
 
 3. **Google Workspace Admin Console Allowlisting**
    - For Google Workspace accounts, an administrator must allowlist **both** Client IDs (`GOOGLE_IOS_CLIENT_ID` and `GOOGLE_WORKER_CLIENT_ID`) under:
      `Security > Access and data control > API controls > App access control`
-   - If deploying solely for a single Google Workspace org, you may mark the GCP OAuth app as **Internal** instead of publishing for external verification.
 
-### Microsoft (Personal Outlook.com / Entra ID)
+Set both projects to user type **External** and publishing status **In production**. In **Testing**, Google ends refresh tokens after 7 days.
 
-1. **iOS Public Client (`Mobile and desktop applications`)**
-   - Register an app in Microsoft Entra ID (`Personal Microsoft accounts` / `consumers` or multi-tenant + personal).
-   - Under **Authentication > Platform configurations**, add **Mobile and desktop applications** (NOT **Web**) and add the custom `https://` Universal Link redirect URI:
-     - Dev: `https://dev-relay.example.com/oauth/microsoft/ios`
-     - Prod: `https://relay.example.com/oauth/microsoft/ios`
-   - **Warning:** Do **NOT** register the iOS client under the **Web** platform. Entra ID rejects public PKCE token exchanges on Web-platform registrations with `AADSTS7000218` (`The request body must contain the following parameter: 'client_assertion' or 'client_secret'`).
-   - Set `MICROSOFT_IOS_CLIENT_ID` in `ios/Local.xcconfig.local`.
+### Microsoft (Personal Outlook.com)
 
-2. **Worker Metadata Client (Separate Entra ID Confidential Web App)**
-   - Register a second Entra ID app for the Worker relay with **Web** platform redirect URI:
-     - Dev: `https://dev-relay.example.com/oauth/microsoft/worker`
-     - Prod: `https://relay.example.com/oauth/microsoft/worker`
-   - Set `MICROSOFT_WORKER_CLIENT_ID` in `ios/Local.xcconfig.local` and `worker/wrangler.local.toml`.
-   - Generate a client secret (`MICROSOFT_WORKER_CLIENT_SECRET`) and upload it via `wrangler secret put`.
-   - Worker requests only `Mail.ReadBasic`, `offline_access`, `openid`, `profile`, `email`.
-   - Ensure `webcredentials:<WORKER_HOST>` is in `ios/App/Entitlements/Rook.entitlements` and the Worker serves `GET /.well-known/apple-app-site-association` with HTTP 200 JSON (zero redirects) so `ASWebAuthenticationSession.Callback.https` Universal Links resolve cleanly.
+Both apps use supported account types that include personal Microsoft accounts.
+
+1. **iOS Public Client**
+   - Under **Authentication**, add the **Mobile and desktop applications** platform (NOT **Web**) with the custom redirect URI `com.rookmail.rook://oauth/microsoft/ios`.
+   - On a **Web** platform registration, Entra ID rejects the public PKCE token exchange with `AADSTS7000218` (`The request body must contain the following parameter: 'client_assertion' or 'client_secret'`).
+   - Set `MICROSOFT_IOS_CLIENT_ID`.
+
+2. **Worker Metadata Client (Separate Confidential Web App)**
+   - Register a second app with the **Web** platform redirect URI `https://<WORKER_HOST>/oauth/microsoft/worker`.
+   - Set `MICROSOFT_WORKER_CLIENT_ID` in both local files.
+   - Generate a client secret and upload it as `MICROSOFT_WORKER_CLIENT_SECRET` via `wrangler secret put`.
+   - The relay requests only `Mail.ReadBasic`, `offline_access`, `openid`, `profile`, `email`.
+
+The Worker redirect addresses answer with a `302` to `com.rookmail.rook://oauth/<google|microsoft>/worker`, forwarding only `state` and `code` or `error`.
 
 ## 2. Google Pub/Sub OIDC Push
+
+In the Worker's GCP project:
 
 1. Create a Pub/Sub topic (`GMAIL_PUBSUB_TOPIC`) and grant `gmail-api-push@system.gserviceaccount.com` the `Pub/Sub Publisher` role on the topic.
 2. Create a dedicated push Service Account (`PUBSUB_PUSH_SA_EMAIL`) and configure a push subscription (`PUBSUB_SUBSCRIPTION_NAME`) targeting `https://<WORKER_HOST>/webhooks/gmail` with **Enable authentication** checked:
    - Service account: `PUBSUB_PUSH_SA_EMAIL`
    - Audience: `GMAIL_WEBHOOK_AUDIENCE` (`https://<WORKER_HOST>/webhooks/gmail`)
 
-## 3. Apple App Attest & APNs
+## 3. Worker Configuration
 
-- **Debug builds** (`ios/project.yml` `Debug` config): `APS_ENVIRONMENT = development`, `APP_ATTEST_ENVIRONMENT = development`, `WORKER_HOST = dev-relay.example.com`.
-- **Release / TestFlight builds** (`ios/project.yml` `Release` config): `APS_ENVIRONMENT = production`, `APP_ATTEST_ENVIRONMENT = production`, `WORKER_HOST = relay.example.com`. Apple enforces production App Attest and `api.push.apple.com` on TestFlight builds.
-- Create an APNs Auth Key (`.p8`) in the Apple Developer portal; record `APNS_KEY_ID` and `APNS_TEAM_ID` in `worker/wrangler.local.toml`. Never commit `.p8` files to git.
+Variables, set per environment in `worker/wrangler.local.toml` (`[vars]`, `[env.dev.vars]`, `[env.prod.vars]`):
 
-## 4. Cloudflare D1 Database & Migrations
+| Variable | Meaning |
+| --- | --- |
+| `APNS_HOST`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID` | Where and as whom the relay pushes. They are Bark's public identifiers (bundle `me.fin.bark`); leave them as committed unless Bark's key changes |
+| `MAX_ENROLLED_DEVICES` | Cap on devices that are not revoked. Default 5 |
+| `ENROLLMENT_ENABLED` | `"false"` refuses new devices. Enrolled devices keep working |
+| `WORKER_BASE_URL`, `GMAIL_WEBHOOK_AUDIENCE` | The relay's own address and Gmail webhook URL |
+| `PUBSUB_PUSH_SA_EMAIL`, `PUBSUB_SUBSCRIPTION_NAME`, `GMAIL_PUBSUB_TOPIC` | Pub/Sub identities; the last two are full `projects/...` names |
+| `GOOGLE_WORKER_CLIENT_ID`, `MICROSOFT_WORKER_CLIENT_ID` | Worker OAuth clients |
+| `ALLOWED_GOOGLE_REDIRECT_URI`, `ALLOWED_MICROSOFT_REDIRECT_URI` | The only redirect addresses accepted at account enrollment |
 
-Create the `dev` and `prod` D1 databases, record their `database_id` values in `worker/wrangler.local.toml` (`[[d1_databases]]`, `[[env.dev.d1_databases]]`, `[[env.prod.d1_databases]]`), and apply `worker/migrations/0001_initial.sql` (creates `device_public_keys`, `attest_challenges` + `idx_attest_challenges_expires`, `webhook_routes` + `idx_webhook_routes_lookup` + `idx_webhook_routes_status_renewal`, `replay_nonces` + `idx_replay_nonces_expires`, and `cron_state`):
+A variable change takes effect at the next `wrangler deploy`.
+
+## 4. iOS Build Settings
+
+`WORKER_HOST` differs per configuration (`Debug`, `Release`). Xcode's **Run** builds `Debug`; an archive or a `-configuration Release` build uses `Release`. The app needs no paid Apple capability, so a free Apple ID can sign it.
+
+## 5. Cloudflare D1 Database & Migrations
+
+Create the `dev` and `prod` D1 databases, record their `database_id` values in `worker/wrangler.local.toml` (`[[d1_databases]]`, `[[env.dev.d1_databases]]`, `[[env.prod.d1_databases]]`), and apply `worker/migrations/0001_initial.sql`:
 
 ```bash
 npx --prefix worker wrangler d1 create rook-relay-dev -c worker/wrangler.local.toml
 npx --prefix worker wrangler d1 create rook-relay-prod -c worker/wrangler.local.toml
 
-npx --prefix worker wrangler d1 migrations apply rook-relay-dev -c worker/wrangler.local.toml --remote --env dev
-npx --prefix worker wrangler d1 migrations apply rook-relay-prod -c worker/wrangler.local.toml --remote --env prod
+npx --prefix worker wrangler d1 migrations apply rook-relay-dev -c worker/wrangler.local.toml --env dev --remote
+npx --prefix worker wrangler d1 migrations apply rook-relay-prod -c worker/wrangler.local.toml --env prod --remote
 ```
 
-## 5. Cloudflare Worker Secrets
+## 6. Cloudflare Worker Secrets
 
-Upload all secrets per environment (`--env dev` or `--env prod`) from the repo root using `-c worker/wrangler.local.toml`:
+Upload secrets per environment (`--env dev` or `--env prod`) from the repo root:
 
 ```bash
-npx --prefix worker wrangler secret put APNS_AUTH_KEY -c worker/wrangler.local.toml --env prod
+npx --prefix worker wrangler secret put ENROLL_SECRET -c worker/wrangler.local.toml --env prod
 npx --prefix worker wrangler secret put TOKEN_ENCRYPTION_KEY_V1 -c worker/wrangler.local.toml --env prod
 npx --prefix worker wrangler secret put WEBHOOK_LOOKUP_HMAC_KEY -c worker/wrangler.local.toml --env prod
 npx --prefix worker wrangler secret put GOOGLE_WORKER_CLIENT_SECRET -c worker/wrangler.local.toml --env prod
 npx --prefix worker wrangler secret put MICROSOFT_WORKER_CLIENT_SECRET -c worker/wrangler.local.toml --env prod
+npx --prefix worker wrangler secret put APNS_AUTH_KEY -c worker/wrangler.local.toml --env prod < <path to Bark's .p8 file>
 ```
 
-- `APNS_AUTH_KEY`: Contents of the Apple APNs `.p8` private key.
-- `TOKEN_ENCRYPTION_KEY_V1`: 32-byte random key (Base64 or 64-char hex) for AES-256-GCM refresh-token encryption.
-- `WEBHOOK_LOOKUP_HMAC_KEY`: 32-byte random key for keyed HMAC-SHA256 email lookup hashes in D1/DO.
+- `APNS_AUTH_KEY`: the push key that Bark's developer publishes with each [`Finb/bark-server` release](https://github.com/Finb/bark-server/releases/latest). Keep the file outside the repository.
+- `ENROLL_SECRET`: at least 32 characters (`openssl rand -base64 32`). A device needs it once, to register. Without it, or if it is shorter, registration answers `503`.
+- `TOKEN_ENCRYPTION_KEY_V1`: 32-byte random key (Base64 or 64-character hex) for AES-256-GCM encryption of refresh tokens and the Bark setup.
+- `WEBHOOK_LOOKUP_HMAC_KEY`: 32-byte random key for keyed HMAC-SHA256 lookup hashes (mail addresses, Bark addresses and push tokens).
 
-## 6. Key Rotation Runbooks
+## 7. Device Lifecycle
 
-### Rotating the APNs `.p8` Key
+- A device registers once with `ENROLL_SECRET` and then signs every request with its own P-256 key.
+- A daily cron (03:00 UTC) removes devices that are revoked or have sent no signed request for 30 days. Removal stops their watches and deletes their tokens, routes and device row.
+- A newer registration of the same phone (same Bark address or push token) retires the older one at once.
+- If the Bark setup is cleared after repeated rejected pushes and not restored within 14 days, the relay removes that device's mail accounts. The device stays registered.
 
-1. Generate a new APNs `.p8` key in the Apple Developer portal (do not revoke the old key yet).
-2. Update `APNS_KEY_ID` in `worker/wrangler.local.toml` for the target environment and deploy, OR update `APNS_AUTH_KEY` via `npx --prefix worker wrangler secret put APNS_AUTH_KEY -c worker/wrangler.local.toml --env prod` immediately alongside the `APNS_KEY_ID` deploy.
-3. Verify badge pushes succeed (see `docs/spikes/README.md`).
-4. Revoke the old `.p8` key in the Apple Developer portal.
+### Lost phone or full device list
 
-### Rotating `TOKEN_ENCRYPTION_KEY_V1` → `TOKEN_ENCRYPTION_KEY_V2`
+List devices:
 
-1. Generate a new 32-byte key and upload it as `TOKEN_ENCRYPTION_KEY_V2` via `npx --prefix worker wrangler secret put TOKEN_ENCRYPTION_KEY_V2 -c worker/wrangler.local.toml --env prod` while keeping `TOKEN_ENCRYPTION_KEY_V1` present.
-2. Deploy the Worker update that encrypts new/refreshed tokens under `key_version = 2` while decrypting existing rows using `key_version` (`1` or `2`).
-3. Allow active `UserRelayDO` instances to re-encrypt on refresh/cron, or trigger a background re-encryption sweep across `UserRelayDO` records.
-4. Once zero rows remain on `key_version = 1`, delete `TOKEN_ENCRYPTION_KEY_V1` via `npx --prefix worker wrangler secret delete TOKEN_ENCRYPTION_KEY_V1 -c worker/wrangler.local.toml --env prod`.
+```bash
+npx --prefix worker wrangler d1 execute rook-relay-prod -c worker/wrangler.local.toml --env prod --remote --command "SELECT device_id, datetime(created_at,'unixepoch') AS created, datetime(last_seen_at,'unixepoch') AS last_seen, revoked_at FROM device_public_keys"
+```
+
+Revoke one:
+
+```bash
+npx --prefix worker wrangler d1 execute rook-relay-prod -c worker/wrangler.local.toml --env prod --remote --command "UPDATE device_public_keys SET revoked_at = unixepoch() WHERE device_id = '<id>'"
+```
+
+Revoking blocks the device and frees its place at once. The next daily cron wipes its tokens. To cut mail access immediately, also remove the relay app's access in the Google or Microsoft account (this affects every device that uses that account).
+
+**Never `DELETE` the row by hand.** That leaves its mail tokens in the Durable Object. Changing `ENROLL_SECRET` affects only new registrations.
+
+## 8. Key Rotation Runbooks
+
+### Bark's push key
+
+Needed when Bark's developer replaces the published key: every badge stops, a test push says Apple rejected the key, and the log shows `push_key_rejected`.
+
+1. Download the new `.p8` from the newest [`Finb/bark-server` release](https://github.com/Finb/bark-server/releases/latest). The file name is `AuthKey_<Key ID>_<Team ID>.p8`.
+2. Put the Key ID in `APNS_KEY_ID` and the Team ID in `APNS_TEAM_ID` in `worker/wrangler.local.toml`.
+3. Upload it and deploy:
+   ```bash
+   npx --prefix worker wrangler secret put APNS_AUTH_KEY -c worker/wrangler.local.toml --env prod < <path to the new .p8 file>
+   npx --prefix worker wrangler deploy -c worker/wrangler.local.toml --env prod
+   ```
+4. The relay keeps its Apple sign-in token for 45 minutes. If you replaced a wrong key without a new Key ID, wait up to 45 minutes.
+5. In Rook, tap **Send Test Push**.
+
+### `ENROLL_SECRET`
+
+```bash
+npx --prefix worker wrangler secret put ENROLL_SECRET -c worker/wrangler.local.toml --env prod
+```
+
+Enrolled devices are not affected. To remove one, see [Lost phone or full device list](#lost-phone-or-full-device-list).
+
+### Bark address or encryption key
+
+**Encryption key only:** in Rook tap **Generate** > **Replace Key**, then **Save Bark Settings**, then **Copy Key (60s)**. Paste it into Bark's **Encryption Settings**, tap **Done**, and tap **Send Test Push** in Rook. Bark shows **Decryption Failed** between the save and the paste.
+
+**Leaked Bark address:**
+
+1. In Rook tap **Unregister Device**. This removes the device and its accounts from the relay and deletes the saved address and key.
+2. Enter the enrollment secret, tap **Generate**, then **Save Bark Settings**. Rook makes a new address.
+3. Tap **Add to Bark**, then delete the old address from Bark's **Server List**.
+4. Give Bark the new encryption key, send a test push, turn on **Immediate Push Badges** and sign in to each account again.
+
+### `WEBHOOK_LOOKUP_HMAC_KEY`
+
+Upload the new key with `wrangler secret put`. Then, on each phone:
+
+1. In Rook tap **Save Bark Settings**, then open Bark. Until you do, Bark's registration answers `404`.
+2. Switch **Immediate Push Badges** off and on. Gmail notifications are matched through this key, so each account has to sign in again.
+
+### `TOKEN_ENCRYPTION_KEY_V1` → `TOKEN_ENCRYPTION_KEY_V2`
+
+1. Generate a new 32-byte key, save a copy, and upload it while keeping `TOKEN_ENCRYPTION_KEY_V1` present:
+   ```bash
+   npx --prefix worker wrangler secret put TOKEN_ENCRYPTION_KEY_V2 -c worker/wrangler.local.toml --env prod
+   ```
+2. New writes now use version 2. The daily cron re-encrypts stored refresh tokens, `enc_bark_config` and `enc_bark_token`.
+3. Wait for several daily runs and check the log for `token_key_reencrypt_failed` and `bark_key_reencrypt_failed`. No command counts the rows still on version 1, so keep the old key if in doubt.
+4. Then delete it:
+   ```bash
+   npx --prefix worker wrangler secret delete TOKEN_ENCRYPTION_KEY_V1 -c worker/wrangler.local.toml --env prod
+   ```
+   Anything still encrypted with it becomes unreadable: sign in to push again and save the Bark setup again.
+
+### Microsoft or Google client secret
+
+Create a new secret in the Entra or Google console, upload it with `wrangler secret put` (`MICROSOFT_WORKER_CLIENT_SECRET` or `GOOGLE_WORKER_CLIENT_SECRET`), check that push still updates, then delete the old one. Microsoft secrets expire after 24 months at most.
