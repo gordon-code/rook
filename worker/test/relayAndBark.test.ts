@@ -387,7 +387,12 @@ describe("Bark secrets at rest", () => {
         unreadCount: 2,
       });
       await storeUnderV1(deviceId, state);
-      state.storage.sql.exec("UPDATE device_state SET enc_bark_token = 'AAAA' WHERE id = 1");
+      const otherKey = { TOKEN_ENCRYPTION_KEY_V1: "ab".repeat(32) };
+      const unreadable = await encryptBarkToken(otherKey, deviceId, TOKEN_A);
+      state.storage.sql.exec(
+        "UPDATE device_state SET enc_bark_token = ? WHERE id = 1",
+        unreadable.ciphertext,
+      );
 
       expect(await instance.setBarkConfig(config, deviceId, "lk")).toBe(true);
       expect(sendBadgePush).not.toHaveBeenCalled();
