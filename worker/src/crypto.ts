@@ -1,4 +1,4 @@
-import type { ProviderKind, SecurityAuditEvent } from "./types";
+import type { BarkConfig, ProviderKind, SecurityAuditEvent } from "./types";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -109,14 +109,6 @@ export async function sha256Hex(data: Uint8Array | string): Promise<string> {
   return bytesToHex(await sha256Bytes(data));
 }
 
-export async function accountHash(
-  provider: ProviderKind,
-  providerSubject: string,
-): Promise<string> {
-  const hex = await sha256Hex(`${provider}|${providerSubject}`);
-  return hex.slice(0, 16);
-}
-
 export function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) {
     return false;
@@ -212,22 +204,21 @@ function resolveEncryptionKeyForVersion(
   throw new Error(`Unsupported token encryption key version: ${String(version)}`);
 }
 
-export async function encryptRefreshToken(
+async function encryptWithAad(
   env: TokenEncryptionKeyEnv,
-  aadParams: TokenAadParams,
-  plaintextToken: string,
+  aad: Uint8Array,
+  plaintext: string,
   requestedVersion?: 1 | 2,
 ): Promise<{ ciphertext: string; keyVersion: number }> {
   const keyVersion = requestedVersion ?? (env.TOKEN_ENCRYPTION_KEY_V2?.trim() ? 2 : 1);
   const rawKey = resolveEncryptionKeyForVersion(env, keyVersion);
   const key = await importAesGcmKey(rawKey);
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const aad = buildTokenAad(aadParams);
 
   const encrypted = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv, additionalData: aad },
     key,
-    textEncoder.encode(plaintextToken),
+    textEncoder.encode(plaintext),
   );
 
   return {
@@ -236,9 +227,9 @@ export async function encryptRefreshToken(
   };
 }
 
-export async function decryptRefreshToken(
+async function decryptWithAad(
   env: TokenEncryptionKeyEnv,
-  aadParams: TokenAadParams,
+  aad: Uint8Array,
   storedCiphertext: string,
   keyVersion: number,
 ): Promise<string> {
@@ -253,7 +244,6 @@ export async function decryptRefreshToken(
   const ciphertext = base64UrlDecode(parts[1]);
   const rawKey = resolveEncryptionKeyForVersion(env, keyVersion);
   const key = await importAesGcmKey(rawKey);
-  const aad = buildTokenAad(aadParams);
 
   const decrypted = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv, additionalData: aad },
@@ -261,6 +251,59 @@ export async function decryptRefreshToken(
     ciphertext,
   );
   return textDecoder.decode(decrypted);
+}
+
+export async function encryptRefreshToken(
+  env: TokenEncryptionKeyEnv,
+  aadParams: TokenAadParams,
+  plaintextToken: string,
+  requestedVersion?: 1 | 2,
+): Promise<{ ciphertext: string; keyVersion: number }> {
+  return encryptWithAad(env, buildTokenAad(aadParams), plaintextToken, requestedVersion);
+}
+
+export async function decryptRefreshToken(
+  env: TokenEncryptionKeyEnv,
+  aadParams: TokenAadParams,
+  storedCiphertext: string,
+  keyVersion: number,
+): Promise<string> {
+  return decryptWithAad(env, buildTokenAad(aadParams), storedCiphertext, keyVersion);
+}
+
+export async function encryptBarkConfig(
+  env: TokenEncryptionKeyEnv,
+  deviceId: string,
+  config: BarkConfig,
+): Promise<{ ciphertext: string; keyVersion: number }> {
+  return encryptWithAad(env, buildBarkConfigAad(deviceId), JSON.stringify(config));
+}
+
+export async function decryptBarkConfig(
+  env: TokenEncryptionKeyEnv,
+  deviceId: string,
+  ciphertext: string,
+  keyVersion: number,
+): Promise<BarkConfig> {
+  const plaintext = await decryptWithAad(env, buildBarkConfigAad(deviceId), ciphertext, keyVersion);
+  return JSON.parse(plaintext) as BarkConfig;
+}
+
+export async function encryptBarkToken(
+  env: TokenEncryptionKeyEnv,
+  deviceId: string,
+  token: string,
+): Promise<{ ciphertext: string; keyVersion: number }> {
+  return encryptWithAad(env, buildBarkTokenAad(deviceId), token);
+}
+
+export async function decryptBarkToken(
+  env: TokenEncryptionKeyEnv,
+  deviceId: string,
+  ciphertext: string,
+  keyVersion: number,
+): Promise<string> {
+  return decryptWithAad(env, buildBarkTokenAad(deviceId), ciphertext, keyVersion);
 }
 
 export function stripPemHeaders(pem: string): Uint8Array {

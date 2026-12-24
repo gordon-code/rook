@@ -1,7 +1,6 @@
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  accountHash,
   apnsTokenHashPrefix,
   base64Decode,
   base64UrlDecode,
@@ -95,7 +94,7 @@ describe("crypto vault & helpers", () => {
     ).rejects.toThrow();
   });
 
-  it("computes deterministic keyed HMAC lookup keys and 16-char accountHash", async () => {
+  it("computes deterministic keyed HMAC lookup keys", async () => {
     const k1 = await computeWebhookLookupKey(
       typedEnv.WEBHOOK_LOOKUP_HMAC_KEY,
       "  Alice.Smith@Example.COM ",
@@ -110,8 +109,6 @@ describe("crypto vault & helpers", () => {
     expect(k1).toMatch(/^[0-9a-f]{64}$/);
     expect(k1).not.toBe(k3);
 
-    const hash = await accountHash("gmail", "1092837465");
-    expect(hash).toMatch(/^[0-9a-f]{16}$/);
     expect(timingSafeEqualHex(k1, k2)).toBe(true);
     expect(timingSafeEqualHex(k1, k3)).toBe(false);
   });

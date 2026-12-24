@@ -10,6 +10,7 @@ import type { Env } from "../types";
 const MAX_SIGNED_BODY_BYTES = 32_768;
 const TIMESTAMP_TOLERANCE_SECONDS = 60;
 const NONCE_TTL_SECONDS = 180; // >= now + 180 per security constraint
+const LAST_SEEN_GRANULARITY_SECONDS = 3600; // at most one last_seen_at write an hour
 const NONCE_REGEX = /^[A-Za-z0-9_-]{16,128}$/;
 const INTEGER_REGEX = /^-?\d+$/;
 
@@ -23,7 +24,7 @@ export type DeviceAuthResult =
   | { ok: true; context: AuthenticatedDeviceContext }
   | { ok: false; response: Response };
 
-function hasUnnormalizedPath(rawUrl: string, parsedPathname: string): boolean {
+export function hasUnnormalizedPath(rawUrl: string, parsedPathname: string): boolean {
   if (parsedPathname.includes("//") || parsedPathname.includes("..")) {
     return true;
   }
@@ -111,7 +112,7 @@ export async function verifySignedDeviceRequest(
   }
 
   const deviceRow = await env.DB.prepare(
-    "SELECT public_key_jwk FROM device_public_keys WHERE device_id = ?",
+    "SELECT public_key_jwk FROM device_public_keys WHERE device_id = ? AND revoked_at IS NULL",
   )
     .bind(deviceId)
     .first<{ public_key_jwk: string }>();
@@ -191,6 +192,22 @@ export async function verifySignedDeviceRequest(
     } else {
       return rejectAuth("nonce_store_error", 500, url.pathname, deviceId);
     }
+  }
+
+  try {
+    await env.DB.prepare(
+      "UPDATE device_public_keys SET last_seen_at = ? WHERE device_id = ? AND last_seen_at < ?",
+    )
+      .bind(nowSec, deviceId, nowSec - LAST_SEEN_GRANULARITY_SECONDS)
+      .run();
+  } catch (err) {
+    logSecurityEvent({
+      event: "device_last_seen_update_failed",
+      outcome: "error",
+      reason: err instanceof Error ? err.message : "last_seen_error",
+      deviceId,
+      path: url.pathname,
+    });
   }
 
   return {

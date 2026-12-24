@@ -5,11 +5,6 @@ export type ProviderKind = "gmail" | "graph";
 
 export type AccountStatus = "active" | "reauth_required";
 
-export type ApnsSendResult =
-  | { status: "ok" }
-  | { status: "invalid_token"; reason: string }
-  | { status: "error"; httpStatus: number; reason: string };
-
 export type PushSendResult =
   | { status: "ok" }
   | { status: "invalid_token"; reason: string }
@@ -46,7 +41,6 @@ export interface Env {
   ENROLL_RATE_LIMITER: RateLimit;
 
   ENVIRONMENT: string;
-  ALLOW_SIMULATOR_ATTEST_BYPASS: string;
 
   TOKEN_ENCRYPTION_KEY_V1: string;
   TOKEN_ENCRYPTION_KEY_V2?: string;
@@ -102,7 +96,7 @@ export type RegisterAccountResult =
     }
   | {
       ok: false;
-      status: 400 | 403 | 409 | 502;
+      status: 400 | 401 | 403 | 409 | 502;
       error: string;
     };
 

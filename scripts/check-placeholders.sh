@@ -35,7 +35,7 @@ from pathlib import Path
 project_path, wrangler_path, info_path, entitlements_path = sys.argv[1:]
 
 HOSTS = {"dev-relay.example.com", "relay.example.com"}
-URL_HOSTS = HOSTS | {"api.push.apple.com", "api.sandbox.push.apple.com", "api.day.app"}
+URL_HOSTS = HOSTS | {"api.push.apple.com"}
 UUIDS = {f"00000000-0000-0000-0000-00000000000{n}" for n in range(3)}
 # Microsoft's shared tenant for personal accounts; the same for every app.
 PUBLIC_UUIDS = {"9188040d-6c67-4c5b-b112-36a304b66dad"}
@@ -47,8 +47,12 @@ PLACEHOLDERS = {
     "GOOGLE_WORKER_CLIENT_ID": "PLACEHOLDER_GOOGLE_WORKER_CLIENT_ID.apps.googleusercontent.com",
     "MICROSOFT_IOS_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
     "MICROSOFT_WORKER_CLIENT_ID": "00000000-0000-0000-0000-000000000002",
-    "APNS_KEY_ID": "PLACEHOLDER_APNS_KEY_ID",
-    "APNS_TEAM_ID": "PLACEHOLDER_TEAM_ID",
+    # The Bark app's published push identifiers and Apple's production host. They are public
+    # and the same for every deployment, so they are required as they are.
+    "APNS_HOST": "https://api.push.apple.com",
+    "APNS_KEY_ID": "LH4T9V5U4R",
+    "APNS_TEAM_ID": "5U8LBRXG3A",
+    "APNS_BUNDLE_ID": "me.fin.bark",
 }
 TEMPLATES = {
     "aps-environment": "$(APS_ENVIRONMENT)",
@@ -58,7 +62,15 @@ GOOGLE_CLOUD_KEYS = {"PUBSUB_PUSH_SA_EMAIL", "PUBSUB_SUBSCRIPTION_NAME", "GMAIL_
 
 IOS_IDS = [key for key in PLACEHOLDERS if not key.startswith("APNS_")]
 REQUIRED_IOS = [*IOS_IDS, "WORKER_HOST"]
-REQUIRED_WORKER = ["GOOGLE_WORKER_CLIENT_ID", "MICROSOFT_WORKER_CLIENT_ID", "WORKER_BASE_URL"]
+REQUIRED_WORKER = [
+    "GOOGLE_WORKER_CLIENT_ID",
+    "MICROSOFT_WORKER_CLIENT_ID",
+    "WORKER_BASE_URL",
+    "APNS_HOST",
+    "APNS_KEY_ID",
+    "APNS_TEAM_ID",
+    "APNS_BUNDLE_ID",
+]
 
 FORBIDDEN_IOS = {
     "configFiles",
@@ -173,6 +185,9 @@ with open(wrangler_path, "rb") as handle:
     wrangler = tomllib.load(handle)
 check_common(wrangler_path, wrangler)
 for path, key, value in walk(wrangler):
+    # A bundle ID, although it reads like a hostname.
+    if key == "APNS_BUNDLE_ID" and value == PLACEHOLDERS[key]:
+        continue
     if isinstance(value, str) and (HEX_ID.match(value) or BARE_HOST.match(value)) and value not in HOSTS:
         errors.append(f"{wrangler_path}: {'.'.join(map(str, path))}: looks like a real ID or hostname")
 for path, key, value in all_keys(wrangler):

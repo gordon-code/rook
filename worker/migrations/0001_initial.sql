@@ -4,9 +4,18 @@
 CREATE TABLE IF NOT EXISTS device_public_keys (
   device_id TEXT PRIMARY KEY,
   public_key_jwk TEXT NOT NULL UNIQUE,
-  attest_key_id TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  bark_key_lookup TEXT,
+  bark_token_lookup TEXT,
+  revoked_at INTEGER
 );
+
+CREATE INDEX IF NOT EXISTS idx_device_public_keys_bark
+  ON device_public_keys (bark_key_lookup);
+
+CREATE INDEX IF NOT EXISTS idx_device_public_keys_bark_token
+  ON device_public_keys (bark_token_lookup);
 
 CREATE TABLE IF NOT EXISTS attest_challenges (
   challenge TEXT PRIMARY KEY,

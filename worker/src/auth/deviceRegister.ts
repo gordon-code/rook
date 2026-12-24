@@ -159,6 +159,44 @@ function maxEnrolledDevices(env: Env): number {
   return parsed > 0 ? parsed : DEFAULT_MAX_ENROLLED_DEVICES;
 }
 
+/** Blocks the device at once: signed requests and Bark calls stop matching its row. */
+export async function revokeDevice(env: Env, deviceId: string): Promise<void> {
+  await env.DB.prepare(
+    "UPDATE device_public_keys SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL",
+  )
+    .bind(Math.floor(Date.now() / 1000), deviceId)
+    .run();
+}
+
+// The row goes last, so that the daily cron retries a teardown that failed.
+export async function retireDevice(env: Env, deviceId: string): Promise<void> {
+  await revokeDevice(env, deviceId);
+  const stub = env.USER_RELAY_DO.get(env.USER_RELAY_DO.idFromName(deviceId));
+  await stub.teardownDevice(deviceId);
+  await env.DB.prepare("DELETE FROM device_public_keys WHERE device_id = ?")
+    .bind(deviceId)
+    .run();
+}
+
+/** Retires devices whose rows are already revoked. Failures are logged and left to the cron. */
+export async function retireRevokedDevices(
+  env: Env,
+  rows: ReadonlyArray<{ device_id: string }>,
+): Promise<void> {
+  for (const { device_id: deviceId } of rows) {
+    try {
+      await retireDevice(env, deviceId);
+    } catch (err) {
+      logSecurityEvent({
+        event: "device_retire_failed",
+        outcome: "error",
+        reason: err instanceof Error ? err.message : "retire_error",
+        deviceId,
+      });
+    }
+  }
+}
+
 export async function handleRegister(request: Request, env: Env): Promise<Response> {
   const path = "/v1/devices/register";
   const rejected = "device_register_rejected";

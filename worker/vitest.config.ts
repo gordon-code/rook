@@ -25,18 +25,20 @@ export default defineConfig({
           bindings: {
             TEST_MIGRATIONS: migrations,
             ENVIRONMENT: "dev",
-            ALLOW_SIMULATOR_ATTEST_BYPASS: "false",
+            ENROLL_SECRET: "test-enroll-secret-not-a-real-value-0123456789",
+            MAX_ENROLLED_DEVICES: "5",
+            ENROLLMENT_ENABLED: "true",
             TOKEN_ENCRYPTION_KEY_V1:
               "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             TOKEN_ENCRYPTION_KEY_V2:
               "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
             WEBHOOK_LOOKUP_HMAC_KEY:
               "test-hmac-lookup-key-0123456789abcdef0123456789abcdef",
-            APNS_HOST: "https://api.sandbox.push.apple.com",
+            APNS_HOST: "https://api.push.apple.com",
             APNS_AUTH_KEY: TEST_APNS_P8_KEY,
-            APNS_KEY_ID: "TESTKEY123",
-            APNS_TEAM_ID: "TEAM123456",
-            APNS_BUNDLE_ID: "com.rookmail.Rook",
+            APNS_KEY_ID: "LH4T9V5U4R",
+            APNS_TEAM_ID: "5U8LBRXG3A",
+            APNS_BUNDLE_ID: "me.fin.bark",
             WORKER_BASE_URL: "https://dev-relay.example.com",
             GMAIL_WEBHOOK_AUDIENCE: "https://dev-relay.example.com/webhooks/gmail",
             PUBSUB_PUSH_SA_EMAIL: "rook-pubsub@test-project.iam.gserviceaccount.com",
