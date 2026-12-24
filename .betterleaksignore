@@ -4,6 +4,3 @@
 # The word "pass" in user:pass@ URLs that tests expect to be rejected:
 # worker/test/crypto.test.ts, GraphProviderTests.swift
 d74ff0ee8da3b9806b18c877dbf29bbde50b5bd8e4dad7a3a725000feb82e8f1
-
-# Part of Apple's public App Attest root certificate: worker/src/auth/appAttest.ts
-7f0b31470790aab7706c973697b269d3774c5a7187f2d9b4937ebb4cd6479582
