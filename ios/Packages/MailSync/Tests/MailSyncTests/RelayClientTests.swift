@@ -796,6 +796,89 @@ final class RelayClientTests: XCTestCase {
     XCTAssertTrue(requests.isEmpty)
   }
 
+  // MARK: - Push Toggle Order
+
+  private static let toggleAccounts = ["a", "b"].map { name in
+    Account(
+      provider: .gmail,
+      providerSubject: name,
+      email: "\(name)@example.com",
+      displayName: name
+    )
+  }
+
+  /// A toggle that records each step, failing those named in `failing`.
+  private func makeToggle(
+    log: OSAllocatedUnfairLock<[String]>,
+    failing: Set<String> = []
+  ) -> PushBadgeToggle {
+    let step: @Sendable (String) throws -> Void = { name in
+      log.withLock { $0.append(name) }
+      if failing.contains(name) { throw RelayClientError.httpError(500) }
+    }
+    return PushBadgeToggle(
+      sendBarkConfig: { try step("send config") },
+      clearBarkConfig: { try step("clear config") },
+      enroll: { try step("enroll \($0.providerSubject)") },
+      disenroll: { try step("remove \($0.providerSubject)") },
+      setEnabled: { enabled in log.withLock { $0.append("enabled \(enabled)") } }
+    )
+  }
+
+  func testTogglingPushOffThenOnSendsTheConfigBeforeAnyAccount() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log)
+
+    try await toggle.disable(accounts: Self.toggleAccounts)
+    try await toggle.enable(accounts: Self.toggleAccounts)
+
+    XCTAssertEqual(
+      log.withLock { $0 },
+      [
+        "clear config", "remove a", "remove b", "enabled false",
+        "send config", "enroll a", "enroll b", "enabled true",
+      ]
+    )
+  }
+
+  func testTurningPushOffClearsTheConfigBeforeRemovingAccounts() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    // Clearing is best effort: the accounts are still removed when it fails.
+    try await makeToggle(log: log, failing: ["clear config"])
+      .disable(accounts: Self.toggleAccounts)
+
+    XCTAssertEqual(
+      log.withLock { $0 },
+      ["clear config", "remove a", "remove b", "enabled false"]
+    )
+  }
+
+  func testFailedEnrollmentRollsBackAndRethrows() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log, failing: ["enroll b"])
+
+    await assertThrows(.httpError(500)) {
+      try await toggle.enable(accounts: Self.toggleAccounts)
+    }
+
+    XCTAssertEqual(
+      log.withLock { $0 },
+      ["send config", "enroll a", "enroll b", "clear config", "remove a", "enabled false"]
+    )
+  }
+
+  func testFailedConfigSendEnrollsNothing() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log, failing: ["send config"])
+
+    await assertThrows(.httpError(500)) {
+      try await toggle.enable(accounts: Self.toggleAccounts)
+    }
+
+    XCTAssertEqual(log.withLock { $0 }, ["send config", "clear config", "enabled false"])
+  }
+
   // MARK: - Error Text
 
   func testEveryErrorHasItsOwnReadableDescription() {

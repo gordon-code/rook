@@ -2,6 +2,31 @@ import GRDB
 import MailCore
 import MailStore
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+/// What Settings shows about Bark push.
+public struct BarkSettingsSnapshot: Sendable, Equatable {
+  public let isDeviceRegistered: Bool
+  public let hasSavedCredentials: Bool
+  public let barkAddress: URL?
+  public let e2eeKey: String?
+  public let notice: PushNotice?
+
+  public init(
+    isDeviceRegistered: Bool,
+    hasSavedCredentials: Bool,
+    barkAddress: URL?,
+    e2eeKey: String?,
+    notice: PushNotice?
+  ) {
+    self.isDeviceRegistered = isDeviceRegistered
+    self.hasSavedCredentials = hasSavedCredentials
+    self.barkAddress = barkAddress
+    self.e2eeKey = e2eeKey
+    self.notice = notice
+  }
+}
 
 public struct SettingsActions: Sendable {
   public let onAddAccount: @Sendable (MailProviderKind) async throws -> Void
@@ -9,18 +34,38 @@ public struct SettingsActions: Sendable {
   public let onTogglePushBadges:
     @Sendable (_ enable: Bool, _ accounts: [Account]) async throws -> Void
   public let onFinishPushBadgeSetup: @Sendable (Account) async throws -> Void
+  public let onLoadBarkSnapshot: @Sendable () -> BarkSettingsSnapshot
+  public let onGenerateBarkE2EEKey: @Sendable () throws -> String
+  public let onSaveBarkPush:
+    @Sendable (_ enrollSecret: String?, _ e2eeKey: String, _ deliveryMode: BarkDeliveryMode)
+      async throws -> BarkSettingsSnapshot
+  public let onSendTestBarkPush: @Sendable () async throws -> Void
+  public let onUnregisterDevice: @Sendable () async throws -> BarkSettingsSnapshot
 
   public init(
     onAddAccount: @escaping @Sendable (MailProviderKind) async throws -> Void,
     onRemoveAccount: @escaping @Sendable (Account) async throws -> Void,
     onTogglePushBadges:
       @escaping @Sendable (_ enable: Bool, _ accounts: [Account]) async throws -> Void,
-    onFinishPushBadgeSetup: @escaping @Sendable (Account) async throws -> Void
+    onFinishPushBadgeSetup: @escaping @Sendable (Account) async throws -> Void,
+    onLoadBarkSnapshot: @escaping @Sendable () -> BarkSettingsSnapshot,
+    onGenerateBarkE2EEKey: @escaping @Sendable () throws -> String,
+    onSaveBarkPush:
+      @escaping @Sendable (
+        _ enrollSecret: String?, _ e2eeKey: String, _ deliveryMode: BarkDeliveryMode
+      ) async throws -> BarkSettingsSnapshot,
+    onSendTestBarkPush: @escaping @Sendable () async throws -> Void,
+    onUnregisterDevice: @escaping @Sendable () async throws -> BarkSettingsSnapshot
   ) {
     self.onAddAccount = onAddAccount
     self.onRemoveAccount = onRemoveAccount
     self.onTogglePushBadges = onTogglePushBadges
     self.onFinishPushBadgeSetup = onFinishPushBadgeSetup
+    self.onLoadBarkSnapshot = onLoadBarkSnapshot
+    self.onGenerateBarkE2EEKey = onGenerateBarkE2EEKey
+    self.onSaveBarkPush = onSaveBarkPush
+    self.onSendTestBarkPush = onSendTestBarkPush
+    self.onUnregisterDevice = onUnregisterDevice
   }
 }
 
@@ -36,6 +81,18 @@ public struct SettingsView: View {
   @State private var showAddAccountDialog: Bool = false
   @State private var accountPendingRemoval: Account?
   @State private var errorMessage: String?
+
+  @Environment(\.openURL) private var openURL
+  @State private var barkSnapshot: BarkSettingsSnapshot?
+  /// Held only while this screen is open, and cleared once the device is enrolled.
+  @State private var enrollSecret: String = ""
+  @State private var e2eeKey: String = ""
+  @State private var isE2EEKeyRevealed: Bool = false
+  @State private var barkDeliveryModeInput: BarkDeliveryMode = .passive
+  @State private var isSavingBark: Bool = false
+  @State private var barkMessage: String?
+  @State private var isConfirmingKeyReplacement: Bool = false
+  @State private var isConfirmingUnregister: Bool = false
 
   public init(
     database: MailDatabase,
@@ -144,9 +201,11 @@ public struct SettingsView: View {
           Text("Notifications")
         } footer: {
           Text(
-            "When enabled, a metadata-only push relay updates your app icon badge immediately without storing email bodies or subjects."
+            "Rook's relay sends your unread count, encrypted and with no email content, to the Bark app. On iOS 27 or later, a Shortcuts automation can set it as Rook's own icon badge."
           )
         }
+
+        barkSection
 
         Section("Triage & Reading") {
           Picker("Auto-Advance", selection: $appSettings.autoAdvanceDirection) {
@@ -204,7 +263,13 @@ public struct SettingsView: View {
         }
       }
       .onAppear {
-        appSettings = AppSettings.load()
+        let isFirstAppearance = barkSnapshot == nil
+        refreshPushState()
+        // Later appearances must not discard a generated key that is not saved yet.
+        if isFirstAppearance {
+          e2eeKey = barkSnapshot?.e2eeKey ?? ""
+          barkDeliveryModeInput = appSettings.barkDeliveryMode
+        }
         startAccountsObservation()
       }
       .onDisappear {
@@ -272,6 +337,288 @@ public struct SettingsView: View {
     }
   }
 
+  // MARK: - Bark Push
+
+  private var savedE2EEKey: String {
+    barkSnapshot?.e2eeKey ?? ""
+  }
+
+  private var barkSection: some View {
+    Section {
+      if let notice = barkSnapshot?.notice {
+        Label(noticeText(notice), systemImage: "exclamationmark.triangle.fill")
+          .font(.subheadline)
+          .foregroundStyle(.orange)
+          .accessibilityIdentifier("settings-push-notice")
+      }
+
+      enrollmentRows
+      barkServerRows
+      barkKeyRows
+
+      Picker("Alert Style", selection: $barkDeliveryModeInput) {
+        Text("Silent / Badge Sync").tag(BarkDeliveryMode.passive)
+        Text("Banner on New Mail").tag(BarkDeliveryMode.active)
+      }
+      .accessibilityIdentifier("settings-bark-delivery-picker")
+
+      barkActionRows
+    } header: {
+      Text("Bark Push")
+    } footer: {
+      Text(
+        "In Bark's Server List, delete api.day.app before you allow notifications. Keep this address private."
+      )
+    }
+  }
+
+  @ViewBuilder
+  private var enrollmentRows: some View {
+    let isRegistered = barkSnapshot?.isDeviceRegistered ?? false
+    Label(
+      isRegistered ? "Device enrolled" : "Not enrolled",
+      systemImage: isRegistered ? "checkmark.seal.fill" : "seal"
+    )
+    .foregroundStyle(isRegistered ? .green : .secondary)
+    .accessibilityIdentifier("settings-bark-status")
+
+    if !isRegistered {
+      SecureField("Relay Enrollment Secret", text: $enrollSecret)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .accessibilityIdentifier("settings-enroll-secret-field")
+    }
+  }
+
+  @ViewBuilder
+  private var barkServerRows: some View {
+    Button {
+      addToBark()
+    } label: {
+      Label("Add to Bark", systemImage: "plus.app")
+    }
+    .disabled(barkSnapshot?.barkAddress == nil)
+    .accessibilityIdentifier("settings-bark-add-button")
+
+    Button {
+      if let address = barkSnapshot?.barkAddress {
+        copyBriefly(address.absoluteString)
+      }
+    } label: {
+      Label("Copy Bark Address", systemImage: "doc.on.doc")
+    }
+    .disabled(barkSnapshot?.barkAddress == nil)
+    .accessibilityIdentifier("settings-bark-copy-address-button")
+  }
+
+  @ViewBuilder
+  private var barkKeyRows: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack {
+        Group {
+          if isE2EEKeyRevealed {
+            TextField("Encryption Key", text: $e2eeKey)
+              .font(.system(.footnote, design: .monospaced))
+          } else {
+            SecureField("Encryption Key", text: $e2eeKey)
+          }
+        }
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .accessibilityIdentifier("settings-bark-e2ee-key-field")
+
+        Button {
+          isE2EEKeyRevealed.toggle()
+        } label: {
+          Image(systemName: isE2EEKeyRevealed ? "eye.slash" : "eye")
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(isE2EEKeyRevealed ? "Hide Key" : "Show Key")
+        .accessibilityIdentifier("settings-bark-e2ee-reveal-toggle")
+      }
+      if e2eeKey != savedE2EEKey {
+        Text("Not saved yet")
+          .font(.caption)
+          .foregroundStyle(.orange)
+      }
+    }
+
+    Button {
+      if savedE2EEKey.isEmpty {
+        generateKey()
+      } else {
+        isConfirmingKeyReplacement = true
+      }
+    } label: {
+      Label("Generate", systemImage: "key")
+    }
+    .accessibilityIdentifier("settings-bark-generate-key-button")
+    .confirmationDialog(
+      "Replace the encryption key?",
+      isPresented: $isConfirmingKeyReplacement,
+      titleVisibility: .visible
+    ) {
+      Button("Replace Key", role: .destructive) { generateKey() }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text(
+        "Notifications will show Decryption Failed until you save here and paste the new key into Bark."
+      )
+    }
+
+    Button {
+      copyBriefly(e2eeKey)
+    } label: {
+      Label("Copy Key (60s)", systemImage: "doc.on.clipboard")
+    }
+    .disabled(e2eeKey.isEmpty)
+    .accessibilityIdentifier("settings-bark-copy-key-button")
+  }
+
+  @ViewBuilder
+  private var barkActionRows: some View {
+    Button {
+      Task { await saveBarkSettings() }
+    } label: {
+      HStack {
+        Text("Save Bark Settings")
+        if isSavingBark {
+          Spacer()
+          ProgressView()
+            .controlSize(.small)
+        }
+      }
+    }
+    .disabled(isSavingBark || e2eeKey.isEmpty)
+    .accessibilityIdentifier("settings-bark-save-button")
+
+    Button("Send Test Push") {
+      Task { await sendTestPush() }
+    }
+    .disabled(
+      !(barkSnapshot?.hasSavedCredentials == true && barkSnapshot?.isDeviceRegistered == true)
+    )
+    .accessibilityIdentifier("settings-bark-test-button")
+
+    if let barkMessage {
+      Text(barkMessage)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .accessibilityIdentifier("settings-bark-message")
+    }
+
+    if barkSnapshot?.isDeviceRegistered == true {
+      Button("Unregister Device", role: .destructive) {
+        isConfirmingUnregister = true
+      }
+      .accessibilityIdentifier("settings-bark-unregister-button")
+      .confirmationDialog(
+        "Unregister this iPhone?",
+        isPresented: $isConfirmingUnregister,
+        titleVisibility: .visible
+      ) {
+        Button("Unregister Device", role: .destructive) {
+          Task { await unregisterDevice() }
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: {
+        Text("Push turns off and the relay deletes this iPhone and its accounts.")
+      }
+    }
+  }
+
+  private func noticeText(_ notice: PushNotice) -> String {
+    switch notice {
+    case .barkNeedsSetup:
+      "Push is not set up on the relay. Tap Save Bark Settings, then open Bark once."
+    case .deviceRemoved:
+      "This iPhone was removed from the relay, usually after 30 days without opening Rook. Enter the enrollment secret and tap Save, then turn on Immediate Push Badges and sign in to each account again."
+    }
+  }
+
+  /// Re-reads what a push action may have changed, whether or not it succeeded.
+  private func refreshPushState() {
+    appSettings = AppSettings.load()
+    barkSnapshot = actions.onLoadBarkSnapshot()
+  }
+
+  /// Keeps a secret on this iPhone's clipboard for one minute only.
+  private func copyBriefly(_ value: String) {
+    UIPasteboard.general.setItems(
+      [[UTType.utf8PlainText.identifier: value]],
+      options: [.expirationDate: Date().addingTimeInterval(60), .localOnly: true]
+    )
+  }
+
+  private func addToBark() {
+    let unreserved = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+    guard
+      let address = barkSnapshot?.barkAddress?.absoluteString
+        .addingPercentEncoding(withAllowedCharacters: unreserved),
+      let url = URL(string: "bark://addServer?address=\(address)")
+    else {
+      return
+    }
+    openURL(url) { accepted in
+      if !accepted {
+        errorMessage = "Install Bark first."
+      }
+    }
+  }
+
+  private func generateKey() {
+    do {
+      e2eeKey = try actions.onGenerateBarkE2EEKey()
+      isE2EEKeyRevealed = true
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  private func saveBarkSettings() async {
+    isSavingBark = true
+    barkMessage = nil
+    defer { isSavingBark = false }
+    do {
+      _ = try await actions.onSaveBarkPush(
+        enrollSecret.isEmpty ? nil : enrollSecret,
+        e2eeKey,
+        barkDeliveryModeInput
+      )
+      enrollSecret = ""
+      refreshPushState()
+      barkMessage =
+        appSettings.pushBadgesEnabled ? "Saved." : "Saved. Now turn on Immediate Push Badges."
+    } catch {
+      refreshPushState()
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  private func sendTestPush() async {
+    barkMessage = nil
+    do {
+      try await actions.onSendTestBarkPush()
+      barkMessage = "Test push sent."
+    } catch {
+      barkMessage = error.localizedDescription
+    }
+    refreshPushState()
+  }
+
+  private func unregisterDevice() async {
+    barkMessage = nil
+    do {
+      _ = try await actions.onUnregisterDevice()
+      refreshPushState()
+      e2eeKey = savedE2EEKey
+      isE2EEKeyRevealed = false
+    } catch {
+      refreshPushState()
+      errorMessage = error.localizedDescription
+    }
+  }
+
   private func accountSubtitle(_ account: Account) -> String {
     let providerName = account.provider == .gmail ? "Google" : "Outlook.com"
     let pushText: String
@@ -301,14 +648,12 @@ public struct SettingsView: View {
     defer { isUpdatingPushBadges = false }
     do {
       try await actions.onTogglePushBadges(enable, accounts)
-      appSettings = AppSettings.load()
     } catch MailError.cancelled {
-      appSettings = AppSettings.load()
       errorMessage = "Push badge setup was cancelled. All changes were rolled back."
     } catch {
-      appSettings = AppSettings.load()
       errorMessage = error.localizedDescription
     }
+    refreshPushState()
   }
 
   private func finishPushSetup(for account: Account) async {
@@ -321,6 +666,7 @@ public struct SettingsView: View {
     } catch {
       errorMessage = error.localizedDescription
     }
+    refreshPushState()
   }
 
   private func addAccount(provider: MailProviderKind) async {
@@ -331,6 +677,7 @@ public struct SettingsView: View {
     } catch {
       errorMessage = error.localizedDescription
     }
+    refreshPushState()
   }
 
   private func removeAccount(_ account: Account) async {
@@ -339,5 +686,6 @@ public struct SettingsView: View {
     } catch {
       errorMessage = error.localizedDescription
     }
+    refreshPushState()
   }
 }
