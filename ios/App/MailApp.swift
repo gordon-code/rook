@@ -21,7 +21,6 @@ private final class AppRuntime: ObservableObject {
   private(set) var providers: [MailProviderKind: any MailProvider] = [:]
   private(set) var outboxProcessor: OutboxProcessor?
   private(set) var syncEngine: SyncEngine?
-  private(set) var deviceSigner: DeviceSigner?
   private(set) var relayClient: RelayClient?
   private var relayBaseURL: URL?
 
@@ -201,7 +200,6 @@ private final class AppRuntime: ObservableObject {
     self.providers = providers
     self.outboxProcessor = outboxProcessor
     self.syncEngine = syncEngine
-    self.deviceSigner = deviceSigner
     self.relayClient = relayClient
     self.relayBaseURL = relayURL
 
@@ -525,17 +523,17 @@ private final class AppRuntime: ObservableObject {
         let credentials = BarkCredentials(addressKey: addressKey, e2eeKey: e2eeKey)
         try KeychainStore.validateBarkCredentials(credentials)
         try await relayClient.ensureDeviceRegistered(enrollSecret: enrollSecret)
-        try keychainStore.saveBarkCredentials(credentials)
         try await relayClient.saveBarkConfig(
           addressKey: credentials.addressKey,
           e2eeKey: credentials.e2eeKey,
           deliveryMode: deliveryMode
         )
+        // Stored only once the relay has them, so what counts as saved matches the relay.
+        try keychainStore.saveBarkCredentials(credentials)
         var settings = AppSettings.load()
         settings.barkDeliveryMode = deliveryMode
         settings.pushNotice = nil
         settings.save()
-        return loadBarkSnapshot()
       },
       onSendTestBarkPush: {
         guard let relayClient else { throw MailError.networkUnavailable }
@@ -550,7 +548,6 @@ private final class AppRuntime: ObservableObject {
         // The owner removed the device on purpose, so there is nothing to explain.
         settings.pushNotice = nil
         settings.save()
-        return loadBarkSnapshot()
       }
     )
   }
@@ -748,8 +745,15 @@ private final class AppRuntime: ObservableObject {
       while !Task.isCancelled {
         let everyAccountSynced = await syncEngine.syncAllAccounts()
         if Task.isCancelled { break }
-        if everyAccountSynced || !AppSettings.load().pushBadgesEnabled {
+        if !AppSettings.load().pushBadgesEnabled {
           self?.startBadgeObservation()
+        } else if everyAccountSynced {
+          // A full sync skips accounts that need re-auth, so their stored counts may be stale.
+          let accounts = try? await self?.database?.fetchAccounts()
+          if Task.isCancelled { break }
+          if let accounts, !accounts.contains(where: { $0.authState == .needsReauth }) {
+            self?.startBadgeObservation()
+          }
         }
         let intervalSeconds: UInt64 = AppSettings.load().pushBadgesEnabled ? 120 : 60
         try? await Task.sleep(for: .seconds(intervalSeconds))

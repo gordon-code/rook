@@ -285,6 +285,11 @@ final class RookUITests: XCTestCase {
     ]
     for control in controls {
       XCTAssertTrue(scrollUntilHittable(control, direction: .up), "\(control) is not reachable")
+      // Checked while on screen, because the list drops rows that scroll away.
+      if control.identifier == "settings-bark-add-button" {
+        XCTAssertFalse(control.isEnabled, "No address yet")
+        XCTAssertTrue(app.staticTexts["Save Bark Settings first to get the address."].exists)
+      }
     }
     XCTAssertFalse(app.buttons["settings-bark-save-button"].isEnabled, "No key yet")
     XCTAssertFalse(app.buttons["settings-bark-test-button"].isEnabled, "Not enrolled")

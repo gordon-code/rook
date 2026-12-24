@@ -29,6 +29,7 @@ public enum KeychainError: Error, Sendable, Equatable {
   case unexpectedStatus(OSStatus)
   case invalidData
   case invalidAttribute
+  case invalidBarkCredentials
 }
 
 extension KeychainError: LocalizedError {
@@ -37,9 +38,11 @@ extension KeychainError: LocalizedError {
     case .unexpectedStatus(let status):
       "The iPhone Keychain failed (status \(status)). Unlock the iPhone and try again."
     case .invalidData:
-      "The Bark encryption key must be exactly 32 characters. Tap Generate to make a new one."
+      "The Keychain returned unreadable data. Restart Rook and try again."
     case .invalidAttribute:
-      "The Keychain item could not be stored with the required protection."
+      "The Keychain item could not be stored with the required protection. Restart Rook and try again."
+    case .invalidBarkCredentials:
+      "The Bark encryption key must be exactly 32 characters. Tap Generate to make a new one."
     }
   }
 }
@@ -395,7 +398,7 @@ public final class KeychainStore: Sendable {
     guard address.count == 43, address.allSatisfy(isBase64URL),
       key.count == 32, key.allSatisfy(printableASCII.contains)
     else {
-      throw KeychainError.invalidData
+      throw KeychainError.invalidBarkCredentials
     }
   }
 

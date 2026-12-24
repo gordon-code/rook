@@ -17,6 +17,7 @@ public enum RelayClientError: Error, Sendable, Equatable {
   case deviceLimitReached
   case rateLimited
   case pushKeyRejected
+  case barkConfigRejected
 }
 
 extension RelayClientError: LocalizedError {
@@ -43,13 +44,15 @@ extension RelayClientError: LocalizedError {
     case .enrollmentRejected:
       "The relay rejected the enrollment secret. Check it and try again."
     case .enrollmentClosed:
-      "The relay is not accepting new devices. Turn enrollment on for the relay, then try again."
+      "The relay is not accepting new devices. The relay's owner must turn enrollment on and set its enrollment secret."
     case .deviceLimitReached:
       "The relay has reached its device limit. Revoke an old device or raise the limit."
     case .rateLimited:
       "Too many requests. Wait a minute and try again."
     case .pushKeyRejected:
       "Apple rejected the relay's push key. Update the key by following the setup guide."
+    case .barkConfigRejected:
+      "The relay rejected the Bark settings. Check the encryption key, tap Save Bark Settings, then try again."
     }
   }
 }
@@ -323,9 +326,11 @@ public actor RelayClient {
     let body = try JSONEncoder().encode(
       BarkConfigRequest(addressKey: addressKey, e2eeKey: e2eeKey, deliveryMode: deliveryMode)
     )
-    let (_, http) = try await sendSigned(makeRequest("PUT", "v1/devices/me/bark"), body: body)
-    guard (200...299).contains(http.statusCode) else {
-      throw RelayClientError.httpError(http.statusCode)
+    let (data, http) = try await sendSigned(makeRequest("PUT", "v1/devices/me/bark"), body: body)
+    guard !(200...299).contains(http.statusCode) else { return }
+    switch (http.statusCode, Self.errorCode(in: data)) {
+    case (400, "invalid_bark_config"): throw RelayClientError.barkConfigRejected
+    default: throw RelayClientError.httpError(http.statusCode)
     }
   }
 
@@ -347,6 +352,7 @@ public actor RelayClient {
     switch (http.statusCode, Self.errorCode(in: data)) {
     case (400, "not_connected"): throw RelayClientError.barkNotConnected
     case (400, "not_configured"): throw RelayClientError.barkNotConfigured
+    case (400, "invalid_config"): throw RelayClientError.barkConfigRejected
     case (422, _): throw RelayClientError.barkNeedsReconnect
     case (429, _): throw RelayClientError.rateLimited
     case (502, "push_key_rejected"): throw RelayClientError.pushKeyRejected
@@ -355,7 +361,8 @@ public actor RelayClient {
   }
 
   public func unregisterDevice() async throws {
-    if isDeviceRegistered() {
+    let deviceId = try deviceSigner.loadDeviceId()
+    if let deviceId, !deviceId.isEmpty {
       do {
         let (_, http) = try await sendSigned(makeRequest("DELETE", "v1/devices/me"))
         guard http.statusCode == 200 else {
@@ -365,6 +372,8 @@ public actor RelayClient {
         // Already removed on the relay.
       }
     }
+    // An identity enrolled while the request was in flight must survive it.
+    guard try deviceSigner.loadDeviceId() == deviceId else { return }
     try deviceSigner.clearSavedDeviceIdentity()
     await disableAllAccountPush()
   }

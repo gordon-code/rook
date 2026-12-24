@@ -514,13 +514,19 @@ final class RelayClientTests: XCTestCase {
       ["address_key": "address-1", "e2ee_key": "key-1", "delivery_mode": "active"]
     )
 
-    serve { _ in (400, #"{"error":"invalid_bark_config"}"#) }
-    await assertThrows(.httpError(400)) {
-      try await env.client.saveBarkConfig(
-        addressKey: "address-1",
-        e2eeKey: "key-1",
-        deliveryMode: .passive
-      )
+    let failures: [(String, RelayClientError)] = [
+      ("invalid_bark_config", .barkConfigRejected),
+      ("invalid_json", .httpError(400)),
+    ]
+    for (code, expected) in failures {
+      serve { _ in (400, #"{"error":"\#(code)"}"#) }
+      await assertThrows(expected) {
+        try await env.client.saveBarkConfig(
+          addressKey: "address-1",
+          e2eeKey: "key-1",
+          deliveryMode: .passive
+        )
+      }
     }
   }
 
@@ -556,7 +562,7 @@ final class RelayClientTests: XCTestCase {
     let failures: [(Int, String, RelayClientError)] = [
       (400, "not_configured", .barkNotConfigured),
       (400, "not_connected", .barkNotConnected),
-      (400, "invalid_config", .httpError(400)),
+      (400, "invalid_config", .barkConfigRejected),
       (422, "invalid_device_token", .barkNeedsReconnect),
       (429, "rate_limited", .rateLimited),
       (502, "push_key_rejected", .pushKeyRejected),
@@ -606,6 +612,23 @@ final class RelayClientTests: XCTestCase {
       XCTAssertEqual(state, .active)
       XCTAssertEqual(env.removals.withLock { $0 }, 0)
     }
+  }
+
+  func testUnregisterDeviceKeepsAnIdentityEnrolledWhileInFlight() async throws {
+    let env = try await makeEnvironment()
+    let signer = env.signer
+    let key = try signer.publicKeyJWK()
+    serve { _ in
+      try? signer.saveDeviceId("dev-2")
+      return (200, #"{"ok":true}"#)
+    }
+
+    try await env.client.unregisterDevice()
+
+    XCTAssertEqual(try signer.loadDeviceId(), "dev-2")
+    XCTAssertEqual(try signer.publicKeyJWK(), key)
+    let state = try await pushState(env)
+    XCTAssertEqual(state, .active)
   }
 
   func testUnknownDeviceCleansUpOnceWhicheverRequestSeesIt() async throws {
@@ -807,14 +830,14 @@ final class RelayClientTests: XCTestCase {
     )
   }
 
-  /// A toggle that records each step, failing those named in `failing`.
+  /// A toggle that records each step, failing those named in `failing` with the given status.
   private func makeToggle(
     log: OSAllocatedUnfairLock<[String]>,
-    failing: Set<String> = []
+    failing: [String: Int] = [:]
   ) -> PushBadgeToggle {
     let step: @Sendable (String) throws -> Void = { name in
       log.withLock { $0.append(name) }
-      if failing.contains(name) { throw RelayClientError.httpError(500) }
+      if let status = failing[name] { throw RelayClientError.httpError(status) }
     }
     return PushBadgeToggle(
       sendBarkConfig: { try step("send config") },
@@ -845,7 +868,7 @@ final class RelayClientTests: XCTestCase {
     let log = OSAllocatedUnfairLock<[String]>(initialState: [])
 
     // Clearing is best effort: the accounts are still removed when it fails.
-    try await makeToggle(log: log, failing: ["clear config"])
+    try await makeToggle(log: log, failing: ["clear config": 500])
       .disable(accounts: Self.toggleAccounts)
 
     XCTAssertEqual(
@@ -854,9 +877,34 @@ final class RelayClientTests: XCTestCase {
     )
   }
 
+  func testTurningPushOffFinishesAfterClearingAndRethrowsTheFirstError() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log, failing: ["remove a": 502, "remove b": 503])
+
+    await assertThrows(.httpError(502)) {
+      try await toggle.disable(accounts: Self.toggleAccounts)
+    }
+
+    XCTAssertEqual(
+      log.withLock { $0 },
+      ["clear config", "remove a", "remove b", "enabled false"]
+    )
+  }
+
+  func testTurningPushOffStaysOnWhenClearingAndRemovingBothFail() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log, failing: ["clear config": 500, "remove a": 502])
+
+    await assertThrows(.httpError(502)) {
+      try await toggle.disable(accounts: Self.toggleAccounts)
+    }
+
+    XCTAssertEqual(log.withLock { $0 }, ["clear config", "remove a"])
+  }
+
   func testFailedEnrollmentRollsBackAndRethrows() async throws {
     let log = OSAllocatedUnfairLock<[String]>(initialState: [])
-    let toggle = makeToggle(log: log, failing: ["enroll b"])
+    let toggle = makeToggle(log: log, failing: ["enroll b": 500])
 
     await assertThrows(.httpError(500)) {
       try await toggle.enable(accounts: Self.toggleAccounts)
@@ -870,7 +918,7 @@ final class RelayClientTests: XCTestCase {
 
   func testFailedConfigSendEnrollsNothing() async throws {
     let log = OSAllocatedUnfairLock<[String]>(initialState: [])
-    let toggle = makeToggle(log: log, failing: ["send config"])
+    let toggle = makeToggle(log: log, failing: ["send config": 500])
 
     await assertThrows(.httpError(500)) {
       try await toggle.enable(accounts: Self.toggleAccounts)
@@ -897,6 +945,7 @@ final class RelayClientTests: XCTestCase {
       RelayClientError.deviceLimitReached,
       RelayClientError.rateLimited,
       RelayClientError.pushKeyRejected,
+      RelayClientError.barkConfigRejected,
       DeviceSignerError.keyGenerationFailed(-1),
       DeviceSignerError.keyExtractionFailed,
       DeviceSignerError.signingFailed,
@@ -915,6 +964,10 @@ final class RelayClientTests: XCTestCase {
     XCTAssertEqual(
       RelayClientError.pushKeyRejected.localizedDescription,
       "Apple rejected the relay's push key. Update the key by following the setup guide."
+    )
+    XCTAssertEqual(
+      RelayClientError.barkConfigRejected.localizedDescription,
+      "The relay rejected the Bark settings. Check the encryption key, tap Save Bark Settings, then try again."
     )
   }
 }

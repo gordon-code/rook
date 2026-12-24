@@ -148,12 +148,16 @@ final class AuthTests: XCTestCase {
     ]
     for credentials in invalid {
       XCTAssertThrowsError(try KeychainStore.validateBarkCredentials(credentials)) { error in
-        XCTAssertEqual(error as? KeychainError, .invalidData)
+        XCTAssertEqual(error as? KeychainError, .invalidBarkCredentials)
       }
     }
     XCTAssertEqual(
-      KeychainError.invalidData.localizedDescription,
+      KeychainError.invalidBarkCredentials.localizedDescription,
       "The Bark encryption key must be exactly 32 characters. Tap Generate to make a new one."
+    )
+    XCTAssertEqual(
+      KeychainError.invalidData.localizedDescription,
+      "The Keychain returned unreadable data. Restart Rook and try again."
     )
   }
 

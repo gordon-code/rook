@@ -45,11 +45,25 @@ public struct PushBadgeToggle: Sendable {
   }
 
   /// The Bark setup goes first: removing an account pushes a new count, which would blank the badge.
+  /// Once it is gone nothing can be pushed, so push turns off even if an account cannot be removed;
+  /// the first such error is still thrown. While the setup remains, the first error stops the steps.
   public func disable(accounts: [Account]) async throws {
-    try? await clearBarkConfig()
+    var isCleared = true
+    do {
+      try await clearBarkConfig()
+    } catch {
+      isCleared = false
+    }
+    var firstError: (any Error)?
     for account in accounts {
-      try await disenroll(account)
+      do {
+        try await disenroll(account)
+      } catch {
+        guard isCleared else { throw error }
+        firstError = firstError ?? error
+      }
     }
     setEnabled(false)
+    if let firstError { throw firstError }
   }
 }
