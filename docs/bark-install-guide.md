@@ -500,6 +500,7 @@ This live output shows request addresses, **including your secret Bark address**
 | **The relay rejected the enrollment secret.** (401) | Wrong or changed secret | Paste `ENROLL_SECRET` again. If lost, upload a new one (Part 3) |
 | **The relay is not accepting new devices.** (403 or 503) | Enrollment is off, or `ENROLL_SECRET` is missing or shorter than 32 characters | Set `ENROLLMENT_ENABLED` to `"true"`, deploy, register, set it back. Check the secret was uploaded |
 | **The relay has reached its device limit.** (`device_limit_reached`) | All device places are used | [Lost phone or full device list](setup.md#lost-phone-or-full-device-list) |
+| **The relay rejected the Bark settings.** | The encryption key is not valid | Tap **Generate**, then **Save Bark Settings**, and give Bark the new key |
 | **Too many requests.** | Rate limit | Wait a minute |
 | **Install Bark first.** | Bark is missing | Install Bark, tap **Add to Bark** again |
 | Bark says **Server address is invalid.** | The address was typed or copied incompletely | Use **Add to Bark**, or **Copy Bark Address** and paste all of it |
