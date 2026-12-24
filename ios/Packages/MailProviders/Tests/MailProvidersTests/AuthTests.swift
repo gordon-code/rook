@@ -89,6 +89,93 @@ final class AuthTests: XCTestCase {
     XCTAssertTrue(backing.hasKey(applicationTag: keyTag))
   }
 
+  // MARK: - Bark Credentials
+
+  func testBarkCredentialsKeychainStorageAndReinstallCleanup() throws {
+    let backing = InMemoryKeychainBacking()
+    let suiteName = "com.rookmail.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let service = "com.rookmail.test.oauth"
+    let store = KeychainStore(backing: backing, service: service, userDefaults: defaults)
+
+    XCTAssertNil(store.loadBarkCredentials())
+
+    let credentials = BarkCredentials(
+      addressKey: try KeychainStore.generateBarkAddressKey(),
+      e2eeKey: try KeychainStore.generateBarkE2EEKey()
+    )
+    try store.saveBarkCredentials(credentials)
+    XCTAssertEqual(store.loadBarkCredentials(), credentials)
+
+    let attrs = try XCTUnwrap(
+      backing.attributes(service: service, account: KeychainStore.barkCredentialsAccount)
+    )
+    XCTAssertEqual(attrs.accessible, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+    XCTAssertFalse(attrs.synchronizable)
+
+    try store.deleteBarkCredentials()
+    XCTAssertNil(store.loadBarkCredentials())
+
+    try store.saveBarkCredentials(credentials)
+    XCTAssertTrue(
+      try store.cleanupOrphansIfReinstalled(
+        keyApplicationTags: [],
+        isProtectedDataAvailable: true
+      )
+    )
+    XCTAssertNil(store.loadBarkCredentials())
+  }
+
+  func testBarkCredentialValidation() {
+    let address = String(repeating: "a", count: 43)
+    let key = String(repeating: "!", count: 32)
+    XCTAssertNoThrow(
+      try KeychainStore.validateBarkCredentials(
+        BarkCredentials(addressKey: address, e2eeKey: key)
+      )
+    )
+
+    let invalid: [BarkCredentials] = [
+      BarkCredentials(addressKey: String(address.dropLast()), e2eeKey: key),
+      BarkCredentials(addressKey: address + "a", e2eeKey: key),
+      BarkCredentials(addressKey: String(address.dropLast()) + "/", e2eeKey: key),
+      BarkCredentials(addressKey: address, e2eeKey: String(key.dropLast())),
+      BarkCredentials(addressKey: address, e2eeKey: key + "!"),
+      BarkCredentials(addressKey: address, e2eeKey: String(key.dropLast()) + " "),
+      // 32 characters but 33 bytes.
+      BarkCredentials(addressKey: address, e2eeKey: String(key.dropLast()) + "é"),
+    ]
+    for credentials in invalid {
+      XCTAssertThrowsError(try KeychainStore.validateBarkCredentials(credentials)) { error in
+        XCTAssertEqual(error as? KeychainError, .invalidData)
+      }
+    }
+    XCTAssertEqual(
+      KeychainError.invalidData.localizedDescription,
+      "The Bark encryption key must be exactly 32 characters. Tap Generate to make a new one."
+    )
+  }
+
+  func testBarkKeyGenerators() throws {
+    let base64URL = CharacterSet(
+      charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    )
+    var keys: Set<String> = []
+    for _ in 0..<50 {
+      let e2eeKey = try KeychainStore.generateBarkE2EEKey()
+      XCTAssertEqual(e2eeKey.utf8.count, 32)
+      XCTAssertTrue(e2eeKey.unicodeScalars.allSatisfy(base64URL.contains))
+      keys.insert(e2eeKey)
+
+      let addressKey = try KeychainStore.generateBarkAddressKey()
+      XCTAssertEqual(addressKey.utf8.count, 43)
+      XCTAssertTrue(addressKey.unicodeScalars.allSatisfy(base64URL.contains))
+      keys.insert(addressKey)
+    }
+    XCTAssertEqual(keys.count, 100)
+  }
+
   // MARK: - PKCE & OIDC Validation
 
   func testPKCEAndOIDCValidation() async throws {

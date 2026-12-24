@@ -43,6 +43,10 @@ public struct MailLogger: Sendable {
     let specs: [(String, String)] = [
       // Strip URL query strings
       (#"\?[^\s"'<>]+"#, "?[REDACTED]"),
+      // Strip URL fragments
+      (#"#[^\s"'<>]+"#, "#[REDACTED]"),
+      // Strip the secret segment of a Bark address
+      (#"/bark/[^/\s"'<>?#]+"#, "/bark/[REDACTED]"),
       // Strip Authorization / X-Signature headers & JSON fields (Basic, Bearer, or raw)
       (
         #"(?i)(authorization["']?\s*[=:]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s&"',;\}]+"#,
@@ -55,7 +59,7 @@ public struct MailLogger: Sendable {
       (#"(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*"#, "$1[REDACTED]"),
       // Strip sensitive key=value or key:value pairs (including JSON)
       (
-        #"(?i)((?:access_token|accessToken|refresh_token|refreshToken|id_token|idToken|authCode|auth_code|codeVerifier|code_verifier|clientState|client_state|apns_token|apnsToken|password|secret)["']?\s*[=:]\s*["']?)[^\s&"',;\}]+"#,
+        #"(?i)((?:access_token|accessToken|refresh_token|refreshToken|id_token|idToken|authCode|auth_code|codeVerifier|code_verifier|clientState|client_state|apns_token|apnsToken|password|secret|device_key|deviceKey|address_key|addressKey|bark_e2ee_key|barkE2eeKey|e2ee_key|e2eeKey|encryption_key|encryptionKey|ciphertext|enroll_secret|enrollSecret|enroll_proof|enrollProof|key_pop_signature|keyPopSignature)["']?\s*[=:]\s*["']?)[^\s&"',;\}]+"#,
         "$1[REDACTED]"
       ),
       // Strip email addresses
