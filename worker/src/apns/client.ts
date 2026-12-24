@@ -1,8 +1,9 @@
+import { APNS_TOKEN_REGEX } from "../bark/client";
 import { apnsTokenHashPrefix, logSecurityEvent } from "../crypto";
 import { allowlistedFetch, resolveAllowedApnsOrigin } from "../providers/allowlist";
 import type { ApnsSendResult, Env } from "../types";
 
-export const APNS_TOKEN_REGEX = /^[0-9a-fA-F]{64,200}$/;
+export { APNS_TOKEN_REGEX };
 
 export interface ApnsPushParams {
   deviceId: string;
