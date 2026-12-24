@@ -28,6 +28,22 @@
 				<string>$(GOOGLE_IOS_REDIRECT_SCHEME)</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.rookmail.Rook.oauthCallback</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>com.rookmail.rook</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.rookmail.Rook.deeplink</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>rook</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleVersion</key>
 	<string>1</string>

@@ -27,7 +27,7 @@ private final class AppRuntime: ObservableObject {
   @Published private(set) var isProtectedDataReady = false
   @Published private(set) var startupError: String?
   private var isSceneActive = false
-  private weak var appDelegate: AppDelegate?
+  private var didStartSetup = false
   private var protectedDataObserver: NSObjectProtocol?
   private var willTerminateObserver: NSObjectProtocol?
   private var badgeObservationCancellable: AnyDatabaseCancellable?
@@ -60,30 +60,11 @@ private final class AppRuntime: ObservableObject {
           return
         }
         completeProtectedDataSetup()
-        startBadgeObservation()
         return
       }
     #endif
 
-    let keychainStore = KeychainStore()
-    self.keychainStore = keychainStore
-
-    guard
-      let appSupport = FileManager.default.urls(
-        for: .applicationSupportDirectory,
-        in: .userDomainMask
-      ).first
-    else {
-      self.startupError = "Application Support directory unavailable."
-      return
-    }
-    let dbDir = appSupport.appendingPathComponent("RookDatabase", isDirectory: true)
-    do {
-      self.database = try MailDatabase.openProductionPool(at: dbDir)
-    } catch {
-      self.startupError = error.localizedDescription
-      return
-    }
+    self.keychainStore = KeychainStore()
 
     if UIApplication.shared.isProtectedDataAvailable {
       completeProtectedDataSetup()
@@ -103,19 +84,12 @@ private final class AppRuntime: ObservableObject {
         }
       }
     }
-
-    startBadgeObservation()
   }
 
-  func attach(appDelegate: AppDelegate) {
-    self.appDelegate = appDelegate
-    if let relayClient {
-      appDelegate.relayClient = relayClient
-    }
-  }
-
+  /// Opens the database and builds the services. Nothing here runs before protected data is
+  /// available, because a launch while the iPhone is locked cannot read the database or Keychain.
   private func completeProtectedDataSetup() {
-    guard !isProtectedDataReady, let database else { return }
+    guard !isProtectedDataReady, !didStartSetup else { return }
     #if DEBUG
       let isUITesting = UITestHarness.isActive
     #else
@@ -124,19 +98,29 @@ private final class AppRuntime: ObservableObject {
 
     if !isUITesting {
       guard UIApplication.shared.isProtectedDataAvailable else { return }
+    }
+    didStartSetup = true
+    startupError = nil
+
+    if !isUITesting {
       _ = try? keychainStore.cleanupOrphansIfReinstalled(
         keyApplicationTags: [DeviceSigner.keyApplicationTag],
         isProtectedDataAvailable: true
       )
     }
 
+    let database: MailDatabase
     let bodyDiskStore: BodyDiskStore
     do {
+      database = try self.database ?? Self.openDatabase()
       bodyDiskStore = try BodyDiskStore(rootURL: customBodiesDir)
     } catch {
       self.startupError = error.localizedDescription
+      didStartSetup = false
       return
     }
+    self.database = database
+
     let oauthConfig = try? OAuthConfig.fromMainBundle()
     let clientConfig = OAuthClientConfiguration(
       googleIOSClientID: oauthConfig?.googleIOSClientID ?? "",
@@ -190,13 +174,23 @@ private final class AppRuntime: ObservableObject {
       outboxProcessor: outboxProcessor,
       tokenManager: tokenManager
     )
-    let deviceSigner = DeviceSigner()
+    #if DEBUG
+      // UI tests must neither read nor leave device identities in the simulator Keychain.
+      let deviceSigner =
+        isUITesting
+        ? DeviceSigner(
+          keyBacking: InMemoryDeviceKeyBacking(),
+          keychainBacking: UITestKeychainBacking()
+        )
+        : DeviceSigner()
+    #else
+      let deviceSigner = DeviceSigner()
+    #endif
     let relayURL = oauthConfig?.workerBaseURL ?? URL(string: "https://dev-relay.example.com")!
     let relayClient = RelayClient(
       baseURL: relayURL,
       deviceSigner: deviceSigner,
       database: database,
-      syncEngine: syncEngine,
       urlSession: session
     )
 
@@ -209,8 +203,6 @@ private final class AppRuntime: ObservableObject {
     self.deviceSigner = deviceSigner
     self.relayClient = relayClient
 
-    appDelegate?.relayClient = relayClient
-
     #if DEBUG
       if isUITesting {
         Task {
@@ -221,6 +213,9 @@ private final class AppRuntime: ObservableObject {
           )
           await syncEngine.start()
           self.isProtectedDataReady = true
+          if self.isSceneActive {
+            self.startForegroundSyncLoop()
+          }
         }
         return
       }
@@ -234,6 +229,41 @@ private final class AppRuntime: ObservableObject {
 
     if isSceneActive {
       startForegroundSyncLoop()
+    }
+  }
+
+  private static func openDatabase() throws -> MailDatabase {
+    guard
+      let appSupport = FileManager.default.urls(
+        for: .applicationSupportDirectory,
+        in: .userDomainMask
+      ).first
+    else {
+      throw CocoaError(
+        .fileNoSuchFile,
+        userInfo: [NSLocalizedDescriptionKey: "Application Support directory unavailable."]
+      )
+    }
+    return try MailDatabase.openProductionPool(
+      at: appSupport.appendingPathComponent("RookDatabase", isDirectory: true)
+    )
+  }
+
+  // MARK: - Deep Links
+
+  /// Handles `rook://inbox` only. OAuth callbacks and every other URL are ignored, and URLs are
+  /// never logged.
+  func handleOpenURL(_ url: URL) {
+    guard url.scheme?.lowercased() == "rook",
+      url.host?.lowercased() == "inbox",
+      url.path.isEmpty || url.path == "/",
+      isProtectedDataReady,
+      let syncEngine
+    else {
+      return
+    }
+    Task {
+      await syncEngine.syncAllAccounts()
     }
   }
 
@@ -419,9 +449,6 @@ private final class AppRuntime: ObservableObject {
 
         if enable {
           _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.badge])
-          await MainActor.run {
-            UIApplication.shared.registerForRemoteNotifications()
-          }
           _ = try await relayClient.ensureDeviceRegistered()
 
           var enrolledThisPass: [Account] = []
@@ -437,7 +464,6 @@ private final class AppRuntime: ObservableObject {
             var settings = AppSettings.load()
             settings.pushBadgesEnabled = true
             settings.save()
-            try? await relayClient.flushPendingAPNsTokenIfNeeded()
           } catch {
             // Atomic rollback on partial cancel/failure so mixed-account badge overwrites never occur.
             var settings = AppSettings.load()
@@ -449,6 +475,8 @@ private final class AppRuntime: ObservableObject {
             throw error
           }
         } else {
+          // Cleared first: each account removal pushes, which would otherwise blank the badge.
+          try? await relayClient.clearBarkConfig()
           for account in accounts where account.pushAuthState != .disabled {
             try await relayClient.disablePushBadges(accountId: account.id)
           }
@@ -463,7 +491,6 @@ private final class AppRuntime: ObservableObject {
           pkceAuthSession: pkceAuthSession,
           relayClient: relayClient
         )
-        try? await relayClient?.flushPendingAPNsTokenIfNeeded()
       }
     )
   }
@@ -562,8 +589,12 @@ private final class AppRuntime: ObservableObject {
 
   // MARK: - Badge & Scene Lifecycle
 
+  /// Mirrors the local unread count onto the app icon while the app is on screen.
   private func startBadgeObservation() {
-    guard let database else { return }
+    guard isSceneActive, isProtectedDataReady, badgeObservationCancellable == nil, let database
+    else {
+      return
+    }
     let observation = ValueObservation.tracking { db -> Int in
       try Int.fetchOne(
         db,
@@ -590,10 +621,17 @@ private final class AppRuntime: ObservableObject {
       Task {
         await processor?.resumeFromForeground()
       }
-      startForegroundSyncLoop()
+      // A launch while locked may not have seen the unlock notification yet.
+      if !didStartSetup, UIApplication.shared.isProtectedDataAvailable {
+        completeProtectedDataSetup()
+      } else {
+        startForegroundSyncLoop()
+      }
     case .background:
       isSceneActive = false
       stopForegroundSyncLoop()
+      // A background wake must not replace a pushed badge with a stale local count.
+      badgeObservationCancellable = nil
       AttachmentPreviewCoordinator.sweepTemporaryAttachments()
       let processor = outboxProcessor
       Task { [weak self] in
@@ -611,24 +649,47 @@ private final class AppRuntime: ObservableObject {
   private func startForegroundSyncLoop() {
     guard isProtectedDataReady, let syncEngine, let relayClient else { return }
     #if DEBUG
-      if UITestHarness.isActive { return }
+      if UITestHarness.isActive {
+        startBadgeObservation()
+        return
+      }
     #endif
+
+    // With push on, the icon may hold a fresher count than the database until a full sync.
+    if !AppSettings.load().pushBadgesEnabled {
+      startBadgeObservation()
+    }
 
     foregroundTimerTask?.cancel()
     foregroundTimerTask = Task { [weak self] in
       guard self != nil else { return }
       if AppSettings.load().pushBadgesEnabled {
-        try? await relayClient.fetchAccountStatuses()
+        await Self.refreshRelayStatus(relayClient)
       }
-      await syncEngine.syncAllAccounts()
 
       while !Task.isCancelled {
+        let everyAccountSynced = await syncEngine.syncAllAccounts()
+        if Task.isCancelled { break }
+        if everyAccountSynced || !AppSettings.load().pushBadgesEnabled {
+          self?.startBadgeObservation()
+        }
         let intervalSeconds: UInt64 = AppSettings.load().pushBadgesEnabled ? 120 : 60
         try? await Task.sleep(for: .seconds(intervalSeconds))
-        if Task.isCancelled { break }
-        await syncEngine.syncAllAccounts()
       }
     }
+  }
+
+  /// Also the regular contact that keeps the relay from retiring this device.
+  private static func refreshRelayStatus(_ relayClient: RelayClient) async {
+    // A removed device is handled inside `RelayClient`; other failures change nothing.
+    guard let barkConfigured = try? await relayClient.fetchAccountStatuses() else { return }
+    var settings = AppSettings.load()
+    if !barkConfigured {
+      settings.pushNotice = .barkNeedsSetup
+    } else if settings.pushNotice == .barkNeedsSetup {
+      settings.pushNotice = nil
+    }
+    settings.save()
   }
 
   private func stopForegroundSyncLoop() {
@@ -646,8 +707,8 @@ struct MailApp: App {
   var body: some Scene {
     WindowGroup {
       rootView
-        .onAppear {
-          runtime.attach(appDelegate: appDelegate)
+        .onOpenURL { url in
+          runtime.handleOpenURL(url)
         }
         .onChange(of: scenePhase) { _, newPhase in
           runtime.handleScenePhaseChange(newPhase)

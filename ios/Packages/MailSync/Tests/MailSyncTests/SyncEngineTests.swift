@@ -214,6 +214,72 @@ final class SyncEngineTests: XCTestCase {
     return (db, bodyStore, tempDir)
   }
 
+  func testSyncAllAccountsReportsWhetherEveryAccountSynced() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let provider = MockSyncMailProvider(kind: .gmail)
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      outboxProcessor: outbox
+    )
+
+    let withoutAccounts = await engine.syncAllAccounts()
+    XCTAssertTrue(withoutAccounts, "No accounts")
+
+    let healthy = Account(
+      provider: .gmail,
+      providerSubject: "ok",
+      email: "ok@example.com",
+      displayName: "OK"
+    )
+    let failing = Account(
+      provider: .gmail,
+      providerSubject: "bad",
+      email: "bad@example.com",
+      displayName: "Bad"
+    )
+    let paused = Account(
+      provider: .gmail,
+      providerSubject: "old",
+      email: "old@example.com",
+      displayName: "Old",
+      authState: .needsReauth
+    )
+    try await env.db.upsertAccount(healthy)
+    try await env.db.upsertAccount(paused)
+
+    let failingId = failing.id
+    let pausedId = paused.id
+    provider.initialSyncHandler = { account in
+      if account.id == failingId || account.id == pausedId {
+        throw MailError.networkUnavailable
+      }
+      return InitialSyncResult(messages: [], attachments: [], cursors: [], inboxUnreadCount: 0)
+    }
+
+    let allSynced = await engine.syncAllAccounts()
+    XCTAssertTrue(allSynced, "Every active account synced; inactive ones do not count")
+
+    try await env.db.upsertAccount(failing)
+    let oneFailed = await engine.syncAllAccounts()
+    XCTAssertFalse(oneFailed, "One account failed")
+
+    try await env.db.writer.write { db in
+      try db.execute(sql: "ALTER TABLE accounts RENAME TO accounts_unreadable")
+    }
+    let unreadableList = await engine.syncAllAccounts()
+    XCTAssertFalse(unreadableList, "The account list could not be read")
+  }
+
   func testOutboxPartialBatchAndReauthPause() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }

@@ -37,11 +37,6 @@ final class ModelsTests: XCTestCase {
     account.pushAuthState = .active
     XCTAssertEqual(account.authState, .needsReauth)
     XCTAssertEqual(account.pushAuthState, .active)
-    XCTAssertEqual(account.accountHash.count, 16)
-    XCTAssertEqual(
-      account.accountHash,
-      Account.computeAccountHash(provider: .gmail, providerSubject: "sub-123")
-    )
   }
 
   func testDraftFields() {

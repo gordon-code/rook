@@ -1,5 +1,4 @@
 import CryptoKit
-import DeviceCheck
 import Foundation
 import MailCore
 import MailProviders
@@ -11,8 +10,27 @@ public enum DeviceSignerError: Error, Sendable, Equatable {
   case keyExtractionFailed
   case signingFailed
   case deviceNotRegistered
-  case appAttestUnsupported
   case randomGenerationFailed
+  case invalidEnrollSecret
+}
+
+extension DeviceSignerError: LocalizedError {
+  public var errorDescription: String? {
+    switch self {
+    case .keyGenerationFailed(let status):
+      "This iPhone could not create its signing key (status \(status)). Unlock it and try again."
+    case .keyExtractionFailed:
+      "This iPhone could not read its signing key. Restart Rook and try again."
+    case .signingFailed:
+      "This iPhone could not sign the request. Unlock it and try again."
+    case .deviceNotRegistered:
+      "This iPhone is not enrolled. Enter the enrollment secret in Settings and save again."
+    case .randomGenerationFailed:
+      "This iPhone could not generate a random value. Restart Rook and try again."
+    case .invalidEnrollSecret:
+      "The enrollment secret is empty. Enter the relay's secret and try again."
+    }
+  }
 }
 
 public struct P256PublicKeyJWK: Codable, Sendable, Equatable {
@@ -36,16 +54,20 @@ public struct P256PublicKeyJWK: Codable, Sendable, Equatable {
   }
 }
 
-public struct AppAttestPayload: Sendable, Equatable {
-  public let keyId: String
-  public let attestation: String
+/// What a device sends to prove it knows the enrollment secret and holds its signing key.
+public struct EnrollmentProof: Sendable, Equatable {
+  public let publicKeyJWK: P256PublicKeyJWK
+  public let enrollProof: String
+  public let keyPopSignature: String
 
   public init(
-    keyId: String,
-    attestation: String
+    publicKeyJWK: P256PublicKeyJWK,
+    enrollProof: String,
+    keyPopSignature: String
   ) {
-    self.keyId = keyId
-    self.attestation = attestation
+    self.publicKeyJWK = publicKeyJWK
+    self.enrollProof = enrollProof
+    self.keyPopSignature = keyPopSignature
   }
 }
 
@@ -53,27 +75,27 @@ public protocol DeviceKeyBacking: Sendable {
   func publicKeyJWK() throws -> P256PublicKeyJWK
   func signRawP1363(_ message: Data) throws -> Data
   func rotateKey() throws
-}
-
-public protocol AppAttestBacking: Sendable {
-  func attest(
-    challenge: String,
-    canonicalPublicKeyJwk: String,
-    forceRotateKey: Bool
-  ) async throws -> AppAttestPayload
+  func deleteKey() throws
 }
 
 public final class InMemoryDeviceKeyBacking: DeviceKeyBacking, Sendable {
-  private let lock = OSAllocatedUnfairLock<P256.Signing.PrivateKey>(
-    initialState: P256.Signing.PrivateKey()
-  )
+  private let lock: OSAllocatedUnfairLock<P256.Signing.PrivateKey?>
 
   public init(privateKey: P256.Signing.PrivateKey = P256.Signing.PrivateKey()) {
-    lock.withLock { $0 = privateKey }
+    lock = OSAllocatedUnfairLock(initialState: privateKey)
+  }
+
+  private func currentKey() -> P256.Signing.PrivateKey {
+    lock.withLock { stored in
+      if let stored { return stored }
+      let created = P256.Signing.PrivateKey()
+      stored = created
+      return created
+    }
   }
 
   public func publicKeyJWK() throws -> P256PublicKeyJWK {
-    let raw = lock.withLock { $0.publicKey.rawRepresentation }
+    let raw = currentKey().publicKey.rawRepresentation
     guard raw.count == 64 else {
       throw DeviceSignerError.keyExtractionFailed
     }
@@ -83,13 +105,15 @@ public final class InMemoryDeviceKeyBacking: DeviceKeyBacking, Sendable {
   }
 
   public func signRawP1363(_ message: Data) throws -> Data {
-    let key = lock.withLock { $0 }
-    let signature = try key.signature(for: message)
-    return signature.rawRepresentation
+    try currentKey().signature(for: message).rawRepresentation
   }
 
   public func rotateKey() throws {
     lock.withLock { $0 = P256.Signing.PrivateKey() }
+  }
+
+  public func deleteKey() throws {
+    lock.withLock { $0 = nil }
   }
 }
 
@@ -148,6 +172,19 @@ public final class SecureEnclaveKeyBacking: DeviceKeyBacking, Sendable {
       ]
       SecItemDelete(deleteQuery as CFDictionary)
       _ = try createPrivateKey()
+    }
+  }
+
+  public func deleteKey() throws {
+    try lock.withLock {
+      let deleteQuery: [CFString: Any] = [
+        kSecClass: kSecClassKey,
+        kSecAttrApplicationTag: applicationTag,
+      ]
+      let status = SecItemDelete(deleteQuery as CFDictionary)
+      guard status == errSecSuccess || status == errSecItemNotFound else {
+        throw DeviceSignerError.keyGenerationFailed(status)
+      }
     }
   }
 
@@ -213,77 +250,22 @@ public final class SecureEnclaveKeyBacking: DeviceKeyBacking, Sendable {
   }
 }
 
-public final class DefaultAppAttestBacking: AppAttestBacking, Sendable {
-  private let keychainBacking: any KeychainBacking
-  private let service: String
-  private static let attestKeyIdAccount = "rook.app_attest_key_id.v1"
-
-  public init(
-    keychainBacking: any KeychainBacking = SecurityKeychainBacking(),
-    service: String = KeychainStore.defaultService
-  ) {
-    self.keychainBacking = keychainBacking
-    self.service = service
-  }
-
-  public func attest(
-    challenge: String,
-    canonicalPublicKeyJwk: String,
-    forceRotateKey: Bool
-  ) async throws -> AppAttestPayload {
-    let clientDataHash = Data("\(challenge)|\(canonicalPublicKeyJwk)".utf8).sha256Data()
-
-    #if DEBUG && targetEnvironment(simulator)
-      if !DCAppAttestService.shared.isSupported {
-        try? keychainBacking.delete(service: service, account: Self.attestKeyIdAccount)
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let keyId = Data(bytes).base64EncodedString()
-        let devPayload = Data("simulator-dev-attest:\(clientDataHash.sha256Hex())".utf8)
-          .base64EncodedString()
-        return AppAttestPayload(keyId: keyId, attestation: devPayload)
-      }
-    #endif
-
-    guard DCAppAttestService.shared.isSupported else {
-      throw DeviceSignerError.appAttestUnsupported
-    }
-
-    // Always generate a fresh App Attest key per attestation attempt so a transient
-    // registration failure after attestKey succeeds never leaves a burned keyId in Keychain.
-    try? keychainBacking.delete(service: service, account: Self.attestKeyIdAccount)
-    let keyId = try await DCAppAttestService.shared.generateKey()
-
-    let attestationData = try await DCAppAttestService.shared.attestKey(
-      keyId,
-      clientDataHash: clientDataHash
-    )
-    return AppAttestPayload(
-      keyId: keyId,
-      attestation: attestationData.base64EncodedString()
-    )
-  }
-}
-
 public final class DeviceSigner: Sendable {
   public static let keyApplicationTag: Data = Data("com.rookmail.Rook.deviceSigningKey.v1".utf8)
   private static let deviceIdAccount = "rook.device_id.v1"
 
   private let keyBacking: any DeviceKeyBacking
-  private let appAttestBacking: any AppAttestBacking
   private let keychainBacking: any KeychainBacking
   private let keychainService: String
   private let now: @Sendable () -> Date
 
   public init(
     keyBacking: any DeviceKeyBacking = SecureEnclaveKeyBacking(),
-    appAttestBacking: any AppAttestBacking = DefaultAppAttestBacking(),
     keychainBacking: any KeychainBacking = SecurityKeychainBacking(),
     keychainService: String = KeychainStore.defaultService,
     now: @escaping @Sendable () -> Date = { Date() }
   ) {
     self.keyBacking = keyBacking
-    self.appAttestBacking = appAttestBacking
     self.keychainBacking = keychainBacking
     self.keychainService = keychainService
     self.now = now
@@ -320,18 +302,37 @@ public final class DeviceSigner: Sendable {
     try keyBacking.publicKeyJWK().canonicalJSON
   }
 
-  public func attest(
+  public func clearSavedDeviceIdentity() throws {
+    try clearDeviceId()
+    try keyBacking.deleteKey()
+  }
+
+  /// Builds the registration proof for `challenge`. The secret is only used here and is never stored.
+  public func signEnrollmentProof(
     challenge: String,
+    enrollSecret: String,
     forceRotateKey: Bool = false
-  ) async throws -> AppAttestPayload {
+  ) throws -> EnrollmentProof {
+    let secret = enrollSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !secret.isEmpty else {
+      throw DeviceSignerError.invalidEnrollSecret
+    }
     if forceRotateKey {
       try keyBacking.rotateKey()
     }
-    let canonical = try canonicalPublicKeyJwk()
-    return try await appAttestBacking.attest(
-      challenge: challenge,
-      canonicalPublicKeyJwk: canonical,
-      forceRotateKey: forceRotateKey
+    let jwk = try keyBacking.publicKeyJWK()
+
+    let proof = HMAC<SHA256>.authenticationCode(
+      for: Data("\(challenge)|\(jwk.canonicalJSON)".utf8),
+      using: SymmetricKey(data: Data(secret.utf8))
+    )
+    let popMessage = "REGISTER\n/v1/devices/register\n\(challenge)\n\(jwk.canonicalJSON)"
+    let signature = try keyBacking.signRawP1363(Data(popMessage.utf8))
+
+    return EnrollmentProof(
+      publicKeyJWK: jwk,
+      enrollProof: Data(proof).base64URLEncodedString(),
+      keyPopSignature: signature.base64URLEncodedString()
     )
   }
 

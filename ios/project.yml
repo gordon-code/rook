@@ -20,12 +20,8 @@ settings:
     MICROSOFT_WORKER_CLIENT_ID: "00000000-0000-0000-0000-000000000002"
   configs:
     Debug:
-      APS_ENVIRONMENT: development
-      APP_ATTEST_ENVIRONMENT: development
       WORKER_HOST: dev-relay.example.com
     Release:
-      APS_ENVIRONMENT: production
-      APP_ATTEST_ENVIRONMENT: production
       WORKER_HOST: relay.example.com
 packages:
   MailCore:
@@ -58,13 +54,6 @@ targets:
       - package: MailSync
       - package: MailRenderer
       - package: MailUI
-    entitlements:
-      path: App/Entitlements/Rook.entitlements
-      properties:
-        aps-environment: "$(APS_ENVIRONMENT)"
-        com.apple.developer.devicecheck.appattest-environment: "$(APP_ATTEST_ENVIRONMENT)"
-        com.apple.developer.associated-domains:
-          - "webcredentials:$(WORKER_HOST)"
     info:
       path: App/Info.plist
       properties:
@@ -90,6 +79,12 @@ targets:
           - CFBundleURLName: com.rookmail.Rook.oauth
             CFBundleURLSchemes:
               - "$(GOOGLE_IOS_REDIRECT_SCHEME)"
+          - CFBundleURLName: com.rookmail.Rook.oauthCallback
+            CFBundleURLSchemes:
+              - com.rookmail.rook
+          - CFBundleURLName: com.rookmail.Rook.deeplink
+            CFBundleURLSchemes:
+              - rook
     scheme:
       testTargets:
         - RookUITests

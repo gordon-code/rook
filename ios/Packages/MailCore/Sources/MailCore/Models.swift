@@ -52,21 +52,6 @@ public struct Account: Codable, Hashable, Sendable, Identifiable {
     self.inboxUnreadCount = inboxUnreadCount
     self.createdAt = createdAt
   }
-
-  public var accountHash: String {
-    Self.computeAccountHash(
-      provider: provider,
-      providerSubject: providerSubject
-    )
-  }
-
-  public static func computeAccountHash(
-    provider: MailProviderKind,
-    providerSubject: String
-  ) -> String {
-    let input = "\(provider.rawValue)|\(providerSubject)"
-    return String(input.sha256Hex().prefix(16))
-  }
 }
 
 public struct SyncCursor: Codable, Hashable, Sendable {
