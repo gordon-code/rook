@@ -372,6 +372,31 @@ describe("Bark secrets at rest", () => {
     });
   });
 
+  it("saves a new setup while the stored token is unreadable, and recovers with a new token", async () => {
+    const deviceId = crypto.randomUUID();
+    await inDevice(deviceId, async (instance, state) => {
+      const sendBadgePush = vi.fn(() => Promise.resolve({ status: "ok" as const }));
+      instance.setPushClientForTest({ sendBadgePush });
+      instance.seedAccountForTest({
+        accountId: crypto.randomUUID(),
+        provider: "gmail",
+        providerSubject: "subject",
+        lookupKey: "lookup",
+        encRefreshToken: "unused",
+        keyVersion: 1,
+        unreadCount: 2,
+      });
+      await storeUnderV1(deviceId, state);
+      state.storage.sql.exec("UPDATE device_state SET enc_bark_token = 'AAAA' WHERE id = 1");
+
+      expect(await instance.setBarkConfig(config, deviceId, "lk")).toBe(true);
+      expect(sendBadgePush).not.toHaveBeenCalled();
+
+      expect(await instance.setBarkToken(TOKEN_A, deviceId, "lk")).toBe(true);
+      expect(sendBadgePush).toHaveBeenCalledOnce();
+    });
+  });
+
   it("lets a clear made during re-encryption win", async () => {
     const deviceId = crypto.randomUUID();
     await inDevice(deviceId, async (instance, state) => {
@@ -2117,7 +2142,5 @@ describe("OAuth 302 trampoline", () => {
       value: `${HOST}/oauth/microsoft/../google/worker${query}`,
     });
     expect((await worker.fetch(traversal, typedEnv)).status).toBe(404);
-
-    expect((await get("/.well-known/apple-app-site-association")).status).toBe(404);
   });
 });

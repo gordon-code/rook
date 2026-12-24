@@ -354,6 +354,8 @@ final class ModelsTests: XCTestCase {
   }
 
   func testBadgeCountParser() {
+    // The relay's side of this text is asserted in worker/test/barkClient.test.ts.
+    XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "Rook unread: 3"), 3)
     XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "Rook unread: 5"), 5)
     XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "Rook unread: 0"), 0)
     XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "  rook UNREAD:12\n"), 12)

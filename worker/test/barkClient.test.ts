@@ -252,7 +252,7 @@ describe("HttpBarkClient error mapping", () => {
         badge: 1,
         level: "passive",
       }),
-    ).toEqual(networkError);
+    ).toEqual({ status: "error", httpStatus: 502, reason: "push_key_rejected" });
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 

@@ -385,12 +385,7 @@ public actor RelayClient {
   public func fetchAccountStatuses() async throws -> Bool? {
     guard settingsProvider().pushBadgesEnabled, isDeviceRegistered() else { return nil }
 
-    let (data, http) = try await sendSigned(makeRequest("GET", "v1/accounts/status"))
-    guard http.statusCode == 200 else {
-      throw RelayClientError.httpError(http.statusCode)
-    }
-
-    let decoded = try JSONDecoder().decode(AccountStatusesResponse.self, from: data)
+    let decoded = try await loadAccountStatuses()
     var returnedAccountIds = Set<UUID>()
     for item in decoded.accounts {
       guard let accountId = UUID(uuidString: item.accountId) else { continue }
@@ -407,7 +402,47 @@ public actor RelayClient {
     where local.pushAuthState == .active && !returnedAccountIds.contains(local.id) {
       try await database.updatePushAuthState(accountId: local.id, pushAuthState: .needsReauth)
     }
+    await removeUnknownAccounts(from: decoded, localAccounts: localAccounts)
     return decoded.barkConfigured
+  }
+
+  /// Removes accounts the relay still holds but this iPhone no longer has, because their removal
+  /// never reached it. They would keep counting toward the badge and block adding the same mailbox
+  /// again. Best effort: the next status check tries again.
+  public func removeUnknownAccounts() async {
+    guard isDeviceRegistered() else { return }
+    do {
+      let statuses = try await loadAccountStatuses()
+      let localAccounts = try await database.fetchAccounts()
+      await removeUnknownAccounts(from: statuses, localAccounts: localAccounts)
+    } catch {
+      logger.error("Could not check the relay for removed accounts: \(error)")
+    }
+  }
+
+  private func removeUnknownAccounts(
+    from statuses: AccountStatusesResponse,
+    localAccounts: [Account]
+  ) async {
+    let localIds = Set(localAccounts.map(\.id))
+    for item in statuses.accounts {
+      guard let accountId = UUID(uuidString: item.accountId), !localIds.contains(accountId) else {
+        continue
+      }
+      do {
+        try await disablePushBadges(accountId: accountId)
+      } catch {
+        logger.error("Could not remove a deleted account from the relay: \(error)")
+      }
+    }
+  }
+
+  private func loadAccountStatuses() async throws -> AccountStatusesResponse {
+    let (data, http) = try await sendSigned(makeRequest("GET", "v1/accounts/status"))
+    guard http.statusCode == 200 else {
+      throw RelayClientError.httpError(http.statusCode)
+    }
+    return try JSONDecoder().decode(AccountStatusesResponse.self, from: data)
   }
 
   public func enablePushBadges(

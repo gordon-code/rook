@@ -24,19 +24,20 @@ public struct PushBadgeToggle: Sendable {
 
   /// The relay gets the Bark setup before any account, because turning push off removed it and
   /// accounts without it are torn down. A failure undoes everything, so accounts never end up
-  /// half enrolled and overwriting each other's badge.
+  /// half enrolled and overwriting each other's badge. That includes the account that failed: the
+  /// relay may have enrolled it even though its reply was lost.
   public func enable(accounts: [Account]) async throws {
-    var enrolled: [Account] = []
+    var attempted: [Account] = []
     do {
       try await sendBarkConfig()
       for account in accounts {
+        attempted.append(account)
         try await enroll(account)
-        enrolled.append(account)
       }
       setEnabled(true)
     } catch {
       try? await clearBarkConfig()
-      for account in enrolled {
+      for account in attempted {
         try? await disenroll(account)
       }
       setEnabled(false)

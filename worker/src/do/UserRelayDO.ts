@@ -1612,7 +1612,20 @@ export class UserRelayDO extends DurableObject<Env> {
       return;
     }
 
-    const { config, apnsToken } = await this.decryptBarkSecrets(state, encConfig, encToken);
+    let secrets: { config: BarkConfig; apnsToken: string };
+    try {
+      secrets = await this.decryptBarkSecrets(state, encConfig, encToken);
+    } catch (err) {
+      // An unreadable setup must not fail the save or sign-in that asked for this push.
+      logSecurityEvent({
+        event: "bark_secret_decrypt_failed",
+        outcome: "error",
+        deviceId: this.getDeviceId(),
+        reason: err instanceof Error ? err.message : "decrypt_error",
+      });
+      return;
+    }
+    const { config, apnsToken } = secrets;
     const totalBadge = this.computeTotalBadge();
     // Decreases, zero and the daily re-send never buzz.
     const level =

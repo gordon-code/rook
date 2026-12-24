@@ -806,6 +806,44 @@ final class RelayClientTests: XCTestCase {
     XCTAssertEqual(state, .needsReauth)
   }
 
+  func testAccountsDeletedOnThisPhoneAreRemovedFromTheRelay() async throws {
+    let env = try await makeEnvironment()
+    let known = env.account.id.uuidString
+    let deleted = UUID().uuidString
+    serve { request in
+      guard request.route == "GET /v1/accounts/status" else { return (200, #"{"ok":true}"#) }
+      return (
+        200,
+        #"{"accounts":[{"accountId":"\#(known)","status":"active"},{"accountId":"\#(deleted)","status":"active"}],"barkConfigured":true}"#
+      )
+    }
+
+    _ = try await env.client.fetchAccountStatuses()
+    await env.client.removeUnknownAccounts()
+
+    let check = ["GET /v1/accounts/status", "DELETE /v1/accounts/\(deleted)"]
+    XCTAssertEqual(requests.map(\.route), check + check)
+    let state = try await pushState(env)
+    XCTAssertEqual(state, .active)
+  }
+
+  func testFailedRemovalOfADeletedAccountDoesNotFailTheStatusCheck() async throws {
+    let env = try await makeEnvironment()
+    let deleted = UUID().uuidString
+    serve { request in
+      request.route == "GET /v1/accounts/status"
+        ? (
+          200,
+          #"{"accounts":[{"accountId":"\#(deleted)","status":"active"}],"barkConfigured":true}"#
+        ) : (503, "{}")
+    }
+
+    let configured = try await env.client.fetchAccountStatuses()
+
+    XCTAssertEqual(configured, true)
+    XCTAssertEqual(requests.last?.route, "DELETE /v1/accounts/\(deleted)")
+  }
+
   func testFetchAccountStatusesSkipsWhenPushIsOffOrUnregistered() async throws {
     serve { _ in (500, "{}") }
     let pushOff = try await makeEnvironment(pushEnabled: false)
@@ -912,7 +950,10 @@ final class RelayClientTests: XCTestCase {
 
     XCTAssertEqual(
       log.withLock { $0 },
-      ["send config", "enroll a", "enroll b", "clear config", "remove a", "enabled false"]
+      [
+        "send config", "enroll a", "enroll b",
+        "clear config", "remove a", "remove b", "enabled false",
+      ]
     )
   }
 

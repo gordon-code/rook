@@ -523,6 +523,13 @@ private final class AppRuntime: ObservableObject {
         let credentials = BarkCredentials(addressKey: addressKey, e2eeKey: e2eeKey)
         try KeychainStore.validateBarkCredentials(credentials)
         try await relayClient.ensureDeviceRegistered(enrollSecret: enrollSecret)
+        if !AppSettings.load().pushBadgesEnabled {
+          // Accounts left over from an incomplete switch-off would start pushing again.
+          for account in try await database.fetchAccounts()
+          where account.pushAuthState != .disabled {
+            try await relayClient.disablePushBadges(accountId: account.id)
+          }
+        }
         try await relayClient.saveBarkConfig(
           addressKey: credentials.addressKey,
           e2eeKey: credentials.e2eeKey,
@@ -625,6 +632,8 @@ private final class AppRuntime: ObservableObject {
   ) async throws {
     guard let pkceAuthSession, let relayClient else { return }
     _ = try await relayClient.ensureDeviceRegistered()
+    // The relay refuses a mailbox it still holds under a deleted account.
+    await relayClient.removeUnknownAccounts()
     let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
       provider: account.provider,
       loginHint: account.email

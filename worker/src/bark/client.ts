@@ -46,9 +46,18 @@ export class HttpBarkClient implements PushClient {
     }
 
     const tokenPrefix = await apnsTokenHashPrefix(params.apnsToken);
+    let providerJwt: string;
+    try {
+      const authStub = this.env.APNS_AUTH_DO.get(this.env.APNS_AUTH_DO.idFromName("singleton"));
+      providerJwt = await authStub.getProviderToken();
+    } catch {
+      // Almost always a missing or malformed APNS_AUTH_KEY, which has the same fix as a rejected one.
+      return this.failed(params.deviceId, tokenPrefix, 502, "push_key_rejected");
+    }
+
     let response: Response;
     try {
-      response = await this.send(params);
+      response = await this.send(params, providerJwt);
     } catch (err) {
       const timedOut =
         err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
@@ -87,10 +96,8 @@ export class HttpBarkClient implements PushClient {
     return this.failed(params.deviceId, tokenPrefix, response.status, reason);
   }
 
-  private async send(params: BarkPushParams): Promise<Response> {
+  private async send(params: BarkPushParams, providerJwt: string): Promise<Response> {
     const { origin } = resolveAllowedApnsOrigin(this.env.APNS_HOST);
-    const authStub = this.env.APNS_AUTH_DO.get(this.env.APNS_AUTH_DO.idFromName("singleton"));
-    const providerJwt = await authStub.getProviderToken();
 
     const badge = Math.min(99_999, Math.max(0, Math.floor(params.badge)));
     const inner: Record<string, unknown> = {

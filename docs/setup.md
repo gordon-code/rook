@@ -214,7 +214,7 @@ Upload the new key with `wrangler secret put`. Then, on each phone:
    ```bash
    npx --prefix worker wrangler secret delete TOKEN_ENCRYPTION_KEY_V1 -c worker/wrangler.local.toml --env prod
    ```
-   Anything still encrypted with it becomes unreadable: sign in to push again and save the Bark setup again.
+   Anything still encrypted with it becomes unreadable: in Rook tap **Save Bark Settings**, open Bark once, then sign in to push again for each account.
 
 ### Microsoft or Google client secret
 

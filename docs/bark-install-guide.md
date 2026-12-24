@@ -408,7 +408,7 @@ In Rook, open Settings (the gear icon) and find the section **Bark Push**.
 5. Now tap **Notifications Disabled** and **Allow**. When asked about **Critical Alerts**, choose **Don't Allow**. (Bark then shows **Critical Alerts Disabled**. Leave it.)
 6. **Give Bark the key**
    - In Rook tap **Copy Key (60s)**. The clipboard empties after one minute.
-   - In Bark open **Encryption Settings**. Set the algorithm to **AES256** and the mode to **GCM** (padding becomes `noPadding`; there is no IV field). Paste the 32-character key and tap **Done**.
+   - In Bark open **Push Encryption** > **Encryption Settings**. Set the algorithm to **AES256** and the mode to **GCM** (padding becomes `noPadding`; there is no IV field). Paste the 32-character key and tap **Done**.
 7. In Rook tap **Send Test Push**. Rook says **Test push sent.** and a notification arrives that reads **Rook test push — encryption verified!**
 8. Turn on **Immediate Push Badges** (section **Notifications**). The switch needs at least one mail account. Rook opens a second sign-in for each account. This one lets the relay read message metadata only.
 
@@ -507,8 +507,9 @@ This live output shows request addresses, **including your secret Bark address**
 | **Bark is not connected yet.** | Bark has not registered with the relay | **Save Bark Settings** first, then **Add to Bark**, allow notifications in Bark and open Bark once |
 | **Open Bark once, then try again.** | Apple rejected the old push address | Open Bark, then retry |
 | **Push is not set up on the relay.** | The relay has no Bark setup or no push address | Tap **Save Bark Settings**, then open Bark once |
-| **Apple rejected the relay's push key.**, or all badges stop and the log shows `push_key_rejected` | Wrong `APNS_AUTH_KEY`, or Bark's published key changed | [Replace the push key](setup.md#barks-push-key). Wait up to 45 minutes before testing |
-| **The relay answered with HTTP 502.** when turning push on | Wrong client secret or redirect address, or the watch could not start | Check the client secrets, redirect addresses, `GMAIL_PUBSUB_TOPIC`, the Publisher role and that the Gmail API is enabled in Project 2 |
+| **Apple rejected the relay's push key.**, or all badges stop and the log shows `push_key_rejected` | Missing or wrong `APNS_AUTH_KEY`, or Bark's published key changed | [Replace the push key](setup.md#barks-push-key). Wait up to 45 minutes before testing |
+| **The relay answered with HTTP 400.** when turning push on | Wrong client secret or redirect address | Upload the client secret again, and check the redirect addresses in the console and in `worker/wrangler.local.toml` |
+| **The relay answered with HTTP 502.** when turning push on | A client secret is missing, or the mail watch could not start | Check that the client secrets are uploaded, `GMAIL_PUBSUB_TOPIC`, the Publisher role and that the Gmail API is enabled in Project 2 |
 | **Finish Push Badge setup for …** | A sign-in was cancelled or failed | Tap **Retry Setup** |
 | **Push Badges paused for … — Re-authorize** | The relay's sign-in expired | Tap **Re-authorize** |
 | Google sign-in stops working after 7 days | An app was left in **Testing** | **Publish app** in both projects, then sign in again |
