@@ -144,7 +144,8 @@ private final class AppRuntime: ObservableObject {
       googleWorkerClientID: oauthConfig?.googleWorkerClientID ?? "",
       microsoftIOSClientID: oauthConfig?.microsoftIOSClientID ?? "",
       microsoftWorkerClientID: oauthConfig?.microsoftWorkerClientID ?? "",
-      workerHost: oauthConfig?.workerHost ?? "dev-relay.example.com"
+      workerHost: oauthConfig?.workerHost ?? "dev-relay.example.com",
+      oauthCallbackScheme: oauthConfig?.oauthCallbackScheme ?? OAuthConfig.oauthCallbackScheme
     )
 
     let session: URLSession

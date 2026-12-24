@@ -3,6 +3,9 @@ import Foundation
 /// Non-secret OAuth and Worker relay configuration read from `Info.plist`.
 /// Build-time `Debug` vs `Release` settings populate `WORKER_HOST` and client IDs.
 public struct OAuthConfig: Sendable, Equatable {
+  /// URL scheme that OAuth callbacks come back on.
+  public static let oauthCallbackScheme = "com.rookmail.rook"
+
   public let googleIOSClientID: String
   public let googleIOSRedirectScheme: String
   public let googleWorkerClientID: String
@@ -10,9 +13,30 @@ public struct OAuthConfig: Sendable, Equatable {
   public let microsoftWorkerClientID: String
   public let workerHost: String
   public let workerBaseURL: URL
+  public let oauthCallbackScheme: String
+
+  public init(
+    googleIOSClientID: String,
+    googleIOSRedirectScheme: String,
+    googleWorkerClientID: String,
+    microsoftIOSClientID: String,
+    microsoftWorkerClientID: String,
+    workerHost: String,
+    workerBaseURL: URL,
+    oauthCallbackScheme: String = Self.oauthCallbackScheme
+  ) {
+    self.googleIOSClientID = googleIOSClientID
+    self.googleIOSRedirectScheme = googleIOSRedirectScheme
+    self.googleWorkerClientID = googleWorkerClientID
+    self.microsoftIOSClientID = microsoftIOSClientID
+    self.microsoftWorkerClientID = microsoftWorkerClientID
+    self.workerHost = workerHost
+    self.workerBaseURL = workerBaseURL
+    self.oauthCallbackScheme = oauthCallbackScheme
+  }
 
   public var microsoftIOSRedirectURI: URL {
-    workerBaseURL.appendingPathComponent("oauth/microsoft/ios")
+    URL(string: "\(oauthCallbackScheme)://oauth/microsoft/ios")!
   }
 
   public var googleWorkerRedirectURI: URL {
