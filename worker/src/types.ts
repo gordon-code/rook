@@ -10,6 +10,19 @@ export type ApnsSendResult =
   | { status: "invalid_token"; reason: string }
   | { status: "error"; httpStatus: number; reason: string };
 
+export type PushSendResult =
+  | { status: "ok" }
+  | { status: "invalid_token"; reason: string }
+  | { status: "error"; httpStatus: number; reason: string };
+
+export type BarkDeliveryMode = "passive" | "active";
+
+// The relay never stores the Bark address key, only its HMAC.
+export interface BarkConfig {
+  e2eeKey: string;
+  deliveryMode: BarkDeliveryMode;
+}
+
 export interface SecurityAuditEvent {
   event: string;
   outcome: "allow" | "deny" | "error";
@@ -44,6 +57,11 @@ export interface Env {
   APNS_KEY_ID: string;
   APNS_TEAM_ID: string;
   APNS_BUNDLE_ID: string;
+
+  // Device enrollment
+  ENROLL_SECRET?: string;
+  MAX_ENROLLED_DEVICES?: string;
+  ENROLLMENT_ENABLED?: string;
 
   // Optional provider & OAuth bindings
   WORKER_BASE_URL?: string;

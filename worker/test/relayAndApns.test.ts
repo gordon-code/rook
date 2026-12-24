@@ -64,7 +64,7 @@ describe("ApnsAuthDO & HttpApnsClient", () => {
       `https://api.sandbox.push.apple.com/3/device/${validToken}`,
     );
     const init = firstCall?.[1] as RequestInit;
-    expect(init.redirect).toBe("error");
+    expect(init.redirect).toBe("manual");
     const headers = new Headers(init.headers);
     expect(headers.get("apns-push-type")).toBe("alert");
     expect(headers.get("apns-priority")).toBe("10");

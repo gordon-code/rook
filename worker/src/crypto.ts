@@ -3,6 +3,10 @@ import type { ProviderKind, SecurityAuditEvent } from "./types";
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+// Rook's secret Bark address: 32 random bytes, Base64URL.
+export const BARK_ADDRESS_KEY_REGEX = /^[A-Za-z0-9_-]{43}$/;
+export const BARK_E2EE_KEY_REGEX = /^[\x21-\x7e]{32}$/;
+
 export class PayloadTooLargeError extends Error {
   readonly status = 413;
   constructor(maxBytes: number) {
@@ -175,6 +179,21 @@ export function buildTokenAad(params: TokenAadParams): Uint8Array {
   return textEncoder.encode(fields.join("|"));
 }
 
+function buildDeviceSecretAad(deviceId: string, purpose: string): Uint8Array {
+  if (deviceId.length === 0 || deviceId.includes("|")) {
+    throw new Error("Invalid AAD component");
+  }
+  return textEncoder.encode(`device_secret|${deviceId}|${purpose}`);
+}
+
+export function buildBarkConfigAad(deviceId: string): Uint8Array {
+  return buildDeviceSecretAad(deviceId, "bark_config.v1");
+}
+
+export function buildBarkTokenAad(deviceId: string): Uint8Array {
+  return buildDeviceSecretAad(deviceId, "bark_token.v1");
+}
+
 type TokenEncryptionKeyEnv = {
   TOKEN_ENCRYPTION_KEY_V1: string;
   TOKEN_ENCRYPTION_KEY_V2?: string | undefined;
@@ -255,6 +274,18 @@ export function stripPemHeaders(pem: string): Uint8Array {
   return base64Decode(base64Body);
 }
 
+async function hmacSha256(keyRaw: string, data: string): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    textEncoder.encode(keyRaw),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, textEncoder.encode(data));
+  return new Uint8Array(sig);
+}
+
 export async function computeWebhookLookupKey(
   hmacKeyRaw: string,
   email: string,
@@ -263,16 +294,48 @@ export async function computeWebhookLookupKey(
   if (normalizedEmail.length === 0) {
     throw new Error("Email must not be empty");
   }
-  const keyBytes = textEncoder.encode(hmacKeyRaw);
+  return bytesToHex(await hmacSha256(hmacKeyRaw, normalizedEmail));
+}
+
+export async function computeEnrollProofHmac(
+  enrollSecret: string,
+  challenge: string,
+  canonicalPublicKeyJwk: string,
+): Promise<Uint8Array> {
+  return hmacSha256(enrollSecret, `${challenge}|${canonicalPublicKeyJwk}`);
+}
+
+export async function computeBarkLookup(
+  lookupHmacKey: string,
+  kind: "address" | "token",
+  value: string,
+): Promise<string> {
+  const normalized = kind === "token" ? value.toLowerCase() : value;
+  return bytesToHex(await hmacSha256(lookupHmacKey, `bark_${kind}|${normalized}`));
+}
+
+export async function encryptBarkPayload(
+  barkE2eeKey: string,
+  innerPayload: Record<string, unknown>,
+): Promise<{ ciphertext: string; iv: string }> {
+  if (!BARK_E2EE_KEY_REGEX.test(barkE2eeKey)) {
+    throw new Error("Invalid Bark E2EE key");
+  }
+  // Bark uses the key and IV strings' own bytes: a 32-byte AES-256 key and a 12-byte GCM nonce.
   const key = await crypto.subtle.importKey(
     "raw",
-    keyBytes,
-    { name: "HMAC", hash: "SHA-256" },
+    textEncoder.encode(barkE2eeKey),
+    { name: "AES-GCM", length: 256 },
     false,
-    ["sign"],
+    ["encrypt"],
   );
-  const sig = await crypto.subtle.sign("HMAC", key, textEncoder.encode(normalizedEmail));
-  return bytesToHex(new Uint8Array(sig));
+  const iv = base64UrlEncode(crypto.getRandomValues(new Uint8Array(9)));
+  const encrypted = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: textEncoder.encode(iv), tagLength: 128 },
+    key,
+    textEncoder.encode(JSON.stringify(innerPayload)),
+  );
+  return { ciphertext: base64Encode(new Uint8Array(encrypted)), iv };
 }
 
 export async function apnsTokenHashPrefix(apnsToken: string): Promise<string> {
@@ -280,23 +343,31 @@ export async function apnsTokenHashPrefix(apnsToken: string): Promise<string> {
   return hex.slice(0, 8);
 }
 
-export async function readBoundedText(request: Request, maxBytes: number): Promise<string> {
-  if (!request.body) {
-    return "";
+async function readStreamPrefix(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<{ text: string; truncated: boolean }> {
+  if (!body) {
+    return { text: "", truncated: false };
   }
-  const reader = request.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+  const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
+  let truncated = false;
 
   try {
     let result = await reader.read();
     while (!result.done) {
       const value = result.value;
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        totalBytes = maxBytes;
+        truncated = true;
         await reader.cancel().catch(() => undefined);
-        throw new PayloadTooLargeError(maxBytes);
+        break;
       }
+      totalBytes += value.byteLength;
       chunks.push(value);
       result = await reader.read();
     }
@@ -310,7 +381,20 @@ export async function readBoundedText(request: Request, maxBytes: number): Promi
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return textDecoder.decode(combined);
+  return { text: textDecoder.decode(combined), truncated };
+}
+
+export async function readBoundedText(request: Request, maxBytes: number): Promise<string> {
+  const { text, truncated } = await readStreamPrefix(request.body, maxBytes);
+  if (truncated) {
+    throw new PayloadTooLargeError(maxBytes);
+  }
+  return text;
+}
+
+export async function readBoundedPrefix(response: Response, maxBytes: number): Promise<string> {
+  const { text } = await readStreamPrefix(response.body, maxBytes);
+  return text;
 }
 
 export const CODE_VERIFIER_REGEX = /^[A-Za-z0-9._~-]{43,128}$/;
@@ -325,12 +409,15 @@ export function decodeJwtJson(b64Url: string): Record<string, unknown> {
 }
 
 const SENSITIVE_KEY_PATTERN =
-  /token|authorization|secret|password|email|authcode|auth_code|codeverifier|code_verifier|clientstate|client_state|apns_token|apnstoken|subject/i;
+  /token|authorization|secret|password|email|authcode|auth_code|codeverifier|code_verifier|clientstate|client_state|apns_token|apnstoken|subject|device_?(?:key|token)|bark_?(?:device_?|e2ee_|encryption_?)?key|e2ee_?key|encryption_?key|address_?key|ciphertext|enroll_?(?:secret|proof)|key_?pop_?signature/i;
 
 function redactString(value: string): string {
-  // Strip query strings from any URL-like strings and redact email-like patterns
-  const withoutQuery = value.replace(/\?[^\s]*/g, "?[REDACTED]");
-  return withoutQuery.replace(
+  // Strip query strings, fragments and Bark address keys, and redact email-like patterns
+  const withoutSecrets = value
+    .replace(/\?[^\s]*/g, "?[REDACTED]")
+    .replace(/#[^\s"'<>]+/g, "#[REDACTED]")
+    .replace(/\/bark\/[^/\s"'<>?#]+/g, "/bark/[REDACTED]");
+  return withoutSecrets.replace(
     /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
     "[REDACTED_EMAIL]",
   );

@@ -3,13 +3,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   accountHash,
   apnsTokenHashPrefix,
+  base64Decode,
   base64UrlDecode,
   base64UrlEncode,
+  buildBarkConfigAad,
+  buildBarkTokenAad,
+  computeBarkLookup,
+  computeEnrollProofHmac,
   computeWebhookLookupKey,
   decryptRefreshToken,
+  encryptBarkPayload,
   encryptRefreshToken,
   logSecurityEvent,
   PayloadTooLargeError,
+  readBoundedPrefix,
   readBoundedText,
   redactLogFields,
   splitJwtSegments,
@@ -19,6 +26,7 @@ import {
 import {
   AllowlistError,
   allowlistedFetch,
+  fetchWithoutRedirects,
   validateOutboundUrl,
 } from "../src/providers/allowlist";
 import type { Env } from "../src/types";
@@ -222,6 +230,135 @@ describe("crypto vault & helpers", () => {
   });
 });
 
+describe("Bark crypto helpers", () => {
+  const e2eeKey = "abcdefghijklmnopqrstuvwxyz-_0123";
+
+  it("encrypts in Bark's AES-256-GCM format with a fresh 12-char IV", async () => {
+    const inner = { title: "Rook", body: "Rook unread: 3 ✉" };
+    const first = await encryptBarkPayload(e2eeKey, inner);
+    const second = await encryptBarkPayload(e2eeKey, inner);
+
+    expect(first.iv).toMatch(/^[A-Za-z0-9_-]{12}$/);
+    expect(second.iv).not.toBe(first.iv);
+    const sealed = base64Decode(first.ciphertext);
+    expect(sealed.byteLength).toBe(
+      new TextEncoder().encode(JSON.stringify(inner)).byteLength + 16,
+    );
+
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(e2eeKey),
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"],
+    );
+    const opened = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: new TextEncoder().encode(first.iv) },
+      key,
+      sealed,
+    );
+    expect(JSON.parse(new TextDecoder().decode(opened))).toEqual(inner);
+  });
+
+  it("rejects keys that are not exactly 32 printable ASCII characters", async () => {
+    const badKeys = ["a".repeat(31), "a".repeat(33), `${"a".repeat(31)} `, `${"a".repeat(31)}é`];
+    for (const bad of badKeys) {
+      await expect(encryptBarkPayload(bad, {})).rejects.toThrow("Invalid Bark E2EE key");
+    }
+  });
+
+  it("computes a deterministic 32-byte enrollment proof", async () => {
+    const first = await computeEnrollProofHmac("secret-a", "challenge", "{jwk}");
+    expect(first.byteLength).toBe(32);
+    expect(await computeEnrollProofHmac("secret-a", "challenge", "{jwk}")).toEqual(first);
+    expect(await computeEnrollProofHmac("secret-b", "challenge", "{jwk}")).not.toEqual(first);
+    expect(await computeEnrollProofHmac("secret-a", "other", "{jwk}")).not.toEqual(first);
+    expect(await computeEnrollProofHmac("secret-a", "challenge", "{other}")).not.toEqual(first);
+  });
+
+  it("separates the Bark AAD domains and rejects invalid device IDs", () => {
+    const decode = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
+    expect(decode(buildBarkConfigAad("device-1"))).toBe("device_secret|device-1|bark_config.v1");
+    expect(decode(buildBarkTokenAad("device-1"))).toBe("device_secret|device-1|bark_token.v1");
+    for (const build of [buildBarkConfigAad, buildBarkTokenAad]) {
+      expect(() => build("")).toThrow();
+      expect(() => build("a|b")).toThrow();
+    }
+  });
+
+  it("derives Bark lookups that differ by value, kind and HMAC key", async () => {
+    const base = await computeBarkLookup("hmac-key", "address", "AbC");
+    expect(base).toMatch(/^[0-9a-f]{64}$/);
+    expect(await computeBarkLookup("hmac-key", "address", "AbC")).toBe(base);
+    expect(await computeBarkLookup("hmac-key", "address", "abc")).not.toBe(base);
+    expect(await computeBarkLookup("hmac-key", "token", "AbC")).not.toBe(base);
+    expect(await computeBarkLookup("other-key", "address", "AbC")).not.toBe(base);
+    expect(await computeBarkLookup("hmac-key", "token", "ABCDEF")).toBe(
+      await computeBarkLookup("hmac-key", "token", "abcdef"),
+    );
+  });
+
+  it("truncates an oversize response body without throwing", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode("x".repeat(60)));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    expect(await readBoundedPrefix(new Response(stream), 100)).toBe("x".repeat(100));
+    expect(cancelled).toBe(true);
+    expect(await readBoundedPrefix(new Response("short"), 100)).toBe("short");
+    expect(await readBoundedPrefix(new Response(null), 100)).toBe("");
+  });
+
+  it("redacts Bark and enrollment secrets, URL fragments and Bark address paths", () => {
+    const secretKeys = [
+      "device_key",
+      "deviceKey",
+      "bark_key",
+      "barkDeviceKey",
+      "bark_e2ee_key",
+      "bark_encryption_key",
+      "e2ee_key",
+      "encryption_key",
+      "address_key",
+      "addressKey",
+      "ciphertext",
+      "enroll_secret",
+      "enrollSecret",
+      "enroll_proof",
+      "key_pop_signature",
+      "device_token",
+    ];
+    const redacted = redactLogFields(Object.fromEntries(secretKeys.map((key) => [key, "leak"])));
+    for (const key of secretKeys) {
+      expect(redacted[key]).toBe("[REDACTED]");
+    }
+
+    const address = "A".repeat(43);
+    expect(
+      redactLogFields({
+        both: "https://example.com/cb?code=abc#state=def",
+        fragment: "https://example.com/cb#code=abc",
+        register: `https://relay.example.com/bark/${address}/register`,
+        ping: `failed at /bark/${address}`,
+        query: `https://relay.example.com/bark/${address}?devicetoken=abc`,
+        deviceId: "device-1",
+      }),
+    ).toEqual({
+      both: "https://example.com/cb?[REDACTED]",
+      fragment: "https://example.com/cb#[REDACTED]",
+      register: "https://relay.example.com/bark/[REDACTED]/register",
+      ping: "failed at /bark/[REDACTED]",
+      query: "https://relay.example.com/bark/[REDACTED]?[REDACTED]",
+      deviceId: "device-1",
+    });
+  });
+});
+
 describe("outbound URL allowlist", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -263,7 +400,7 @@ describe("outbound URL allowlist", () => {
     ).toBe("api.sandbox.push.apple.com");
   });
 
-  it("rejects arbitrary hosts, http, userinfo, custom ports, path traversal, and redirects", async () => {
+  it("rejects arbitrary hosts, http, userinfo, custom ports, path traversal, and redirects", () => {
     const apnsHost = "https://api.sandbox.push.apple.com";
 
     const badUrls = [
@@ -285,21 +422,33 @@ describe("outbound URL allowlist", () => {
       expect(() => validateOutboundUrl(bad, apnsHost)).toThrow(AllowlistError);
     }
 
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation((_input, init) => {
-        expect(init?.redirect).toBe("error");
-        return Promise.reject(new TypeError("redirect mode is set to error"));
-      });
+  });
 
-    // redirect: "error" causes fetch to reject on 3xx in Workers
+  it("rejects a redirect without fetching its target", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("moved", {
+        status: 302,
+        headers: { Location: "https://evil.example.com/token" },
+      }),
+    );
+
     await expect(
       allowlistedFetch(
         "https://oauth2.googleapis.com/token",
         { method: "POST" },
-        apnsHost,
+        "https://api.sandbox.push.apple.com",
       ),
-    ).rejects.toThrow();
+    ).rejects.toThrow("Outbound redirect blocked");
     expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(fetchSpy.mock.calls[0]?.[1]?.redirect).toBe("manual");
+  });
+
+  it("passes a redirect mode that the Workers runtime accepts", async () => {
+    const failure = await fetchWithoutRedirects("http://127.0.0.1:1/", {}).then(
+      () => null,
+      (err: unknown) => String(err),
+    );
+    expect(failure).not.toBeNull();
+    expect(failure).not.toContain("Invalid redirect value");
   });
 });
