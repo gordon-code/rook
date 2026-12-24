@@ -405,6 +405,24 @@ describe("Bark secrets at rest", () => {
       );
     });
   });
+
+  it("lets a new token stored during re-encryption win", async () => {
+    const deviceId = crypto.randomUUID();
+    await inDevice(deviceId, async (instance, state) => {
+      await storeUnderV1(deviceId, state);
+      const held = holdNextEncrypt();
+      const running = reencrypt(instance);
+      await held.started;
+      expect(await instance.setBarkToken(TOKEN_B, deviceId, "lk")).toBe(true);
+      held.release();
+      await running;
+
+      const row = instance.getDeviceState();
+      expect(await decryptBarkToken(typedEnv, deviceId, row.enc_bark_token ?? "", 2)).toBe(
+        TOKEN_B,
+      );
+    });
+  });
 });
 
 describe("badge pushes", () => {
@@ -515,6 +533,52 @@ describe("badge pushes", () => {
         recorder.respond = () => OK;
         await instance.recordUnreadAndPush("acct", 3, "webhook");
         expect(recorder.pushes.map((p) => p.badge)).toEqual([2, 3, 3]);
+      });
+    }
+  });
+
+  it("sends the unchanged count again when the first push to a new token failed", async () => {
+    const deviceId = crypto.randomUUID();
+    await inDevice(deviceId, async (instance) => {
+      const recorder = record(instance);
+      const keyLookup = await configure(instance, deviceId);
+      seedAccount(instance, "acct", 0);
+      await instance.recordUnreadAndPush("acct", 3, "webhook");
+
+      recorder.respond = () => ({ status: "error", httpStatus: 429, reason: "rate_limited" });
+      await instance.setBarkToken(TOKEN_B, deviceId, keyLookup);
+      recorder.respond = () => OK;
+      await instance.recordUnreadAndPush("acct", 3, "webhook");
+
+      expect(recorder.pushes.map((p) => [p.apnsToken, p.badge])).toEqual([
+        [TOKEN_A, 3],
+        [TOKEN_B, 3],
+        [TOKEN_B, 3],
+      ]);
+    });
+  });
+
+  it("ignores a late success or timeout for a replaced token", async () => {
+    for (const late of [OK, TIMEOUT]) {
+      const deviceId = crypto.randomUUID();
+      await inDevice(deviceId, async (instance, state) => {
+        const recorder = record(instance);
+        await configure(instance, deviceId, "passive");
+        seedAccount(instance, "acct", 3);
+        recorder.respond = () => {
+          // While this push is in flight, another token takes over and builds up its own record
+          state.storage.sql.exec(
+            "UPDATE device_state SET enc_bark_token = 'newer', last_sent_badge = 7, bark_reject_count = 1 WHERE id = 1",
+          );
+          return late;
+        };
+
+        await instance.pushBadgeIfNeeded({ reason: "force" });
+        expect(instance.getDeviceState()).toMatchObject({
+          last_sent_badge: 7,
+          bark_reject_count: 1,
+          bark_clear_due_at: null,
+        });
       });
     }
   });
@@ -761,6 +825,71 @@ describe("renewals, alarm and the 14-day uninstall teardown", () => {
     expect(await routeCount(deviceId)).toBe(0);
   });
 
+  it("keeps the accounts when push is turned back on during the teardown", async () => {
+    const deviceId = crypto.randomUUID();
+    await insertRoute(deviceId, "acct", "lk-acct");
+    const clearedAt = nowSeconds();
+
+    await inDevice(deviceId, async (instance) => {
+      record(instance);
+      const keyLookup = await configure(instance, deviceId);
+      seedAccount(instance, "acct", 2);
+      await instance.clearBarkConfig(deviceId, clearedAt);
+      instance.setProviderHooksForTest({
+        async teardownAccount() {
+          await instance.setBarkConfig(
+            { e2eeKey: E2EE_KEY, deliveryMode: "active" },
+            deviceId,
+            keyLookup,
+          );
+        },
+      });
+
+      await instance.runAlarmCycle((clearedAt + 14 * DAY) * 1000);
+      expect(instance.listAccountStatuses()).toHaveLength(1);
+      expect(instance.getDeviceState().enc_bark_config).not.toBeNull();
+    });
+    expect(await routeCount(deviceId)).toBe(1);
+  });
+
+  it("backs off when the teardown or the route sync cannot reach D1", async () => {
+    const deviceId = crypto.randomUUID();
+    const clearedAt = nowSeconds();
+    const dueMs = (clearedAt + 14 * DAY) * 1000;
+
+    await inDevice(deviceId, async (instance, state) => {
+      record(instance);
+      instance.setProviderHooksForTest({ teardownAccount: () => Promise.resolve() });
+      await configure(instance, deviceId);
+      seedAccount(instance, "acct", 1);
+      await instance.clearBarkConfig(deviceId, clearedAt);
+
+      const target = instance as unknown as { env: Env };
+      const realEnv = target.env;
+      let attempts = 0;
+      target.env = {
+        ...realEnv,
+        DB: {
+          prepare: () => {
+            attempts += 1;
+            throw new Error("d1_down");
+          },
+        } as unknown as D1Database,
+      };
+
+      await instance.runAlarmCycle(dueMs);
+      expect(attempts).toBe(1);
+      expect(await state.storage.getAlarm()).toBe(dueMs + 900_000);
+      // Cron also asks for a route sync, whose failure stays inside the cycle
+      await instance.runAlarmCycle(dueMs, deviceId, true);
+      expect(logs.join("\n")).toContain("route_sync_failed");
+
+      target.env = realEnv;
+      await instance.runAlarmCycle(dueMs + 900_000);
+      expect(instance.listAccountStatuses()).toHaveLength(0);
+    });
+  });
+
   it("keeps renewing while only the push token is missing", async () => {
     const deviceId = crypto.randomUUID();
     const nowSec = 1_800_000_000;
@@ -951,6 +1080,22 @@ describe("clearing the silent notification", () => {
     }, "active");
   });
 
+  it("is not sent after a switch to banner mode, even if that push failed", async () => {
+    await silentDevice(async (instance, recorder, deviceId) => {
+      await instance.recordUnreadAndPush("acct", 1, "webhook");
+      recorder.respond = () => UPSTREAM;
+      await instance.setBarkConfig(
+        { e2eeKey: E2EE_KEY, deliveryMode: "active" },
+        deviceId,
+        `lookup-${deviceId}`,
+      );
+      expect(instance.getDeviceState().bark_clear_due_at).toBe(now + 5000);
+
+      await instance.runAlarmCycle(now + 5000);
+      expect(clears(recorder)).toHaveLength(0);
+    });
+  });
+
   it("cannot wipe a test push queued behind the badge push that scheduled it", async () => {
     await silentDevice(async (instance, recorder, deviceId) => {
       seedAccount(instance, "acct", 1);
@@ -1086,8 +1231,81 @@ describe("Bark ping and register", () => {
     expect(all).not.toContain(TOKEN_B);
   });
 
+  it("logs nothing while handling a request, whatever its outcome", async () => {
+    const older = await createDevice({ createdAt: 1000 });
+    const newer = await createDevice({ createdAt: 2000 });
+    const olderKey = randomAddressKey();
+    const addressKey = randomAddressKey();
+    await saveBark(older, olderKey);
+    await saveBark(newer, addressKey);
+    const consoles = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "warn").mockImplementation(() => undefined),
+      vi.spyOn(console, "error").mockImplementation(() => undefined),
+    ];
+    consoles.forEach((spy) => spy.mockClear());
+
+    // The Durable Object is replaced, so any line would come from the Worker's own handling
+    const quietDo = envWithDo(() => ({
+      setBarkToken: () => Promise.resolve(true),
+      deleteBarkToken: () => Promise.resolve(),
+      teardownDevice: () => Promise.reject(new Error("do_down")),
+    }));
+    const limiting = (prefix: string): Env => ({
+      ...quietDo,
+      ENROLL_RATE_LIMITER: {
+        limit: ({ key }: { key: string }) =>
+          Promise.resolve({ success: !key.startsWith(prefix) }),
+      },
+    });
+    const failing: Env[] = [
+      envWithDo(() => ({ setBarkToken: () => Promise.reject(new Error("do_down")) })),
+      {
+        ...quietDo,
+        DB: {
+          prepare: () => {
+            throw new Error("d1_down");
+          },
+        } as unknown as D1Database,
+      },
+      { ...quietDo, ENROLL_RATE_LIMITER: { limit: () => Promise.reject(new Error("down")) } },
+    ];
+
+    expect((await barkRegister(olderKey, TOKEN_A, quietDo)).status).toBe(200);
+    // This also retires the older enrollment, and that teardown fails
+    expect((await barkRegister(addressKey, TOKEN_A, quietDo)).status).toBe(200);
+    expect((await deviceRow(older.deviceId))?.revoked_at).not.toBeNull();
+    expect((await barkRegister(addressKey, "deleted", quietDo)).status).toBe(200);
+    expect((await barkRegister(randomAddressKey(), TOKEN_A, quietDo)).status).toBe(404);
+    expect((await barkRegister(addressKey, "nothex", quietDo)).status).toBe(400);
+    expect((await barkRegister(addressKey, TOKEN_A, limiting("bark:"))).status).toBe(429);
+    expect((await barkRegister(addressKey, TOKEN_A, limiting("bark_key:"))).status).toBe(429);
+    for (const testEnv of failing) {
+      expect((await barkRegister(addressKey, TOKEN_A, testEnv)).status).toBe(503);
+    }
+    for (const spy of consoles) {
+      expect(spy).not.toHaveBeenCalled();
+    }
+
+    // The Durable Object reports a changed token from its own invocation
+    const keyLookup = (await deviceRow(newer.deviceId))?.bark_key_lookup ?? "";
+    await inDevice(newer.deviceId, (instance) =>
+      instance.setBarkToken(TOKEN_B, newer.deviceId, keyLookup),
+    );
+    const changed = logs.filter((line) => line.includes("bark_token_changed"));
+    expect(changed).toHaveLength(1);
+    expect(changed[0]).toContain(await apnsTokenHashPrefix(TOKEN_B));
+    for (const secret of [TOKEN_B, addressKey, "/bark/", "http"]) {
+      expect(changed[0]).not.toContain(secret);
+    }
+  });
+
   it("refuses bad requests and answers unknown and revoked keys alike", async () => {
     const device = await createDevice();
+    const recorder = await recordFor(device.deviceId);
+    await inDevice(device.deviceId, (instance) => {
+      seedAccount(instance, "acct", 5);
+    });
     const addressKey = randomAddressKey();
     await saveBark(device, addressKey);
 
@@ -1103,13 +1321,16 @@ describe("Bark ping and register", () => {
     expect((await barkGet(`/bark/${addressKey}/register?devicetoken=${TOKEN_A}`)).status).toBe(200);
 
     await typedEnv.DB.prepare("UPDATE device_public_keys SET revoked_at = 1").run();
-    const revoked = await barkRegister(addressKey, TOKEN_A);
+    const stored = (await deviceState(device.deviceId)).enc_bark_token;
+    const revoked = await barkRegister(addressKey, TOKEN_B);
     const unknown = await barkRegister(randomAddressKey(), TOKEN_A);
     expect(revoked.status).toBe(404);
     expect(unknown.status).toBe(404);
     expect(await revoked.json()).toEqual(notFound);
     expect(await unknown.json()).toEqual(notFound);
     expect(Object.fromEntries(revoked.headers)).toEqual(Object.fromEntries(unknown.headers));
+    expect((await deviceState(device.deviceId)).enc_bark_token).toBe(stored);
+    expect(recorder.pushes.map((p) => p.apnsToken)).toEqual([TOKEN_A]);
   });
 
   it("forgets the token when Bark deletes the server", async () => {
@@ -1138,6 +1359,29 @@ describe("Bark ping and register", () => {
     const unknown = await barkRegister(randomAddressKey(), "deleted");
     expect(unknown.status).toBe(404);
     expect(await unknown.json()).toEqual(notFound);
+  });
+
+  it("keeps the new token when the old address reports itself deleted", async () => {
+    const device = await createDevice();
+    await recordFor(device.deviceId);
+    const oldKey = randomAddressKey();
+    const newKey = randomAddressKey();
+    await saveBark(device, oldKey);
+    await barkRegister(oldKey, TOKEN_A);
+
+    // The address changes after the old one was looked up
+    const testEnv = envWithDo((real) => ({
+      deleteBarkToken: async (deviceId: string, keyLookup: string) => {
+        expect((await saveBark(device, newKey)).status).toBe(200);
+        expect((await barkRegister(newKey, TOKEN_B)).status).toBe(200);
+        await real.deleteBarkToken(deviceId, keyLookup);
+      },
+    }));
+    expect((await barkRegister(oldKey, "deleted", testEnv)).status).toBe(200);
+    expect((await barkRegister(oldKey, "deleted")).status).toBe(404);
+
+    expect((await deviceState(device.deviceId)).enc_bark_token).not.toBeNull();
+    expect((await deviceRow(device.deviceId))?.bark_token_lookup).not.toBeNull();
   });
 
   it("rate-limits by IP and by address key", async () => {
@@ -1520,6 +1764,39 @@ describe("device retirement", () => {
     expect((await deviceState(device.deviceId)).retired_at).toBeNull();
   });
 
+  it("waits for a push in flight before touching the accounts", async () => {
+    const deviceId = crypto.randomUUID();
+    await inDevice(deviceId, async (instance) => {
+      const events: string[] = [];
+      const started = gate();
+      const release = gate();
+      record(instance, async () => {
+        started.open();
+        await release.opened;
+        events.push("push");
+        return OK;
+      });
+      await configure(instance, deviceId);
+      seedAccount(instance, "acct", 2);
+      instance.setProviderHooksForTest({
+        teardownAccount() {
+          events.push("teardown");
+          return Promise.resolve();
+        },
+      });
+
+      const push = instance.pushBadgeIfNeeded({ reason: "force" });
+      await started.opened;
+      const teardown = instance.teardownDevice(deviceId);
+      // Long enough for a teardown that did not wait to reach the accounts
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      release.open();
+      await Promise.all([push, teardown]);
+
+      expect(events).toEqual(["push", "teardown"]);
+    });
+  });
+
   it("wipes even when the provider fails", async () => {
     const deviceId = crypto.randomUUID();
     await seedGmail(deviceId, "mailbox");
@@ -1628,15 +1905,25 @@ describe("device retirement", () => {
     const deviceId = crypto.randomUUID();
     await inDevice(deviceId, async (instance, state) => {
       await instance.teardownDevice(deviceId);
+      const refreshed: string[] = [];
+      instance.setProviderHooksForTest({
+        refreshUnreadCount(account) {
+          refreshed.push(account.account_id);
+          return Promise.resolve(1);
+        },
+      });
       seedAccount(instance, "acct", 1, { lastHistoryId: "5" });
+      // Overdue, so an alarm cycle that ran would refresh it
+      seedAccount(instance, "graph-acct", 1, { provider: "graph", debounceDueAt: 1 });
       await instance.processGmailWebhook("acct", "9");
       await instance.scheduleWebhookDebounce("acct", 0);
-      await instance.handleGraphLifecycle("acct", "missed");
+      await instance.handleGraphLifecycle("graph-acct", "missed");
       // A leftover route is deleted, and the account gets none
       await insertRoute(deviceId, "leftover", "lk-leftover");
       await instance.syncRoutesToD1();
       await instance.runAlarmCycle(Date.now(), deviceId, true);
 
+      expect(refreshed).toEqual([]);
       expect(instance.getAccountForTest("acct")).toMatchObject({
         last_history_id: "5",
         debounce_due_at: null,

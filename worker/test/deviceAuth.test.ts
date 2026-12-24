@@ -200,6 +200,21 @@ describe("ENROLL_SECRET + P-256 proof-of-possession enrollment", () => {
       "SELECT COUNT(*) AS cnt FROM device_public_keys",
     ).first<{ cnt: number }>();
     expect(count?.cnt).toBe(0);
+
+    // None of the failures used up the challenge
+    expect((await handleRegister(registerRequest(valid), typedEnv)).status).toBe(201);
+  });
+
+  it("refuses an expired challenge", async () => {
+    const challenge = await newChallenge();
+    const body = await registrationBody(challenge, await generateDeviceSigningKey());
+    await typedEnv.DB.prepare("UPDATE attest_challenges SET expires_at = ? WHERE challenge = ?")
+      .bind(Math.floor(Date.now() / 1000) - 1, challenge)
+      .run();
+
+    const response = await handleRegister(registerRequest(body), typedEnv);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "invalid_challenge" });
   });
 
   it("refuses challenge and registration when disabled or without a strong secret", async () => {
@@ -416,6 +431,28 @@ describe("signed device requests", () => {
       expect(result.response.status).toBe(401);
       expect(await result.response.json()).toEqual({ error: "unknown_device" });
     }
+  });
+
+  it("accepts the request when last_seen_at cannot be written", async () => {
+    const { deviceId, deviceKey } = await enrolledDevice();
+    let attempted = false;
+    const failingDb: Env = {
+      ...typedEnv,
+      DB: {
+        prepare: (sql: string) => {
+          if (sql.includes("SET last_seen_at")) {
+            attempted = true;
+            throw new Error("d1_down");
+          }
+          return typedEnv.DB.prepare(sql);
+        },
+      } as unknown as D1Database,
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    const request = await statusRequest(deviceId, deviceKey.privateKey, nowSec);
+
+    expect((await verifySignedDeviceRequest(request, failingDb, nowSec)).ok).toBe(true);
+    expect(attempted).toBe(true);
   });
 
   it("advances last_seen_at at most once an hour", async () => {

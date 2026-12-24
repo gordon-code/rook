@@ -315,8 +315,7 @@ export default {
       const stub = env.USER_RELAY_DO.get(
         env.USER_RELAY_DO.idFromName(auth.context.deviceId),
       );
-      const accounts = await stub.listAccountStatuses();
-      const barkConfigured = await stub.isBarkConfigured();
+      const { accounts, barkConfigured } = await stub.getDeviceStatus();
       return Response.json({ accounts, barkConfigured }, { status: 200 });
     }
 

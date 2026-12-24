@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { APNS_TOKEN_REGEX, HttpBarkClient, type PushClient } from "../bark/client";
 import {
+  apnsTokenHashPrefix,
   computeWebhookLookupKey,
   decryptBarkConfig,
   decryptBarkToken,
@@ -214,11 +215,6 @@ export class UserRelayDO extends DurableObject<Env> {
     return this.getDeviceState().retired_at !== null;
   }
 
-  isBarkConfigured(): boolean {
-    const state = this.getDeviceState();
-    return state.enc_bark_config !== null && state.enc_bark_token !== null;
-  }
-
   private countAccounts(where = "1 = 1", ...bindings: number[]): number {
     return this.sql
       .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM accounts WHERE ${where}`, ...bindings)
@@ -251,6 +247,14 @@ export class UserRelayDO extends DurableObject<Env> {
       accountId: r.account_id,
       status: r.status,
     }));
+  }
+
+  getDeviceStatus(): { accounts: AccountStatusDTO[]; barkConfigured: boolean } {
+    const state = this.getDeviceState();
+    return {
+      accounts: this.listAccountStatuses(),
+      barkConfigured: state.enc_bark_config !== null && state.enc_bark_token !== null,
+    };
   }
 
   seedAccountForTest(input: AccountSeedInput): void {
@@ -1351,7 +1355,8 @@ export class UserRelayDO extends DurableObject<Env> {
           enc_bark_token = ?,
           bark_token_key_version = ?,
           bark_reject_count = 0,
-          bark_first_rejected_at = NULL
+          bark_first_rejected_at = NULL,
+          last_sent_badge = NULL
          WHERE id = 1 AND retired_at IS NULL AND bark_key_lookup = ?
          RETURNING id`,
         encrypted.ciphertext,
@@ -1363,6 +1368,12 @@ export class UserRelayDO extends DurableObject<Env> {
       return false;
     }
 
+    logSecurityEvent({
+      event: "bark_token_changed",
+      outcome: "allow",
+      deviceId: this.getDeviceId(),
+      apnsTokenHashPrefix: await apnsTokenHashPrefix(apnsToken),
+    });
     await this.pushBadgeIfNeeded({ reason: "force", nowSec });
     return true;
   }
@@ -1789,11 +1800,7 @@ export class UserRelayDO extends DurableObject<Env> {
     }
 
     // A total with a stale part in it must not be re-sent.
-    if (
-      allRefreshed &&
-      this.countAccounts("status = 'active'") > 0 &&
-      this.countAccounts("status = 'reauth_required'") === 0
-    ) {
+    if (allRefreshed && this.countAccounts("status = 'reauth_required'") === 0) {
       await this.pushBadgeIfNeeded({ reason: "cron", nowSec });
     }
   }
@@ -1991,6 +1998,7 @@ export class UserRelayDO extends DurableObject<Env> {
       return;
     }
     const nowSec = Math.floor(nowMs / 1000);
+    let rearmFromMs = nowMs;
 
     try {
       // 1. Execute due debounced webhook refreshes
@@ -2043,7 +2051,19 @@ export class UserRelayDO extends DurableObject<Env> {
       }
 
       // 5. Execute 14-day uninstall teardown if grace period elapsed
-      const tornDown = await this.executeUninstallTeardownIfDue(nowSec);
+      let tornDown = false;
+      try {
+        tornDown = await this.executeUninstallTeardownIfDue(nowSec);
+      } catch (err) {
+        // The teardown stays due, so an alarm armed for now would repeat without a pause
+        rearmFromMs = nowMs + RENEWAL_RETRY_BACKOFF_SECONDS * 1000;
+        logSecurityEvent({
+          event: "uninstall_teardown_failed",
+          outcome: "error",
+          deviceId: this.getDeviceId(),
+          reason: err instanceof Error ? err.message : "teardown_error",
+        });
+      }
 
       // 6. Re-encrypt any V1 secrets under V2 when key rotation is active
       if (reconcileRoutes) {
@@ -2052,11 +2072,20 @@ export class UserRelayDO extends DurableObject<Env> {
 
       // 7. Reconcile D1 webhook_routes when cron requests it or renewals/teardown changed state
       if (reconcileRoutes || renewedCount > 0 || tornDown) {
-        await this.syncRoutesToD1();
+        try {
+          await this.syncRoutesToD1();
+        } catch (err) {
+          logSecurityEvent({
+            event: "route_sync_failed",
+            outcome: "error",
+            deviceId: this.getDeviceId(),
+            reason: err instanceof Error ? err.message : "sync_error",
+          });
+        }
       }
     } finally {
       // Always re-arm the next earliest alarm
-      await this.rescheduleAlarm(nowMs);
+      await this.rescheduleAlarm(rearmFromMs);
     }
   }
 

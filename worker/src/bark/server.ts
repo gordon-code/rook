@@ -1,13 +1,9 @@
 // The two endpoints the Bark app calls. Bark sends no credentials: the random address key in
-// the path is the credential, and the URL also carries the push token. Never log either.
+// the path is the credential, and the URL also carries the push token. Nothing here logs, not
+// even a fixed message, because the platform may attach the request URL to a log event.
 import { hasUnnormalizedPath } from "../auth/deviceAuth";
-import { retireRevokedDevices } from "../auth/deviceRegister";
-import {
-  apnsTokenHashPrefix,
-  BARK_ADDRESS_KEY_REGEX,
-  computeBarkLookup,
-  logSecurityEvent,
-} from "../crypto";
+import { retireDevice } from "../auth/deviceRegister";
+import { BARK_ADDRESS_KEY_REGEX, computeBarkLookup } from "../crypto";
 import type { Env } from "../types";
 import { APNS_TOKEN_REGEX } from "./client";
 
@@ -18,7 +14,6 @@ const DELETED_TOKEN = "deleted";
 interface DeviceRow {
   device_id: string;
   created_at: number;
-  bark_token_lookup: string | null;
 }
 
 function barkResponse(status: number, body: Record<string, unknown>): Response {
@@ -40,13 +35,19 @@ function success(message: string, data?: Record<string, string>): Response {
 
 async function rateLimited(env: Env, key: string): Promise<boolean> {
   const { success: allowed } = await env.ENROLL_RATE_LIMITER.limit({ key });
-  if (!allowed) {
-    logSecurityEvent({ event: "rate_limit_exceeded", outcome: "deny", statusCode: 429 });
-  }
   return !allowed;
 }
 
 export async function handleBarkRequest(request: Request, env: Env): Promise<Response> {
+  // The platform logs an uncaught error, so none may leave this function.
+  try {
+    return await routeBarkRequest(request, env);
+  } catch {
+    return failure(503, "unavailable");
+  }
+}
+
+async function routeBarkRequest(request: Request, env: Env): Promise<Response> {
   const ip = request.headers.get("CF-Connecting-IP")?.trim() || "anonymous";
   if (await rateLimited(env, `bark:${ip}`)) {
     return failure(429, "rate limited");
@@ -69,18 +70,7 @@ export async function handleBarkRequest(request: Request, env: Env): Promise<Res
     return success("pong");
   }
 
-  try {
-    return await handleBarkRegister(url.searchParams, addressKey, env);
-  } catch (err) {
-    logSecurityEvent({
-      event: "bark_register_failed",
-      outcome: "error",
-      reason: err instanceof Error ? err.message : "register_error",
-      path: "bark_register",
-      statusCode: 503,
-    });
-    return failure(503, "unavailable");
-  }
+  return handleBarkRegister(url.searchParams, addressKey, env);
 }
 
 async function handleBarkRegister(
@@ -100,7 +90,7 @@ async function handleBarkRegister(
 
   const keyLookup = await computeBarkLookup(env.WEBHOOK_LOOKUP_HMAC_KEY, "address", addressKey);
   const row = await env.DB.prepare(
-    "SELECT device_id, created_at, bark_token_lookup FROM device_public_keys WHERE bark_key_lookup = ? AND revoked_at IS NULL",
+    "SELECT device_id, created_at FROM device_public_keys WHERE bark_key_lookup = ? AND revoked_at IS NULL",
   )
     .bind(keyLookup)
     .first<DeviceRow>();
@@ -133,14 +123,6 @@ async function handleBarkRegister(
   }
 
   const tokenLookup = await computeBarkLookup(env.WEBHOOK_LOOKUP_HMAC_KEY, "token", deviceToken);
-  if (row.bark_token_lookup !== tokenLookup) {
-    logSecurityEvent({
-      event: "bark_token_changed",
-      outcome: "allow",
-      deviceId: row.device_id,
-      apnsTokenHashPrefix: await apnsTokenHashPrefix(deviceToken),
-    });
-  }
   return (await claimPushToken(env, row, keyLookup, tokenLookup))
     ? registered
     : failure(404, "not found");
@@ -184,9 +166,9 @@ async function claimPushToken(
     ).bind(nowSec, row.device_id, keyLookup, tokenLookup, row.created_at),
   ]);
 
-  await retireRevokedDevices(env, [
-    ...(retiredSelf?.results ?? []),
-    ...(retiredOlder?.results ?? []),
-  ]);
+  // These rows are already revoked: the cron retries a failed teardown and logs it.
+  for (const revoked of [...(retiredSelf?.results ?? []), ...(retiredOlder?.results ?? [])]) {
+    await retireDevice(env, revoked.device_id).catch(() => undefined);
+  }
   return claimed?.meta.changes !== 0 && retiredSelf?.results.length === 0;
 }
