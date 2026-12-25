@@ -87,6 +87,12 @@ targets:
               - rook
     scheme:
       testTargets:
+        - package: MailCore/MailCoreTests
+        - package: MailStore/MailStoreTests
+        - package: MailProviders/MailProvidersTests
+        - package: MailSync/MailSyncTests
+        - package: MailRenderer/MailRendererTests
+        - package: MailUI/MailUITests
         - RookUITests
   RookUITests:
     type: bundle.ui-testing
