@@ -18,8 +18,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      BETTERLEAKS_VERSION: "2.0.3"
-      BETTERLEAKS_SHA256: 08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac
+      # renovate: github-release-attachments=betterleaks/betterleaks
+      BETTERLEAKS_VERSION: "v2.0.3"
+      BETTERLEAKS_SHA256: "08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -30,12 +31,14 @@ jobs:
           dir="$RUNNER_TEMP/betterleaks"
           mkdir -p "$dir"
           curl -fsSL -o "$dir/betterleaks.tar.gz" \
-            "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_x64.tar.gz"
+            "https://github.com/betterleaks/betterleaks/releases/download/${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION#v}_linux_x64.tar.gz"
           echo "$BETTERLEAKS_SHA256  $dir/betterleaks.tar.gz" | sha256sum -c -
           tar -xzf "$dir/betterleaks.tar.gz" -C "$dir" betterleaks
           echo "$dir" >> "$GITHUB_PATH"
       - name: Check config placeholders and file names
         run: ./scripts/check-placeholders.sh
+      - name: Check web views keep a non-persistent data store
+        run: ./scripts/check-webkit-store.sh
       # Offline scans: never add --validate or --analyze, which send findings to provider APIs.
       - name: Scan commits for secrets
         env:

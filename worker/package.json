@@ -6,8 +6,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "lint": "eslint --no-error-on-unmatched-pattern src test",
-    "test": "vitest run --passWithNoTests",
+    "lint": "eslint src test",
+    "test": "vitest run",
     "dev": "wrangler dev --env dev"
   },
   "devDependencies": {

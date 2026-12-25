@@ -1,8 +1,114 @@
 #!/usr/bin/env bash
+# Builds the Rook scheme once and runs the package and UI tests from that build.
+#
+# Usage:
+#   test-ios.sh                          build once, then run unit tests, then UI tests
+#   test-ios.sh --unit-only              run every test except RookUITests
+#   test-ios.sh --ui-only                run RookUITests
+#   test-ios.sh <Package> [-only-testing:<Package>Tests[/Class[/test]]]...
+#   test-ios.sh UITests [-only-testing:RookUITests[/Class[/test]]]...
+#
+# Environment:
+#   SIM_UDID           Simulator to use. Otherwise the newest iOS 18+ iPhone is picked. Parallel
+#                      worktrees must each set a different one. A Simulator this script had to
+#                      boot is shut down on exit; one that was already booted is left running.
+#   SPM_CACHE_PATH     Directory for cloned Swift packages (-clonedSourcePackagesDirPath).
+#   DERIVED_DATA_PATH  Directory for build products (-derivedDataPath).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+
+PROJECT_SPEC="$REPO_ROOT/ios/project.yml"
+PACKAGES_DIR="$REPO_ROOT/ios/Packages"
+UI_SUITE="RookUITests"
+
+# Prints the name of every package that has a test target, one per line.
+list_packages() {
+  local dir
+  for dir in "$PACKAGES_DIR"/*/; do
+    dir="${dir%/}"
+    if [[ -d "$dir/Tests/$(basename "$dir")Tests" ]]; then
+      basename "$dir"
+    fi
+  done
+}
+
+usage() {
+  {
+    echo "usage: scripts/test-ios.sh [--unit-only | --ui-only]"
+    echo "       scripts/test-ios.sh <Package> [-only-testing:<Package>Tests[/...]]..."
+    echo "       scripts/test-ios.sh UITests [-only-testing:${UI_SUITE}[/...]]..."
+    echo "packages: $(list_packages | tr '\n' ' ')"
+  } >&2
+  exit 1
+}
+
+fail() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+# Every test target under ios/Packages must be listed in the scheme, or its tests would be
+# skipped without any sign of it.
+check_scheme_covers_test_targets() {
+  local dir package target
+  for dir in "$PACKAGES_DIR"/*/Tests/*/; do
+    [[ -d "$dir" ]] || continue
+    dir="${dir%/}"
+    target="$(basename "$dir")"
+    package="$(basename "$(dirname "$(dirname "$dir")")")"
+    if ! grep -Eq "^[[:space:]]*-[[:space:]]+package:[[:space:]]+${package}/${target}[[:space:]]*\$" \
+      "$PROJECT_SPEC"; then
+      fail "ios/project.yml scheme.testTargets lacks '- package: ${package}/${target}'"
+    fi
+  done
+}
+
+# The workspace resolves packages from one Package.resolved, so every package must agree with
+# the one that pins the most (MailUI).
+check_package_pins_agree() {
+  [[ -f "$PACKAGES_DIR/MailUI/Package.resolved" ]] ||
+    fail "ios/Packages/MailUI/Package.resolved is missing"
+  /usr/bin/python3 - "$PACKAGES_DIR" <<'PYTHON' || exit 1
+import glob
+import json
+import os
+import sys
+
+packages_dir = sys.argv[1]
+
+
+def load(path):
+    with open(path) as handle:
+        data = json.load(handle)
+    if "pins" not in data:
+        print(f"error: {path} has no pins list", file=sys.stderr)
+        sys.exit(1)
+    return {
+        pin["identity"]: (
+            pin.get("location"),
+            pin["state"].get("revision"),
+            pin["state"].get("version"),
+        )
+        for pin in data["pins"]
+    }
+
+
+reference = load(os.path.join(packages_dir, "MailUI", "Package.resolved"))
+bad = False
+for path in sorted(glob.glob(os.path.join(packages_dir, "*", "Package.resolved"))):
+    name = os.path.relpath(path, os.path.dirname(os.path.dirname(packages_dir)))
+    for identity, pin in load(path).items():
+        if identity not in reference:
+            print(f"error: {name} pins {identity}, which MailUI does not", file=sys.stderr)
+            bad = True
+        elif pin != reference[identity]:
+            print(f"error: {name} pins {identity} differently from MailUI", file=sys.stderr)
+            bad = True
+sys.exit(1 if bad else 0)
+PYTHON
+}
 
 resolve_simulator_udid() {
   local udid
@@ -36,104 +142,127 @@ if candidates:
   echo "$udid"
 }
 
-run_mailcore_tests() {
-  local filter_arg=("$@")
-  echo "==> Running MailCore swift test"
-  swift test --package-path "$REPO_ROOT/ios/Packages/MailCore" ${filter_arg[@]+"${filter_arg[@]}"}
-}
-
-run_package_tests() {
-  local pkg="$1"
-  local sim_udid="$2"
-  shift 2
-  local pkg_dir="$REPO_ROOT/ios/Packages/$pkg"
-  if [[ ! -d "$pkg_dir" ]]; then
-    echo "error: package not found at $pkg_dir" >&2
-    exit 1
-  fi
-  echo "==> Running xcodebuild test for package: $pkg (simulator $sim_udid)"
-  (
-    cd "$pkg_dir"
-    xcodebuild test \
-      -scheme "$pkg" \
-      -destination "id=$sim_udid" \
-      CODE_SIGNING_ALLOWED=NO \
-      "$@"
-  )
-}
-
-run_ui_tests() {
-  local sim_udid="$1"
+# xcodebuild ACTION [ARG...]: one place for the flags every invocation shares.
+xcode() {
+  local action="$1"
   shift
-  local args=("$@")
-  if [[ ${#args[@]} -eq 0 ]]; then
-    args=("-only-testing:RookUITests")
+  local extra=()
+  if [[ -n "${DERIVED_DATA_PATH:-}" ]]; then
+    extra+=(-derivedDataPath "$DERIVED_DATA_PATH")
   fi
-  echo "==> Generating Xcode project and running RookUITests (simulator $sim_udid)"
-  xcodegen generate --spec "$REPO_ROOT/ios/project.yml"
-  xcodebuild test \
+  if [[ -n "${SPM_CACHE_PATH:-}" ]]; then
+    extra+=(-clonedSourcePackagesDirPath "$SPM_CACHE_PATH")
+  fi
+  xcodebuild "$action" \
     -project "$REPO_ROOT/ios/Rook.xcodeproj" \
     -scheme Rook \
-    -destination "id=$sim_udid" \
+    -destination "id=$SIM_UDID" \
+    -disableAutomaticPackageResolution \
+    ${extra[@]+"${extra[@]}"} \
     CODE_SIGNING_ALLOWED=NO \
-    "${args[@]}"
+    "$@"
 }
 
-SIM_UDID="$(resolve_simulator_udid)"
+SHUTDOWN_ON_EXIT=0
+cleanup() {
+  local status=$?
+  if [[ "$SHUTDOWN_ON_EXIT" -eq 1 ]]; then
+    xcrun simctl shutdown "$SIM_UDID" >/dev/null 2>&1 || true
+  fi
+  exit "$status"
+}
+
+# ---- Arguments: validated before any Simulator or Xcode work ----
+
+MODE="all"
+SUITE=""
+SELECTORS=()
 
 if [[ $# -ge 1 ]]; then
-  TARGET="$1"
-  shift
-  if [[ "$TARGET" == "UITests" ]]; then
-    run_ui_tests "$SIM_UDID" "$@"
-  elif [[ "$TARGET" == "MailCore" ]]; then
-    filter_args=()
-    for arg in "$@"; do
-      if [[ "$arg" == -only-testing:* ]]; then
-        selector="${arg#-only-testing:}"
-        # Strip leading target name if present (Target/Class/method -> Class/method)
-        selector="${selector#*/}"
-        selector="${selector//\//.}"
-        filter_args+=("--filter" "$selector")
-      else
-        filter_args+=("$arg")
-      fi
-    done
-    run_mailcore_tests ${filter_args[@]+"${filter_args[@]}"}
-  else
-    run_package_tests "$TARGET" "$SIM_UDID" "$@"
-  fi
-  exit 0
+  case "$1" in
+    --unit-only)
+      [[ $# -eq 1 ]] || usage
+      MODE="unit"
+      ;;
+    --ui-only)
+      [[ $# -eq 1 ]] || usage
+      MODE="suite"
+      SUITE="$UI_SUITE"
+      ;;
+    UITests)
+      MODE="suite"
+      SUITE="$UI_SUITE"
+      shift
+      SELECTORS=("$@")
+      ;;
+    -*)
+      usage
+      ;;
+    *)
+      package="$1"
+      [[ "$package" =~ ^[A-Za-z0-9_-]+$ ]] || fail "invalid package name '$package'"
+      [[ -d "$PACKAGES_DIR/$package/Tests/${package}Tests" ]] || {
+        echo "error: unknown package '$package'" >&2
+        usage
+      }
+      MODE="suite"
+      SUITE="${package}Tests"
+      shift
+      SELECTORS=("$@")
+      ;;
+  esac
 fi
+
+for selector in ${SELECTORS[@]+"${SELECTORS[@]}"}; do
+  case "$selector" in
+    "-only-testing:$SUITE" | "-only-testing:$SUITE/"*) ;;
+    *) fail "'$selector' is not a -only-testing selector for $SUITE" ;;
+  esac
+done
+if [[ "$MODE" == "suite" && ${#SELECTORS[@]} -eq 0 ]]; then
+  SELECTORS=("-only-testing:$SUITE")
+fi
+
+check_scheme_covers_test_targets
+check_package_pins_agree
+
+# ---- Simulator ----
+
+if [[ -z "${SIM_UDID:-}" ]]; then
+  SIM_UDID="$(resolve_simulator_udid)"
+fi
+# simctl also accepts "booted" and "all", which could shut down another worktree's Simulator.
+[[ "$SIM_UDID" =~ ^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$ ]] ||
+  fail "SIM_UDID must be a Simulator UDID in capitals, as 'xcrun simctl list devices' prints it"
+booted_devices="$(xcrun simctl list devices booted)"
+if [[ "$booted_devices" != *"$SIM_UDID"* ]]; then
+  SHUTDOWN_ON_EXIT=1
+fi
+trap cleanup EXIT
+
+# ---- Project ----
 
 echo "==> Generating Xcode project"
-xcodegen generate --spec "$REPO_ROOT/ios/project.yml"
+xcodegen generate --spec "$PROJECT_SPEC"
+swiftpm_dir="$REPO_ROOT/ios/Rook.xcodeproj/project.xcworkspace/xcshareddata/swiftpm"
+mkdir -p "$swiftpm_dir"
+cp "$PACKAGES_DIR/MailUI/Package.resolved" "$swiftpm_dir/Package.resolved"
 
-echo "==> Building Rook app for iOS Simulator ($SIM_UDID)"
-xcodebuild \
-  -project "$REPO_ROOT/ios/Rook.xcodeproj" \
-  -scheme Rook \
-  -destination "id=$SIM_UDID" \
-  CODE_SIGNING_ALLOWED=NO \
-  build
+# ---- Tests ----
 
-if [[ -f "$REPO_ROOT/ios/Packages/MailCore/Package.swift" ]]; then
-  run_mailcore_tests
-fi
-
-if [[ -d "$REPO_ROOT/ios/Packages" ]]; then
-  for pkg_dir in "$REPO_ROOT/ios/Packages"/*; do
-    [[ -d "$pkg_dir" ]] || continue
-    pkg_name="$(basename "$pkg_dir")"
-    [[ "$pkg_name" == "MailCore" ]] && continue
-    if [[ -d "$pkg_dir/Tests" ]]; then
-      run_package_tests "$pkg_name" "$SIM_UDID"
-    fi
-  done
-fi
-
-if [[ -f "$REPO_ROOT/ios/UITests/RookUITests.swift" ]]; then
-  run_ui_tests "$SIM_UDID"
-fi
+echo "==> Running tests on Simulator $SIM_UDID"
+case "$MODE" in
+  all)
+    xcode build-for-testing
+    xcode test-without-building -skip-testing:"$UI_SUITE"
+    xcode test-without-building -only-testing:"$UI_SUITE"
+    ;;
+  unit)
+    xcode test -skip-testing:"$UI_SUITE"
+    ;;
+  suite)
+    xcode test "${SELECTORS[@]}"
+    ;;
+esac
 
 echo "==> iOS verification completed successfully"

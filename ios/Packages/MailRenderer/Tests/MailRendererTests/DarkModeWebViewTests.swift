@@ -8,6 +8,8 @@ import XCTest
 
 @MainActor
 final class DarkModeWebViewTests: XCTestCase {
+  /// Puts the web view on screen. WebKit gives the process of an off-screen web view background
+  /// priority, and on a busy machine it can then take minutes to load or purge a page.
   private func makeHostWindow(
     containing webView: WKWebView,
     userInterfaceStyle: UIUserInterfaceStyle = .dark
@@ -306,6 +308,8 @@ final class DarkModeWebViewTests: XCTestCase {
 
     let pngData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
     let first = checkedOut[0]
+    let window = makeHostWindow(containing: first.webView)
+    defer { window.isHidden = true }
     _ = await first.load(
       rawHTML: "<img src='cid:a'>",
       policy: .blockAll,
@@ -427,6 +431,8 @@ final class DarkModeWebViewTests: XCTestCase {
     let active = await pool.checkout()
     let second = await pool.checkout()
     XCTAssertEqual(pool.activeCount, 2)
+    let window = makeHostWindow(containing: active.webView)
+    defer { window.isHidden = true }
 
     let pngData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
     _ = await active.load(
@@ -452,12 +458,69 @@ final class DarkModeWebViewTests: XCTestCase {
     )
     XCTAssertEqual(active.webView.overrideUserInterfaceStyle, .unspecified)
     XCTAssertNil(active.activeContentRuleListIdentifier)
+    // Every pooled web view keeps its own non-persistent store, so nothing reaches disk
+    XCTAssertFalse(active.webView.configuration.websiteDataStore.isPersistent)
+    XCTAssertFalse(second.webView.configuration.websiteDataStore.isPersistent)
 
     // Returning both checked-out instances brings activeCount cleanly back to 0
     await pool.returnWebView(active)
     await pool.returnWebView(second)
     XCTAssertEqual(pool.activeCount, 0)
     XCTAssertEqual(pool.idleCount, 2)
+  }
+
+  func testReturningWebViewPurgesSiteDataAfterEveryLoad() async throws {
+    let pool = WKWebViewPool(maxIdleCount: 1)
+    let cookie = try XCTUnwrap(
+      HTTPCookie(properties: [
+        .name: "tracker", .value: "1", .domain: "example.com", .path: "/",
+      ])
+    )
+
+    // The second round reuses a web view whose previous content was already purged
+    for round in 1...2 {
+      let pooled = await pool.checkout()
+      let window = makeHostWindow(containing: pooled.webView)
+      defer { window.isHidden = true }
+      _ = await pooled.load(
+        rawHTML: "<p>Hello</p>",
+        policy: .blockAll,
+        messageNonce: "round-\(round)"
+      )
+      let cookieStore = pooled.webView.configuration.websiteDataStore.httpCookieStore
+      await cookieStore.setCookie(cookie)
+      let cookiesBefore = await cookieStore.allCookies()
+      XCTAssertEqual(cookiesBefore.count, 1, "round \(round)")
+
+      await pool.returnWebView(pooled)
+      let cookiesAfter = await cookieStore.allCookies()
+      XCTAssertTrue(cookiesAfter.isEmpty, "round \(round)")
+    }
+  }
+
+  func testLoadDuringPendingPurgeIsPurgedByNextReset() async throws {
+    let pooled = PooledWebView()
+    let window = makeHostWindow(containing: pooled.webView)
+    defer { window.isHidden = true }
+    _ = await pooled.load(rawHTML: "<p>First</p>", policy: .blockAll, messageNonce: "first")
+
+    // The load starts once the reset has suspended, so the reset must not mark it as purged
+    let reset = Task { await pooled.resetForPool() }
+    await Task.yield()
+    _ = await pooled.load(rawHTML: "<p>Second</p>", policy: .blockAll, messageNonce: "second")
+    await reset.value
+
+    let cookie = try XCTUnwrap(
+      HTTPCookie(properties: [
+        .name: "tracker", .value: "1", .domain: "example.com", .path: "/",
+      ])
+    )
+    let cookieStore = pooled.webView.configuration.websiteDataStore.httpCookieStore
+    await cookieStore.setCookie(cookie)
+
+    await pooled.resetForPool()
+    let cookiesAfter = await cookieStore.allCookies()
+    XCTAssertTrue(cookiesAfter.isEmpty)
   }
 
   private static func parseRGBString(_ str: String) -> [Double]? {

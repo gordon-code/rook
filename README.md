@@ -14,16 +14,22 @@ Rook is an iOS 18+ email client (`ios/`) paired with your own Cloudflare Worker 
 ### iOS
 
 ```bash
-# Generate Rook.xcodeproj and run full Simulator build + package tests
+# Generate Rook.xcodeproj, build once, then run all package tests followed by the UI tests
 ./scripts/test-ios.sh
 
-# Run a targeted package or UI test suite
+# Run only the package tests, or only the UI tests
+./scripts/test-ios.sh --unit-only
+./scripts/test-ios.sh --ui-only
+
+# Run one package or the UI suite, optionally narrowed with -only-testing selectors
 ./scripts/test-ios.sh MailStore -only-testing:MailStoreTests/MailStoreTests/testMigrationsRunCleanly
 ./scripts/test-ios.sh UITests
 
 # Lint Swift formatting
 swift format lint --strict --recursive ios/
 ```
+
+The script picks the newest iOS 18+ iPhone Simulator, or the one in `SIM_UDID`. It shuts down a Simulator it had to boot and leaves one that was already running alone. Parallel worktrees must each set a different `SIM_UDID`. `SPM_CACHE_PATH` and `DERIVED_DATA_PATH` move the cloned packages and the build products.
 
 ### Cloudflare Worker
 
@@ -39,15 +45,18 @@ npm --prefix worker test
 Install [prek](https://github.com/j178/prek), [uv](https://docs.astral.sh/uv/) and betterleaks (`brew install betterleaks`), then run `prek install`. `prek.toml` runs `swift format` first, then these read-only checks:
 
 - `swift format lint`, and Worker `typecheck` + `lint`
+- `check-webkit-store`: rejects Swift code that could give a web view a persistent or shared website data store
 - `block-secret-files`: rejects key files, signing assets and local config files by name
 - `block-secret-patterns` and `betterleaks`: scan file contents and staged changes for secrets, fully offline
 - `check-placeholders`: rejects real deployment values in tracked config; see [Keep Real Values Out of Git](docs/setup.md#keep-real-values-out-of-git)
 
 ## CI Workflows
 
-- **`.github/workflows/security-ci.yml`**: Runs on every PR; repeats the secret and placeholder checks from `prek.toml` over all tracked files and the PR's commits.
-- **`.github/workflows/worker-ci.yml`**: Path-filtered on `worker/**`; runs `npm ci`, `typecheck`, `lint`, and `test` on `ubuntu-latest`.
-- **`.github/workflows/ios-ci.yml`**: Path-filtered on `ios/**`, `scripts/test-ios.sh`, and `.swift-format`; selects the newest installed Xcode (26+) on `macos-26`, runs `swift format lint --strict --recursive ios/`, and runs `./scripts/test-ios.sh`.
+Every workflow runs on pushes to `main`, on pull requests to `main`, and on demand; Security CI also covers pull requests to other branches. Three gate jobs are the ones to require before merging: `security`, `ios`, and `worker`. Each gate is always created, so it can be required even when its checks are skipped. After retargeting a pull request to `main`, push to it or close and reopen it so the gates run.
+
+- **`.github/workflows/security-ci.yml`** (gate `security`): Runs on every PR; repeats the secret, placeholder and WebKit store checks from `prek.toml` over all tracked files and the PR's commits.
+- **`.github/workflows/worker-ci.yml`** (gate `worker`): A `changes` job skips the checks on a pull request that touches nothing under `worker/` or this workflow; otherwise `worker-checks` runs `npm ci`, `typecheck`, `lint`, and `test` on `ubuntu-latest`.
+- **`.github/workflows/ios-ci.yml`** (gate `ios`): A `changes` job skips the iOS jobs on a pull request that touches nothing under `ios/`, `scripts/test-ios.sh`, `.swift-format`, or this workflow. Otherwise `swift-format` lints in a Swift container on Linux while `ios-unit-tests` and `ios-ui-tests` run in parallel on `macos-26`, each through `./scripts/test-ios.sh`.
 
 ## Documentation
 

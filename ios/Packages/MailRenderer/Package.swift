@@ -15,7 +15,8 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../MailCore"),
-    .package(url: "https://github.com/scinfu/SwiftSoup.git", from: "2.15.0"),
+    // The HTML sanitizer depends on this parser, so every build uses the version CI tests.
+    .package(url: "https://github.com/scinfu/SwiftSoup.git", exact: "2.15.0"),
   ],
   targets: [
     .target(
