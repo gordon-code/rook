@@ -587,9 +587,5 @@ public final class WKWebViewPool {
     for pooled in activeToReset {
       await pooled.resetForPool()
     }
-
-    let dataStore = WKWebsiteDataStore.default()
-    let types = WKWebsiteDataStore.allWebsiteDataTypes()
-    await dataStore.removeData(ofTypes: types, modifiedSince: .distantPast)
   }
 }

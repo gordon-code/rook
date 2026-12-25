@@ -23,6 +23,15 @@ pass_filenames = false
 priority = 10
 
 [[repos.hooks]]
+id = "check-webkit-store"
+name = "Check web views keep a non-persistent data store"
+entry = "scripts/check-webkit-store.sh"
+language = "system"
+files = "\\.swift$"
+pass_filenames = false
+priority = 10
+
+[[repos.hooks]]
 id = "worker-typecheck"
 name = "Worker TypeScript typecheck"
 entry = "npm --prefix worker run typecheck"

@@ -452,6 +452,9 @@ final class DarkModeWebViewTests: XCTestCase {
     )
     XCTAssertEqual(active.webView.overrideUserInterfaceStyle, .unspecified)
     XCTAssertNil(active.activeContentRuleListIdentifier)
+    // Every pooled web view keeps its own non-persistent store, so nothing reaches disk
+    XCTAssertFalse(active.webView.configuration.websiteDataStore.isPersistent)
+    XCTAssertFalse(second.webView.configuration.websiteDataStore.isPersistent)
 
     // Returning both checked-out instances brings activeCount cleanly back to 0
     await pool.returnWebView(active)
