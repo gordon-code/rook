@@ -8,6 +8,8 @@ import XCTest
 
 @MainActor
 final class DarkModeWebViewTests: XCTestCase {
+  /// Puts the web view on screen. WebKit gives the process of an off-screen web view background
+  /// priority, and on a busy machine it can then take minutes to load or purge a page.
   private func makeHostWindow(
     containing webView: WKWebView,
     userInterfaceStyle: UIUserInterfaceStyle = .dark
@@ -306,6 +308,8 @@ final class DarkModeWebViewTests: XCTestCase {
 
     let pngData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
     let first = checkedOut[0]
+    let window = makeHostWindow(containing: first.webView)
+    defer { window.isHidden = true }
     _ = await first.load(
       rawHTML: "<img src='cid:a'>",
       policy: .blockAll,
@@ -427,6 +431,8 @@ final class DarkModeWebViewTests: XCTestCase {
     let active = await pool.checkout()
     let second = await pool.checkout()
     XCTAssertEqual(pool.activeCount, 2)
+    let window = makeHostWindow(containing: active.webView)
+    defer { window.isHidden = true }
 
     let pngData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
     _ = await active.load(
@@ -474,6 +480,8 @@ final class DarkModeWebViewTests: XCTestCase {
     // The second round reuses a web view whose previous content was already purged
     for round in 1...2 {
       let pooled = await pool.checkout()
+      let window = makeHostWindow(containing: pooled.webView)
+      defer { window.isHidden = true }
       _ = await pooled.load(
         rawHTML: "<p>Hello</p>",
         policy: .blockAll,
@@ -492,6 +500,8 @@ final class DarkModeWebViewTests: XCTestCase {
 
   func testLoadDuringPendingPurgeIsPurgedByNextReset() async throws {
     let pooled = PooledWebView()
+    let window = makeHostWindow(containing: pooled.webView)
+    defer { window.isHidden = true }
     _ = await pooled.load(rawHTML: "<p>First</p>", policy: .blockAll, messageNonce: "first")
 
     // The load starts once the reset has suspended, so the reset must not mark it as purged
