@@ -8,33 +8,6 @@ import os
 
 @testable import MailSync
 
-final class MockAppAttestBacking: AppAttestBacking, @unchecked Sendable {
-  private let lock = NSLock()
-  var capturedChallenges: [String] = []
-  var capturedCanonicalJWKs: [String] = []
-  var rotateFlags: [Bool] = []
-  private var counter = 0
-
-  func attest(
-    challenge: String,
-    canonicalPublicKeyJwk: String,
-    forceRotateKey: Bool
-  ) async throws -> AppAttestPayload {
-    let idx = lock.withLock {
-      capturedChallenges.append(challenge)
-      capturedCanonicalJWKs.append(canonicalPublicKeyJwk)
-      rotateFlags.append(forceRotateKey)
-      counter += 1
-      return counter
-    }
-    let clientDataHash = Data("\(challenge)|\(canonicalPublicKeyJwk)".utf8).sha256Data()
-    return AppAttestPayload(
-      keyId: "attest-key-\(idx)",
-      attestation: clientDataHash.base64EncodedString()
-    )
-  }
-}
-
 final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {
   nonisolated(unsafe) static var requestHandler:
     ((URLRequest, Data?) throws -> (HTTPURLResponse, Data))?
@@ -81,7 +54,31 @@ final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {
   }
 }
 
+private struct RecordedRequest: Sendable {
+  let method: String
+  let path: String
+  let body: Data?
+  let isSigned: Bool
+
+  var route: String { "\(method) \(path)" }
+
+  var json: [String: Any] {
+    guard let body else { return [:] }
+    return (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+  }
+}
+
+private struct RelayEnvironment {
+  let client: RelayClient
+  let signer: DeviceSigner
+  let database: MailDatabase
+  let account: Account
+  let removals: OSAllocatedUnfairLock<Int>
+}
+
 final class RelayClientTests: XCTestCase {
+  private let recorded = OSAllocatedUnfairLock<[RecordedRequest]>(initialState: [])
+
   override func tearDown() {
     RelayMockURLProtocol.requestHandler = nil
     super.tearDown()
@@ -97,6 +94,93 @@ final class RelayClientTests: XCTestCase {
     )
   }
 
+  /// A client with one locally push-enrolled account.
+  private func makeEnvironment(
+    deviceId: String? = "dev-1",
+    pushEnabled: Bool = true
+  ) async throws -> RelayEnvironment {
+    let database = try MailDatabase.openInMemoryQueue()
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "google-sub-42",
+      email: "user@example.com",
+      displayName: "User",
+      pushAuthState: .active
+    )
+    try await database.upsertAccount(account)
+
+    let signer = DeviceSigner(
+      keyBacking: InMemoryDeviceKeyBacking(),
+      keychainBacking: InMemoryKeychainBacking()
+    )
+    if let deviceId {
+      try signer.saveDeviceId(deviceId)
+    }
+
+    let removals = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let client = RelayClient(
+      baseURL: URL(string: "https://relay.example.com")!,
+      deviceSigner: signer,
+      database: database,
+      urlSession: makeSession(),
+      settingsProvider: { AppSettings(pushBadgesEnabled: pushEnabled) },
+      onDeviceRemoved: { removals.withLock { $0 += 1 } }
+    )
+    return RelayEnvironment(
+      client: client,
+      signer: signer,
+      database: database,
+      account: account,
+      removals: removals
+    )
+  }
+
+  /// Records every request and answers with whatever `respond` returns.
+  private func serve(_ respond: @escaping (RecordedRequest) -> (Int, String)) {
+    let recorded = self.recorded
+    RelayMockURLProtocol.requestHandler = { request, body in
+      let entry = RecordedRequest(
+        method: request.httpMethod ?? "GET",
+        path: request.url?.path ?? "",
+        body: body,
+        isSigned: request.value(forHTTPHeaderField: "X-Signature") != nil
+      )
+      recorded.withLock { $0.append(entry) }
+      let (status, json) = respond(entry)
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: status,
+        httpVersion: nil,
+        headerFields: ["Content-Type": "application/json"]
+      )!
+      return (response, Data(json.utf8))
+    }
+  }
+
+  private var requests: [RecordedRequest] {
+    recorded.withLock { $0 }
+  }
+
+  private func pushState(_ env: RelayEnvironment) async throws -> PushAuthState? {
+    try await env.database.fetchAccounts().first { $0.id == env.account.id }?.pushAuthState
+  }
+
+  private func assertThrows(
+    _ expected: RelayClientError,
+    file: StaticString = #filePath,
+    line: UInt = #line,
+    _ operation: () async throws -> Void
+  ) async {
+    do {
+      try await operation()
+      XCTFail("Expected \(expected)", file: file, line: line)
+    } catch {
+      XCTAssertEqual(error as? RelayClientError, expected, "\(error)", file: file, line: line)
+    }
+  }
+
+  // MARK: - Request Signing
+
   func testCanonicalJWKAndP256Signature() throws {
     let privateKey = P256.Signing.PrivateKey()
     let keyBacking = InMemoryDeviceKeyBacking(privateKey: privateKey)
@@ -105,7 +189,6 @@ final class RelayClientTests: XCTestCase {
 
     let signer = DeviceSigner(
       keyBacking: keyBacking,
-      appAttestBacking: MockAppAttestBacking(),
       keychainBacking: keychain,
       now: { fixedNow }
     )
@@ -115,9 +198,9 @@ final class RelayClientTests: XCTestCase {
     XCTAssertTrue(canonicalJWK.hasPrefix(#"{"crv":"P-256","kty":"EC","x":""#))
     XCTAssertFalse(canonicalJWK.contains(" "))
 
-    let body = Data(#"{"apns_token":"abcd"}"#.utf8)
+    let body = Data(#"{"address_key":"abcd"}"#.utf8)
     var req = URLRequest(
-      url: URL(string: "https://relay.example.com/v1/devices/me/apns-token?ignored=1")!
+      url: URL(string: "https://relay.example.com/v1/devices/me/bark?ignored=1")!
     )
     req.httpMethod = "POST"
     let signed = try signer.signRequest(req, bodyData: body)
@@ -136,7 +219,7 @@ final class RelayClientTests: XCTestCase {
 
     let canonicalMessage = [
       "POST",
-      "/v1/devices/me/apns-token",
+      "/v1/devices/me/bark",
       deviceId,
       body.sha256Hex(),
       timestamp,
@@ -157,7 +240,6 @@ final class RelayClientTests: XCTestCase {
 
     let signer = DeviceSigner(
       keyBacking: keyBacking,
-      appAttestBacking: MockAppAttestBacking(),
       keychainBacking: keychain,
       now: { fixedNow }
     )
@@ -191,313 +273,742 @@ final class RelayClientTests: XCTestCase {
     )
   }
 
-  func testRegistration409RetryAndAPNsGating() async throws {
-    let db = try MailDatabase.openInMemoryQueue()
-    let tempDir = FileManager.default.temporaryDirectory
-      .appendingPathComponent("RelayTests-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: tempDir) }
-    let bodyStore = try BodyDiskStore(rootURL: tempDir)
+  // MARK: - Enrollment Proof & Device Identity
 
-    let outbox = OutboxProcessor(
-      database: db,
-      bodyDiskStore: bodyStore,
-      providers: [:],
-      networkMonitor: MockNetworkMonitor(connected: true)
-    )
-    let syncEngine = SyncEngine(
-      database: db,
-      bodyDiskStore: bodyStore,
-      providers: [:],
-      outboxProcessor: outbox
+  private func verifyProof(
+    _ enrollProof: String,
+    popSignature: String,
+    jwk: P256PublicKeyJWK,
+    challenge: String,
+    secret: String,
+    file: StaticString = #filePath,
+    line: UInt = #line
+  ) throws {
+    let proof = try XCTUnwrap(Data(base64URLEncoded: enrollProof), file: file, line: line)
+    XCTAssertEqual(proof.count, 32, file: file, line: line)
+    XCTAssertTrue(
+      HMAC<SHA256>.isValidAuthenticationCode(
+        proof,
+        authenticating: Data("\(challenge)|\(jwk.canonicalJSON)".utf8),
+        using: SymmetricKey(data: Data(secret.utf8))
+      ),
+      "HMAC does not match",
+      file: file,
+      line: line
     )
 
-    let attestBacking = MockAppAttestBacking()
+    let signatureBytes = try XCTUnwrap(
+      Data(base64URLEncoded: popSignature),
+      file: file,
+      line: line
+    )
+    XCTAssertEqual(signatureBytes.count, 64, file: file, line: line)
+    let x = try XCTUnwrap(Data(base64URLEncoded: jwk.x), file: file, line: line)
+    let y = try XCTUnwrap(Data(base64URLEncoded: jwk.y), file: file, line: line)
+    let publicKey = try P256.Signing.PublicKey(rawRepresentation: x + y)
+    let message = "REGISTER\n/v1/devices/register\n\(challenge)\n\(jwk.canonicalJSON)"
+    XCTAssertTrue(
+      publicKey.isValidSignature(
+        try P256.Signing.ECDSASignature(rawRepresentation: signatureBytes),
+        for: Data(message.utf8)
+      ),
+      "Proof-of-possession signature does not verify",
+      file: file,
+      line: line
+    )
+  }
+
+  func testEnrollmentProofSignsChallengeWithSecretAndDeviceKey() throws {
     let signer = DeviceSigner(
       keyBacking: InMemoryDeviceKeyBacking(),
-      appAttestBacking: attestBacking,
       keychainBacking: InMemoryKeychainBacking()
     )
 
-    let pushEnabled = OSAllocatedUnfairLock<Bool>(initialState: false)
-
-    let client = RelayClient(
-      baseURL: URL(string: "https://relay.example.com")!,
-      deviceSigner: signer,
-      database: db,
-      syncEngine: syncEngine,
-      urlSession: makeSession(),
-      settingsProvider: {
-        let enabled = pushEnabled.withLock { $0 }
-        return AppSettings(pushBadgesEnabled: enabled)
-      }
+    let proof = try signer.signEnrollmentProof(challenge: "chal-1", enrollSecret: "  s3cret \n")
+    XCTAssertEqual(proof.publicKeyJWK, try signer.publicKeyJWK())
+    try verifyProof(
+      proof.enrollProof,
+      popSignature: proof.keyPopSignature,
+      jwk: proof.publicKeyJWK,
+      challenge: "chal-1",
+      secret: "s3cret"
     )
 
-    struct MockCounters: Sendable {
-      var registerAttempts = 0
-      var apnsPutCount = 0
-      var recordedPaths: [String] = []
-      var capturedKeyIds: [String] = []
-      var capturedJWKs: [[String: String]] = []
+    let rotated = try signer.signEnrollmentProof(
+      challenge: "chal-1",
+      enrollSecret: "s3cret",
+      forceRotateKey: true
+    )
+    XCTAssertNotEqual(rotated.publicKeyJWK, proof.publicKeyJWK)
+
+    for blank in ["", " \n "] {
+      XCTAssertThrowsError(
+        try signer.signEnrollmentProof(challenge: "chal-1", enrollSecret: blank)
+      ) {
+        XCTAssertEqual($0 as? DeviceSignerError, .invalidEnrollSecret)
+      }
     }
-    let counters = OSAllocatedUnfairLock<MockCounters>(initialState: MockCounters())
-
-    RelayMockURLProtocol.requestHandler = { req, body in
-      let path = req.url?.path ?? ""
-      counters.withLock { $0.recordedPaths.append("\(req.httpMethod ?? "GET") \(path)") }
-
-      if path == "/v1/devices/challenge" {
-        let json = #"{"challenge":"chal-1","expiresAt":1700000300}"#
-        let resp = HTTPURLResponse(
-          url: req.url!,
-          statusCode: 200,
-          httpVersion: nil,
-          headerFields: nil
-        )!
-        return (resp, Data(json.utf8))
-      }
-
-      if path == "/v1/devices/register" {
-        let bodyObj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
-        XCTAssertNil(bodyObj?["apns_token"])
-
-        let keyId = bodyObj?["key_id"] as? String ?? ""
-        let jwk = bodyObj?["device_public_key_jwk"] as? [String: String] ?? [:]
-
-        let attempt = counters.withLock { state in
-          state.registerAttempts += 1
-          state.capturedKeyIds.append(keyId)
-          state.capturedJWKs.append(jwk)
-          return state.registerAttempts
-        }
-        if attempt == 1 {
-          let resp = HTTPURLResponse(
-            url: req.url!,
-            statusCode: 409,
-            httpVersion: nil,
-            headerFields: nil
-          )!
-          return (resp, Data(#"{"error":"key_already_registered"}"#.utf8))
-        }
-        let resp = HTTPURLResponse(
-          url: req.url!,
-          statusCode: 201,
-          httpVersion: nil,
-          headerFields: nil
-        )!
-        return (resp, Data(#"{"deviceId":"srv-dev-99"}"#.utf8))
-      }
-
-      if path == "/v1/devices/me/apns-token" {
-        let bodyObj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
-        XCTAssertEqual(bodyObj?["apns_token"] as? String, "01020304")
-        counters.withLock { $0.apnsPutCount += 1 }
-        let resp = HTTPURLResponse(
-          url: req.url!,
-          statusCode: 200,
-          httpVersion: nil,
-          headerFields: nil
-        )!
-        return (resp, Data(#"{"ok":true}"#.utf8))
-      }
-
-      let resp = HTTPURLResponse(
-        url: req.url!,
-        statusCode: 404,
-        httpVersion: nil,
-        headerFields: nil
-      )!
-      return (resp, Data())
-    }
-
-    // Token arrives while pushBadgesEnabled == false -> must NOT contact Worker.
-    try await client.updateAPNsToken(Data([0x01, 0x02, 0x03, 0x04]))
-    XCTAssertEqual(counters.withLock { $0.apnsPutCount }, 0)
-
-    // Register device -> 409 triggers rotate + retry of BOTH App Attest key_id and P-256 JWK.
-    let deviceId = try await client.ensureDeviceRegistered()
-    XCTAssertEqual(deviceId, "srv-dev-99")
-    XCTAssertEqual(try signer.loadDeviceId(), "srv-dev-99")
-    XCTAssertEqual(attestBacking.rotateFlags, [false, true])
-    let captured = counters.withLock { ($0.capturedKeyIds, $0.capturedJWKs) }
-    XCTAssertEqual(captured.0.count, 2)
-    XCTAssertNotEqual(captured.0[0], captured.0[1])
-    XCTAssertEqual(captured.1.count, 2)
-    XCTAssertNotEqual(captured.1[0], captured.1[1])
-
-    // Commit pushBadgesEnabled = true -> flushPendingAPNsTokenIfNeeded sends PUT.
-    pushEnabled.withLock { $0 = true }
-    try await client.flushPendingAPNsTokenIfNeeded()
-    XCTAssertEqual(counters.withLock { $0.apnsPutCount }, 1)
   }
 
-  func testAccountEndpointsAndPushHintRouting() async throws {
-    let db = try MailDatabase.openInMemoryQueue()
-    let tempDir = FileManager.default.temporaryDirectory
-      .appendingPathComponent("RelayAcctTests-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: tempDir) }
-    let bodyStore = try BodyDiskStore(rootURL: tempDir)
-
-    let account = Account(
-      provider: .gmail,
-      providerSubject: "google-sub-42",
-      email: "user@example.com",
-      displayName: "User"
-    )
-    try await db.upsertAccount(account)
-
-    let provider = MockSyncMailProvider(kind: .gmail)
-    provider.initialSyncHandler = { _ in
-      InitialSyncResult(
-        messages: [],
-        attachments: [],
-        cursors: [SyncCursor(accountId: account.id, scope: "gmail_history", cursor: "h-push")],
-        inboxUnreadCount: 0
-      )
-    }
-
-    let outbox = OutboxProcessor(
-      database: db,
-      bodyDiskStore: bodyStore,
-      providers: [.gmail: provider],
-      networkMonitor: MockNetworkMonitor(connected: true)
-    )
-    let syncEngine = SyncEngine(
-      database: db,
-      bodyDiskStore: bodyStore,
-      providers: [.gmail: provider],
-      outboxProcessor: outbox
-    )
-
+  func testClearSavedDeviceIdentityRemovesDeviceIdAndKey() throws {
     let signer = DeviceSigner(
       keyBacking: InMemoryDeviceKeyBacking(),
-      appAttestBacking: MockAppAttestBacking(),
       keychainBacking: InMemoryKeychainBacking()
     )
     try signer.saveDeviceId("dev-1")
+    let oldKey = try signer.publicKeyJWK()
 
-    let clock = MutableTestClock()
+    try signer.clearSavedDeviceIdentity()
+
+    XCTAssertNil(try signer.loadDeviceId())
+    XCTAssertNotEqual(try signer.publicKeyJWK(), oldKey)
+  }
+
+  // MARK: - Registration
+
+  private static let challengeReply = #"{"challenge":"chal-1","expiresAt":1700000300}"#
+
+  func testRegistrationSendsProofAndSavesDeviceId() async throws {
+    let env = try await makeEnvironment(deviceId: nil)
+    serve { request in
+      request.path == "/v1/devices/challenge"
+        ? (200, Self.challengeReply) : (201, #"{"device_id":"srv-dev-99"}"#)
+    }
+    XCTAssertFalse(env.client.isDeviceRegistered())
+
+    let deviceId = try await env.client.ensureDeviceRegistered(enrollSecret: "enroll-secret")
+
+    XCTAssertEqual(deviceId, "srv-dev-99")
+    XCTAssertEqual(try env.signer.loadDeviceId(), "srv-dev-99")
+    XCTAssertTrue(env.client.isDeviceRegistered())
+    XCTAssertEqual(
+      requests.map(\.route),
+      ["GET /v1/devices/challenge", "POST /v1/devices/register"]
+    )
+
+    let register = try XCTUnwrap(requests.last)
+    let body = register.json
+    XCTAssertEqual(
+      Set(body.keys),
+      ["challenge", "device_public_key_jwk", "enroll_proof", "key_pop_signature"]
+    )
+    XCTAssertEqual(body["challenge"] as? String, "chal-1")
+    let jwk = try XCTUnwrap(body["device_public_key_jwk"] as? [String: String])
+    XCTAssertEqual(Set(jwk.keys), ["crv", "kty", "x", "y"])
+    try verifyProof(
+      try XCTUnwrap(body["enroll_proof"] as? String),
+      popSignature: try XCTUnwrap(body["key_pop_signature"] as? String),
+      jwk: P256PublicKeyJWK(x: jwk["x"] ?? "", y: jwk["y"] ?? ""),
+      challenge: "chal-1",
+      secret: "enroll-secret"
+    )
+    XCTAssertFalse(
+      String(decoding: register.body ?? Data(), as: UTF8.self).contains("enroll-secret")
+    )
+
+    // Already enrolled: no secret and no network needed.
+    let again = try await env.client.ensureDeviceRegistered()
+    XCTAssertEqual(again, "srv-dev-99")
+    XCTAssertEqual(requests.count, 2)
+  }
+
+  func testRegistrationRetriesConflictOnceWithRotatedKey() async throws {
+    let env = try await makeEnvironment(deviceId: nil)
+    let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+    serve { request in
+      if request.path == "/v1/devices/challenge" { return (200, Self.challengeReply) }
+      let attempt = attempts.withLock { count in
+        count += 1
+        return count
+      }
+      return attempt == 1
+        ? (409, #"{"error":"device_already_registered"}"#) : (201, #"{"device_id":"srv-2"}"#)
+    }
+
+    let deviceId = try await env.client.ensureDeviceRegistered(enrollSecret: "s")
+
+    XCTAssertEqual(deviceId, "srv-2")
+    let keys = requests.filter { $0.path == "/v1/devices/register" }.map {
+      $0.json["device_public_key_jwk"] as? [String: String]
+    }
+    XCTAssertEqual(keys.count, 2)
+    XCTAssertNotEqual(keys.first, keys.last)
+  }
+
+  func testRegistrationGivesUpAfterSecondConflict() async throws {
+    let env = try await makeEnvironment(deviceId: nil)
+    serve { request in
+      request.path == "/v1/devices/challenge"
+        ? (200, Self.challengeReply) : (409, #"{"error":"device_already_registered"}"#)
+    }
+
+    await assertThrows(.registrationConflict) {
+      _ = try await env.client.ensureDeviceRegistered(enrollSecret: "s")
+    }
+    XCTAssertEqual(requests.filter { $0.path == "/v1/devices/register" }.count, 2)
+    XCTAssertFalse(env.client.isDeviceRegistered())
+  }
+
+  func testRegistrationRequiresSecretWhenUnregistered() async throws {
+    let env = try await makeEnvironment(deviceId: nil)
+    serve { _ in (500, "{}") }
+
+    for secret in [nil, "", "   "] {
+      await assertThrows(.enrollmentSecretRequired) {
+        _ = try await env.client.ensureDeviceRegistered(enrollSecret: secret)
+      }
+    }
+    XCTAssertTrue(requests.isEmpty)
+  }
+
+  func testEnrollmentErrorMapping() async throws {
+    let challengeFailures: [(Int, String, RelayClientError)] = [
+      (403, "enrollment_disabled", .enrollmentClosed),
+      (503, "enrollment_not_configured", .enrollmentClosed),
+      (429, "rate_limited", .rateLimited),
+      (500, "internal_error", .httpError(500)),
+    ]
+    let registerFailures: [(Int, String, RelayClientError)] = [
+      (401, "invalid_enroll_proof", .enrollmentRejected),
+      (401, "invalid_challenge", .enrollmentRejected),
+      (403, "device_limit_reached", .deviceLimitReached),
+      (403, "enrollment_disabled", .enrollmentClosed),
+      (503, "enrollment_not_configured", .enrollmentClosed),
+      (429, "rate_limited", .rateLimited),
+      (400, "invalid_request", .httpError(400)),
+    ]
+
+    let cases =
+      challengeFailures.map { ("/v1/devices/challenge", $0) }
+      + registerFailures.map { ("/v1/devices/register", $0) }
+    for (failingPath, (status, code, expected)) in cases {
+      let env = try await makeEnvironment(deviceId: nil)
+      serve { request in
+        if request.path == failingPath { return (status, #"{"error":"\#(code)"}"#) }
+        return (200, Self.challengeReply)
+      }
+      await assertThrows(expected) {
+        _ = try await env.client.ensureDeviceRegistered(enrollSecret: "s")
+      }
+      XCTAssertFalse(env.client.isDeviceRegistered())
+    }
+  }
+
+  // MARK: - Bark Endpoints
+
+  func testSaveBarkConfigSendsSignedPut() async throws {
+    let env = try await makeEnvironment()
+    serve { _ in (200, #"{"ok":true}"#) }
+
+    try await env.client.saveBarkConfig(
+      addressKey: "address-1",
+      e2eeKey: "key-1",
+      deliveryMode: .active
+    )
+
+    let request = try XCTUnwrap(requests.first)
+    XCTAssertEqual(request.route, "PUT /v1/devices/me/bark")
+    XCTAssertTrue(request.isSigned)
+    XCTAssertEqual(
+      request.json as? [String: String],
+      ["address_key": "address-1", "e2ee_key": "key-1", "delivery_mode": "active"]
+    )
+
+    let failures: [(String, RelayClientError)] = [
+      ("invalid_bark_config", .barkConfigRejected),
+      ("invalid_json", .httpError(400)),
+    ]
+    for (code, expected) in failures {
+      serve { _ in (400, #"{"error":"\#(code)"}"#) }
+      await assertThrows(expected) {
+        try await env.client.saveBarkConfig(
+          addressKey: "address-1",
+          e2eeKey: "key-1",
+          deliveryMode: .passive
+        )
+      }
+    }
+  }
+
+  func testClearBarkConfigSendsSignedDelete() async throws {
+    let env = try await makeEnvironment()
+    serve { _ in (200, #"{"ok":true}"#) }
+    try await env.client.clearBarkConfig()
+    XCTAssertEqual(requests.map(\.route), ["DELETE /v1/devices/me/bark"])
+    XCTAssertEqual(requests.first?.isSigned, true)
+
+    serve { _ in (503, #"{"error":"service_unavailable"}"#) }
+    await assertThrows(.httpError(503)) {
+      try await env.client.clearBarkConfig()
+    }
+
+    serve { _ in (401, #"{"error":"unknown_device"}"#) }
+    try await env.client.clearBarkConfig()
+    XCTAssertFalse(env.client.isDeviceRegistered())
+
+    // Unregistered: nothing to clear and nothing sent.
+    let sent = requests.count
+    try await env.client.clearBarkConfig()
+    XCTAssertEqual(requests.count, sent)
+  }
+
+  func testSendTestBarkPushMapsRelayErrors() async throws {
+    let env = try await makeEnvironment()
+    serve { _ in (200, #"{"ok":true}"#) }
+    try await env.client.sendTestBarkPush()
+    XCTAssertEqual(requests.map(\.route), ["POST /v1/devices/me/bark/test"])
+    XCTAssertEqual(requests.first?.isSigned, true)
+
+    let failures: [(Int, String, RelayClientError)] = [
+      (400, "not_configured", .barkNotConfigured),
+      (400, "not_connected", .barkNotConnected),
+      (400, "invalid_config", .barkConfigRejected),
+      (422, "invalid_device_token", .barkNeedsReconnect),
+      (429, "rate_limited", .rateLimited),
+      (502, "push_key_rejected", .pushKeyRejected),
+      (502, "upstream_error", .httpError(502)),
+      (504, "timeout", .httpError(504)),
+    ]
+    for (status, code, expected) in failures {
+      serve { _ in (status, #"{"error":"\#(code)"}"#) }
+      await assertThrows(expected) {
+        try await env.client.sendTestBarkPush()
+      }
+    }
+    XCTAssertTrue(env.client.isDeviceRegistered())
+  }
+
+  // MARK: - Unregistering & Removed Devices
+
+  func testUnregisterDeviceClearsIdentityAndAccountPush() async throws {
+    for (status, reply) in [(200, #"{"ok":true}"#), (401, #"{"error":"unknown_device"}"#)] {
+      let env = try await makeEnvironment()
+      let oldKey = try env.signer.publicKeyJWK()
+      serve { _ in (status, reply) }
+
+      try await env.client.unregisterDevice()
+
+      XCTAssertEqual(requests.last?.route, "DELETE /v1/devices/me")
+      XCTAssertEqual(requests.last?.isSigned, true)
+      XCTAssertNil(try env.signer.loadDeviceId(), "status \(status)")
+      XCTAssertNotEqual(try env.signer.publicKeyJWK(), oldKey, "status \(status)")
+      let state = try await pushState(env)
+      XCTAssertEqual(state, .disabled, "status \(status)")
+    }
+  }
+
+  func testUnregisterDeviceKeepsIdentityOnOtherErrors() async throws {
+    let failures: [(Int, String)] = [(401, "invalid_signature"), (503, "service_unavailable")]
+    for (status, code) in failures {
+      let env = try await makeEnvironment()
+      serve { _ in (status, #"{"error":"\#(code)"}"#) }
+
+      await assertThrows(.httpError(status)) {
+        try await env.client.unregisterDevice()
+      }
+
+      XCTAssertEqual(try env.signer.loadDeviceId(), "dev-1")
+      let state = try await pushState(env)
+      XCTAssertEqual(state, .active)
+      XCTAssertEqual(env.removals.withLock { $0 }, 0)
+    }
+  }
+
+  func testUnregisterDeviceKeepsAnIdentityEnrolledWhileInFlight() async throws {
+    let env = try await makeEnvironment()
+    let signer = env.signer
+    let key = try signer.publicKeyJWK()
+    serve { _ in
+      try? signer.saveDeviceId("dev-2")
+      return (200, #"{"ok":true}"#)
+    }
+
+    try await env.client.unregisterDevice()
+
+    XCTAssertEqual(try signer.loadDeviceId(), "dev-2")
+    XCTAssertEqual(try signer.publicKeyJWK(), key)
+    let state = try await pushState(env)
+    XCTAssertEqual(state, .active)
+  }
+
+  func testUnknownDeviceCleansUpOnceWhicheverRequestSeesIt() async throws {
+    let operations: [(String, @Sendable (RelayClient, Account) async throws -> Void)] = [
+      (
+        "save",
+        { client, _ in
+          try await client.saveBarkConfig(addressKey: "a", e2eeKey: "k", deliveryMode: .passive)
+        }
+      ),
+      ("test", { client, _ in try await client.sendTestBarkPush() }),
+      (
+        "enable",
+        { client, account in
+          try await client.enablePushBadges(
+            account: account,
+            metadataAuthCode: "c",
+            codeVerifier: "v",
+            redirectURI: "r"
+          )
+        }
+      ),
+      ("status", { client, _ in try await client.fetchAccountStatuses() }),
+    ]
+
+    for (name, operation) in operations {
+      let env = try await makeEnvironment()
+      serve { _ in (401, #"{"error":"unknown_device"}"#) }
+
+      await assertThrows(.deviceNotRecognized) {
+        try await operation(env.client, env.account)
+      }
+
+      XCTAssertEqual(env.removals.withLock { $0 }, 1, name)
+      XCTAssertNil(try env.signer.loadDeviceId(), name)
+      let state = try await pushState(env)
+      XCTAssertEqual(state, .disabled, name)
+    }
+  }
+
+  func testConcurrentUnknownDeviceRepliesCleanUpOnce() async throws {
+    let env = try await makeEnvironment()
+    serve { _ in (401, #"{"error":"unknown_device"}"#) }
+    let client = env.client
+
+    async let first: Void = client.sendTestBarkPush()
+    async let second: Bool? = client.fetchAccountStatuses()
+    _ = try? await first
+    _ = try? await second
+
+    XCTAssertEqual(env.removals.withLock { $0 }, 1)
+  }
+
+  func testLateUnknownDeviceReplyAfterReenrollmentKeepsNewIdentity() async throws {
+    let env = try await makeEnvironment()
+    let signer = env.signer
+    serve { _ in
+      // The device enrolls again while the old identity's request is still in flight.
+      try? signer.saveDeviceId("dev-2")
+      return (401, #"{"error":"unknown_device"}"#)
+    }
+
+    await assertThrows(.deviceNotRecognized) {
+      try await env.client.sendTestBarkPush()
+    }
+
+    XCTAssertEqual(try env.signer.loadDeviceId(), "dev-2")
+    XCTAssertEqual(env.removals.withLock { $0 }, 0)
+    let state = try await pushState(env)
+    XCTAssertEqual(state, .active)
+  }
+
+  func testDisablePushBadgesSucceedsOnRemovedDevice() async throws {
+    let env = try await makeEnvironment()
+    serve { _ in (401, #"{"error":"unknown_device"}"#) }
+
+    try await env.client.disablePushBadges(accountId: env.account.id)
+
+    let state = try await pushState(env)
+    XCTAssertEqual(state, .disabled)
+    XCTAssertEqual(env.removals.withLock { $0 }, 1)
+  }
+
+  func testDefaultDeviceRemovedHandlerTurnsPushOffWithNotice() async throws {
+    let original = AppSettings.load()
+    defer { original.save() }
+    AppSettings(pushBadgesEnabled: true).save()
+
+    let database = try MailDatabase.openInMemoryQueue()
+    let signer = DeviceSigner(
+      keyBacking: InMemoryDeviceKeyBacking(),
+      keychainBacking: InMemoryKeychainBacking()
+    )
+    try signer.saveDeviceId("dev-1")
     let client = RelayClient(
       baseURL: URL(string: "https://relay.example.com")!,
       deviceSigner: signer,
-      database: db,
-      syncEngine: syncEngine,
-      urlSession: makeSession(),
-      settingsProvider: { AppSettings(pushBadgesEnabled: true) },
-      hintDeduplicationWindow: 5.0,
-      now: { clock.now }
+      database: database,
+      urlSession: makeSession()
     )
+    serve { _ in (401, #"{"error":"unknown_device"}"#) }
 
-    RelayMockURLProtocol.requestHandler = { req, body in
-      let path = req.url?.path ?? ""
-      if path == "/v1/accounts", req.httpMethod == "POST" {
-        let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
-        XCTAssertEqual(obj?["accountId"] as? String, account.id.uuidString)
-        XCTAssertEqual(obj?["provider"] as? String, "gmail")
-        XCTAssertEqual(obj?["expectedProviderSubject"] as? String, "google-sub-42")
-        XCTAssertEqual(obj?["authCode"] as? String, "test-auth-code")
-        XCTAssertEqual(obj?["codeVerifier"] as? String, "test-verifier")
-        XCTAssertEqual(
-          obj?["redirectUri"] as? String,
-          "https://relay.example.com/oauth/google/worker"
-        )
-
-        let resp = HTTPURLResponse(
-          url: req.url!,
-          statusCode: 200,
-          httpVersion: nil,
-          headerFields: nil
-        )!
-        let json = """
-          {"accountId":"\(account.id.uuidString)","providerSubject":"google-sub-42","normalizedEmail":"user@example.com"}
-          """
-        return (resp, Data(json.utf8))
-      }
-
-      if path == "/v1/accounts/status", req.httpMethod == "GET" {
-        let resp = HTTPURLResponse(
-          url: req.url!,
-          statusCode: 200,
-          httpVersion: nil,
-          headerFields: nil
-        )!
-        let json = """
-          {"accounts":[{"accountId":"\(account.id.uuidString)","status":"reauth_required"}]}
-          """
-        return (resp, Data(json.utf8))
-      }
-
-      if path == "/v1/accounts/\(account.id.uuidString)", req.httpMethod == "DELETE" {
-        let resp = HTTPURLResponse(
-          url: req.url!,
-          statusCode: 200,
-          httpVersion: nil,
-          headerFields: nil
-        )!
-        return (resp, Data(#"{"ok":true}"#.utf8))
-      }
-
-      let resp = HTTPURLResponse(
-        url: req.url!,
-        statusCode: 404,
-        httpVersion: nil,
-        headerFields: nil
-      )!
-      return (resp, Data())
+    await assertThrows(.deviceNotRecognized) {
+      try await client.sendTestBarkPush()
     }
 
-    try await client.enablePushBadges(
+    XCTAssertFalse(AppSettings.load().pushBadgesEnabled)
+    XCTAssertEqual(AppSettings.load().pushNotice, .deviceRemoved)
+  }
+
+  // MARK: - Account Endpoints
+
+  func testAccountEndpointsAndStatusReconciliation() async throws {
+    let env = try await makeEnvironment()
+    let account = env.account
+    try await env.database.updatePushAuthState(accountId: account.id, pushAuthState: .disabled)
+
+    serve { request in
+      switch request.route {
+      case "POST /v1/accounts":
+        (
+          200,
+          #"{"accountId":"\#(account.id.uuidString)","providerSubject":"google-sub-42","normalizedEmail":"user@example.com"}"#
+        )
+      case "GET /v1/accounts/status":
+        (
+          200,
+          #"{"accounts":[{"accountId":"\#(account.id.uuidString)","status":"reauth_required"}],"barkConfigured":true}"#
+        )
+      case "DELETE /v1/accounts/\(account.id.uuidString)":
+        (200, #"{"ok":true}"#)
+      default:
+        (404, "{}")
+      }
+    }
+
+    try await env.client.enablePushBadges(
       account: account,
       metadataAuthCode: "test-auth-code",
       codeVerifier: "test-verifier",
       redirectURI: "https://relay.example.com/oauth/google/worker"
     )
-    var updated = try await db.writer.read { db in
-      try MailDatabase.fetchAccount(id: account.id, in: db)
-    }
-    XCTAssertEqual(updated?.pushAuthState, .active)
-
-    try await client.fetchAccountStatuses()
-    updated = try await db.writer.read { db in
-      try MailDatabase.fetchAccount(id: account.id, in: db)
-    }
-    XCTAssertEqual(updated?.pushAuthState, .needsReauth)
-    XCTAssertEqual(updated?.authState, .active)
-
-    // Foreground push hint with matching accountHash triggers single deduplicated sync.
-    let expectedHash = Account.computeAccountHash(
-      provider: .gmail,
-      providerSubject: "google-sub-42"
+    var state = try await pushState(env)
+    XCTAssertEqual(state, .active)
+    let enable = try XCTUnwrap(requests.first)
+    XCTAssertEqual(
+      enable.json as? [String: String],
+      [
+        "accountId": account.id.uuidString,
+        "provider": "gmail",
+        "expectedProviderSubject": "google-sub-42",
+        "authCode": "test-auth-code",
+        "codeVerifier": "test-verifier",
+        "redirectUri": "https://relay.example.com/oauth/google/worker",
+      ]
     )
-    await client.handleForegroundPushHint(accountHash: expectedHash)
-    await client.handleForegroundPushHint(accountHash: expectedHash)
 
-    let cursor = try await db.writer.read { db in
-      try MailDatabase.fetchCursor(accountId: account.id, scope: "gmail_history", in: db)
-    }
-    XCTAssertEqual(cursor?.cursor, "h-push")
+    let configured = try await env.client.fetchAccountStatuses()
+    XCTAssertEqual(configured, true)
+    state = try await pushState(env)
+    XCTAssertEqual(state, .needsReauth)
+    let authState = try await env.database.fetchAccounts().first?.authState
+    XCTAssertEqual(authState, .active)
 
-    try await client.disablePushBadges(accountId: account.id)
-    updated = try await db.writer.read { db in
-      try MailDatabase.fetchAccount(id: account.id, in: db)
-    }
-    XCTAssertEqual(updated?.pushAuthState, .disabled)
+    try await env.client.disablePushBadges(accountId: account.id)
+    state = try await pushState(env)
+    XCTAssertEqual(state, .disabled)
 
-    // Re-mark locally active and simulate Worker 14-day teardown returning {"accounts":[]}.
-    try await db.updatePushAuthState(accountId: account.id, pushAuthState: .active)
-    RelayMockURLProtocol.requestHandler = { req, _ in
-      let resp = HTTPURLResponse(
-        url: req.url!,
-        statusCode: 200,
-        httpVersion: nil,
-        headerFields: ["Content-Type": "application/json"]
-      )!
-      return (resp, Data(#"{"accounts":[]}"#.utf8))
+    // A locally active account the relay no longer lists needs to consent again.
+    try await env.database.updatePushAuthState(accountId: account.id, pushAuthState: .active)
+    serve { _ in (200, #"{"accounts":[],"barkConfigured":false}"#) }
+    let afterTeardown = try await env.client.fetchAccountStatuses()
+    XCTAssertEqual(afterTeardown, false)
+    state = try await pushState(env)
+    XCTAssertEqual(state, .needsReauth)
+  }
+
+  func testAccountsDeletedOnThisPhoneAreRemovedFromTheRelay() async throws {
+    let env = try await makeEnvironment()
+    let known = env.account.id.uuidString
+    let deleted = UUID().uuidString
+    serve { request in
+      guard request.route == "GET /v1/accounts/status" else { return (200, #"{"ok":true}"#) }
+      return (
+        200,
+        #"{"accounts":[{"accountId":"\#(known)","status":"active"},{"accountId":"\#(deleted)","status":"active"}],"barkConfigured":true}"#
+      )
     }
-    try await client.fetchAccountStatuses()
-    updated = try await db.writer.read { db in
-      try MailDatabase.fetchAccount(id: account.id, in: db)
+
+    _ = try await env.client.fetchAccountStatuses()
+    await env.client.removeUnknownAccounts()
+
+    let check = ["GET /v1/accounts/status", "DELETE /v1/accounts/\(deleted)"]
+    XCTAssertEqual(requests.map(\.route), check + check)
+    let state = try await pushState(env)
+    XCTAssertEqual(state, .active)
+  }
+
+  func testFailedRemovalOfADeletedAccountDoesNotFailTheStatusCheck() async throws {
+    let env = try await makeEnvironment()
+    let deleted = UUID().uuidString
+    serve { request in
+      request.route == "GET /v1/accounts/status"
+        ? (
+          200,
+          #"{"accounts":[{"accountId":"\#(deleted)","status":"active"}],"barkConfigured":true}"#
+        ) : (503, "{}")
     }
-    XCTAssertEqual(updated?.pushAuthState, .needsReauth)
-    XCTAssertEqual(updated?.authState, .active)
+
+    let configured = try await env.client.fetchAccountStatuses()
+
+    XCTAssertEqual(configured, true)
+    XCTAssertEqual(requests.last?.route, "DELETE /v1/accounts/\(deleted)")
+  }
+
+  func testFetchAccountStatusesSkipsWhenPushIsOffOrUnregistered() async throws {
+    serve { _ in (500, "{}") }
+    let pushOff = try await makeEnvironment(pushEnabled: false)
+    let unregistered = try await makeEnvironment(deviceId: nil)
+
+    let offResult = try await pushOff.client.fetchAccountStatuses()
+    let unregisteredResult = try await unregistered.client.fetchAccountStatuses()
+
+    XCTAssertNil(offResult)
+    XCTAssertNil(unregisteredResult)
+    XCTAssertTrue(requests.isEmpty)
+  }
+
+  // MARK: - Push Toggle Order
+
+  private static let toggleAccounts = ["a", "b"].map { name in
+    Account(
+      provider: .gmail,
+      providerSubject: name,
+      email: "\(name)@example.com",
+      displayName: name
+    )
+  }
+
+  /// A toggle that records each step, failing those named in `failing` with the given status.
+  private func makeToggle(
+    log: OSAllocatedUnfairLock<[String]>,
+    failing: [String: Int] = [:]
+  ) -> PushBadgeToggle {
+    let step: @Sendable (String) throws -> Void = { name in
+      log.withLock { $0.append(name) }
+      if let status = failing[name] { throw RelayClientError.httpError(status) }
+    }
+    return PushBadgeToggle(
+      sendBarkConfig: { try step("send config") },
+      clearBarkConfig: { try step("clear config") },
+      enroll: { try step("enroll \($0.providerSubject)") },
+      disenroll: { try step("remove \($0.providerSubject)") },
+      setEnabled: { enabled in log.withLock { $0.append("enabled \(enabled)") } }
+    )
+  }
+
+  func testTogglingPushOffThenOnSendsTheConfigBeforeAnyAccount() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log)
+
+    try await toggle.disable(accounts: Self.toggleAccounts)
+    try await toggle.enable(accounts: Self.toggleAccounts)
+
+    XCTAssertEqual(
+      log.withLock { $0 },
+      [
+        "clear config", "remove a", "remove b", "enabled false",
+        "send config", "enroll a", "enroll b", "enabled true",
+      ]
+    )
+  }
+
+  func testTurningPushOffClearsTheConfigBeforeRemovingAccounts() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    // Clearing is best effort: the accounts are still removed when it fails.
+    try await makeToggle(log: log, failing: ["clear config": 500])
+      .disable(accounts: Self.toggleAccounts)
+
+    XCTAssertEqual(
+      log.withLock { $0 },
+      ["clear config", "remove a", "remove b", "enabled false"]
+    )
+  }
+
+  func testTurningPushOffFinishesAfterClearingAndRethrowsTheFirstError() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log, failing: ["remove a": 502, "remove b": 503])
+
+    await assertThrows(.httpError(502)) {
+      try await toggle.disable(accounts: Self.toggleAccounts)
+    }
+
+    XCTAssertEqual(
+      log.withLock { $0 },
+      ["clear config", "remove a", "remove b", "enabled false"]
+    )
+  }
+
+  func testTurningPushOffStaysOnWhenClearingAndRemovingBothFail() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log, failing: ["clear config": 500, "remove a": 502])
+
+    await assertThrows(.httpError(502)) {
+      try await toggle.disable(accounts: Self.toggleAccounts)
+    }
+
+    XCTAssertEqual(log.withLock { $0 }, ["clear config", "remove a"])
+  }
+
+  func testFailedEnrollmentRollsBackAndRethrows() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log, failing: ["enroll b": 500])
+
+    await assertThrows(.httpError(500)) {
+      try await toggle.enable(accounts: Self.toggleAccounts)
+    }
+
+    XCTAssertEqual(
+      log.withLock { $0 },
+      [
+        "send config", "enroll a", "enroll b",
+        "clear config", "remove a", "remove b", "enabled false",
+      ]
+    )
+  }
+
+  func testFailedConfigSendEnrollsNothing() async throws {
+    let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let toggle = makeToggle(log: log, failing: ["send config": 500])
+
+    await assertThrows(.httpError(500)) {
+      try await toggle.enable(accounts: Self.toggleAccounts)
+    }
+
+    XCTAssertEqual(log.withLock { $0 }, ["send config", "clear config", "enabled false"])
+  }
+
+  // MARK: - Error Text
+
+  func testEveryErrorHasItsOwnReadableDescription() {
+    let errors: [any Error] = [
+      RelayClientError.invalidResponse,
+      RelayClientError.httpError(500),
+      RelayClientError.subjectMismatch,
+      RelayClientError.registrationConflict,
+      RelayClientError.enrollmentSecretRequired,
+      RelayClientError.barkNotConfigured,
+      RelayClientError.barkNotConnected,
+      RelayClientError.barkNeedsReconnect,
+      RelayClientError.deviceNotRecognized,
+      RelayClientError.enrollmentRejected,
+      RelayClientError.enrollmentClosed,
+      RelayClientError.deviceLimitReached,
+      RelayClientError.rateLimited,
+      RelayClientError.pushKeyRejected,
+      RelayClientError.barkConfigRejected,
+      DeviceSignerError.keyGenerationFailed(-1),
+      DeviceSignerError.keyExtractionFailed,
+      DeviceSignerError.signingFailed,
+      DeviceSignerError.deviceNotRegistered,
+      DeviceSignerError.randomGenerationFailed,
+      DeviceSignerError.invalidEnrollSecret,
+    ]
+    var descriptions: Set<String> = []
+    for error in errors {
+      let description = error.localizedDescription
+      XCTAssertFalse(description.contains("MailSync"), "\(error): \(description)")
+      XCTAssertTrue(description.hasSuffix("."), "\(error): \(description)")
+      descriptions.insert(description)
+    }
+    XCTAssertEqual(descriptions.count, errors.count)
+    XCTAssertEqual(
+      RelayClientError.pushKeyRejected.localizedDescription,
+      "Apple rejected the relay's push key. Update the key by following the setup guide."
+    )
+    XCTAssertEqual(
+      RelayClientError.barkConfigRejected.localizedDescription,
+      "The relay rejected the Bark settings. Check the encryption key, tap Save Bark Settings, then try again."
+    )
   }
 }

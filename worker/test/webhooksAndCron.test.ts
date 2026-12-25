@@ -6,7 +6,7 @@ import {
 } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ApnsPushParams } from "../src/apns/client";
+import type { BarkPushParams } from "../src/bark/client";
 import {
   base64Encode,
   base64UrlEncode,
@@ -66,9 +66,9 @@ async function createSignedDeviceContext(deviceId: string): Promise<{
   });
 
   await typedEnv.DB.prepare(
-    "INSERT INTO device_public_keys (device_id, public_key_jwk, attest_key_id, created_at) VALUES (?, ?, ?, ?)",
+    "INSERT INTO device_public_keys (device_id, public_key_jwk, created_at, last_seen_at) VALUES (?, ?, ?, ?)",
   )
-    .bind(deviceId, canonicalJwk, `attest-${deviceId}`, Math.floor(Date.now() / 1000))
+    .bind(deviceId, canonicalJwk, Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000))
     .run();
 
   return {
@@ -98,6 +98,18 @@ async function createSignedDeviceContext(deviceId: string): Promise<{
       });
     },
   };
+}
+
+// Banner mode schedules no clearing push, so alarm times stay those of the accounts.
+async function configureBark(
+  instance: UserRelayDO,
+  deviceId: string,
+  nowSec?: number,
+): Promise<void> {
+  const keyLookup = `lookup-${deviceId}`;
+  const config = { e2eeKey: "k".repeat(32), deliveryMode: "active" } as const;
+  await instance.setBarkConfig(config, deviceId, keyLookup, nowSec);
+  await instance.setBarkToken("a".repeat(64), deviceId, keyLookup, nowSec);
 }
 
 function makeUnsignedJwt(payload: Record<string, unknown>): string {
@@ -730,14 +742,15 @@ describe("gmail provider, Pub/Sub OIDC & multi-device isolation", () => {
     expect(inboxTokens).toContain("Bearer at-A-refreshed");
     expect(inboxTokens).toContain("Bearer at-B-refreshed");
 
-    // Delete Device A: MUST NOT call users.stop while Device B is active, MUST revoke rt-A
+    // Delete Device A while Device B shares the mailbox: MUST NOT call users.stop or revoke,
+    // because Google may end the whole grant along with one refresh token
     const delA = await worker.fetch(
       await devA.signRequest("DELETE", "/v1/accounts/acc-a"),
       typedEnv,
     );
     expect(delA.status).toBe(200);
     expect(stopCalls).toHaveLength(0);
-    expect(revokeTokens.some((b) => b.includes("token=rt-A"))).toBe(true);
+    expect(revokeTokens).toHaveLength(0);
 
     // Delete Device B (last device): MUST call users.stop AND revoke rt-B
     const delB = await worker.fetch(
@@ -1166,6 +1179,7 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     expect(statusRes.status).toBe(200);
     expect(await statusRes.json()).toEqual({
       accounts: [{ accountId: "acc-graph", status: "reauth_required" }],
+      barkConfigured: false,
     });
 
     // Test 14-day uninstall teardown with a fresh active account + Cron pruning
@@ -1188,11 +1202,12 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
 
     await runInDurableObject(stubUn, async (instance: UserRelayDO) => {
       instance.setDeviceIdForTest(devUninstall.deviceId);
-      instance.setApnsClientForTest({
-        sendBadgePush(_params: ApnsPushParams) {
-          return Promise.resolve({ status: "invalid_token", reason: "Unregistered" });
+      instance.setPushClientForTest({
+        sendBadgePush() {
+          return Promise.resolve({ status: "ok" });
         },
       });
+      await configureBark(instance, devUninstall.deviceId);
       instance.seedAccountForTest({
         accountId: "acc-un",
         provider: "graph",
@@ -1204,7 +1219,7 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
         subscriptionId: "sub-un-99",
         status: "active",
       });
-      await instance.setApnsToken("a".repeat(64), clearedAt, devUninstall.deviceId);
+      await instance.clearBarkConfig(devUninstall.deviceId, clearedAt);
       await instance.syncRoutesToD1();
     });
 
@@ -1244,7 +1259,7 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     );
   });
 
-  it("persists canonical deviceId when registerAccount runs before setApnsToken and decrypts AES-GCM refresh token", async () => {
+  it("persists canonical deviceId when registerAccount runs before the Bark config and decrypts AES-GCM refresh token", async () => {
     const dev = await createSignedDeviceContext(`devFirstReg-${crypto.randomUUID()}`);
     const nowSec = Math.floor(Date.now() / 1000);
     const validVerifier = "d".repeat(43);
@@ -1301,7 +1316,7 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
       return Promise.resolve(new Response("unexpected", { status: 500 }));
     });
 
-    // 1. Register account BEFORE setApnsToken
+    // 1. Register account BEFORE saving the Bark config
     const regRes = await worker.fetch(
       await dev.signRequest(
         "POST",
@@ -1319,16 +1334,16 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     );
     expect(regRes.status).toBe(200);
 
-    // 2. Now set APNs token
-    const apnsRes = await worker.fetch(
+    // 2. Now save the Bark config
+    const barkRes = await worker.fetch(
       await dev.signRequest(
         "PUT",
-        "/v1/devices/me/apns-token",
-        JSON.stringify({ apns_token: "a".repeat(64) }),
+        "/v1/devices/me/bark",
+        JSON.stringify({ address_key: "a".repeat(43), e2ee_key: "k".repeat(32) }),
       ),
       typedEnv,
     );
-    expect(apnsRes.status).toBe(200);
+    expect(barkRes.status).toBe(200);
 
     // 3. Verify canonical device_id persisted and AES-GCM decrypt succeeds during refresh
     const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
@@ -1794,14 +1809,15 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     const stubA = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(devA.deviceId));
     const stubB = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(devB.deviceId));
 
-    // Seed devB FIRST (active APNs token -> already active in D1 before devA expires)
+    // Seed devB FIRST (configured -> already active in D1 before devA expires)
     await runInDurableObject(stubB, async (instance: UserRelayDO) => {
       instance.setDeviceIdForTest(devB.deviceId);
-      instance.setApnsClientForTest({
+      instance.setPushClientForTest({
         sendBadgePush() {
           return Promise.resolve({ status: "ok" });
         },
       });
+      await configureBark(instance, devB.deviceId);
       instance.seedAccountForTest({
         accountId: "acc-gm-b",
         provider: "gmail",
@@ -1812,18 +1828,12 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
         unreadCount: 1,
         status: "active",
       });
-      await instance.setApnsToken("b".repeat(64), nowSec, devB.deviceId);
       await instance.syncRoutesToD1();
     });
 
-    // Seed devA (expired APNs token -> due for uninstall teardown while devB is active)
+    // Seed devA (long unconfigured -> due for uninstall teardown while devB is active)
     await runInDurableObject(stubA, async (instance: UserRelayDO) => {
       instance.setDeviceIdForTest(devA.deviceId);
-      instance.setApnsClientForTest({
-        sendBadgePush() {
-          return Promise.resolve({ status: "invalid_token", reason: "Unregistered" });
-        },
-      });
       instance.seedAccountForTest({
         accountId: "acc-gm-a",
         provider: "gmail",
@@ -1834,11 +1844,11 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
         unreadCount: 1,
         status: "active",
       });
-      await instance.setApnsToken("a".repeat(64), clearedAt, devA.deviceId);
+      await instance.clearBarkConfig(devA.deviceId, clearedAt);
       await instance.syncRoutesToD1();
     });
 
-    // Run Cron: devA tears down, rt-un-a revoked, users.stop NOT called
+    // Run Cron: devA tears down, users.stop NOT called and rt-un-a NOT revoked
     const ctx1 = createExecutionContext();
     await worker.scheduled(
       createScheduledController({ scheduledTime: Date.now(), cron: "0 3 * * *" }),
@@ -1847,16 +1857,14 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     );
     await waitOnExecutionContext(ctx1);
     expect(stopCalls).toHaveLength(0);
-    expect(revokedTokens.some((b) => b.includes("token=rt-un-a"))).toBe(true);
+    expect(revokedTokens).toHaveLength(0);
+    await runInDurableObject(stubA, (instance: UserRelayDO) => {
+      expect(instance.listAccountStatuses()).toHaveLength(0);
+    });
 
-    // Now expire devB's APNs token and run Cron again -> users.stop IS called!
+    // Now expire devB's setup and run Cron again -> users.stop IS called!
     await runInDurableObject(stubB, async (instance: UserRelayDO) => {
-      instance.setApnsClientForTest({
-        sendBadgePush() {
-          return Promise.resolve({ status: "invalid_token", reason: "Unregistered" });
-        },
-      });
-      await instance.pushBadgeIfNeeded({ reason: "force", nowSec: clearedAt });
+      await instance.clearBarkConfig(devB.deviceId, clearedAt);
     });
 
     const ctx2 = createExecutionContext();
@@ -1938,12 +1946,12 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
     await runInDurableObject(stub, async (instance: UserRelayDO) => {
       instance.setDeviceIdForTest(dev.deviceId);
-      instance.setApnsClientForTest({
+      instance.setPushClientForTest({
         sendBadgePush() {
           return Promise.resolve({ status: "ok" });
         },
       });
-      await instance.setApnsToken("a".repeat(64), nowSec, dev.deviceId);
+      await configureBark(instance, dev.deviceId, nowSec);
       instance.seedAccountForTest({
         accountId: "acc-graph-renew",
         provider: "graph",
@@ -2029,13 +2037,13 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
     await runInDurableObject(stub, async (instance: UserRelayDO, state: DurableObjectState) => {
       instance.setDeviceIdForTest(dev.deviceId);
-      instance.setApnsClientForTest({
-        sendBadgePush(params: ApnsPushParams) {
+      instance.setPushClientForTest({
+        sendBadgePush(params: BarkPushParams) {
           pushedBadges.push(params.badge);
           return Promise.resolve({ status: "ok" });
         },
       });
-      await instance.setApnsToken("a".repeat(64), nowSec, dev.deviceId);
+      await configureBark(instance, dev.deviceId, nowSec);
       instance.seedAccountForTest({
         accountId: "acc-life",
         provider: "graph",

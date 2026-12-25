@@ -21,13 +21,13 @@ private final class AppRuntime: ObservableObject {
   private(set) var providers: [MailProviderKind: any MailProvider] = [:]
   private(set) var outboxProcessor: OutboxProcessor?
   private(set) var syncEngine: SyncEngine?
-  private(set) var deviceSigner: DeviceSigner?
   private(set) var relayClient: RelayClient?
+  private var relayBaseURL: URL?
 
   @Published private(set) var isProtectedDataReady = false
   @Published private(set) var startupError: String?
   private var isSceneActive = false
-  private weak var appDelegate: AppDelegate?
+  private var didStartSetup = false
   private var protectedDataObserver: NSObjectProtocol?
   private var willTerminateObserver: NSObjectProtocol?
   private var badgeObservationCancellable: AnyDatabaseCancellable?
@@ -60,30 +60,11 @@ private final class AppRuntime: ObservableObject {
           return
         }
         completeProtectedDataSetup()
-        startBadgeObservation()
         return
       }
     #endif
 
-    let keychainStore = KeychainStore()
-    self.keychainStore = keychainStore
-
-    guard
-      let appSupport = FileManager.default.urls(
-        for: .applicationSupportDirectory,
-        in: .userDomainMask
-      ).first
-    else {
-      self.startupError = "Application Support directory unavailable."
-      return
-    }
-    let dbDir = appSupport.appendingPathComponent("RookDatabase", isDirectory: true)
-    do {
-      self.database = try MailDatabase.openProductionPool(at: dbDir)
-    } catch {
-      self.startupError = error.localizedDescription
-      return
-    }
+    self.keychainStore = KeychainStore()
 
     if UIApplication.shared.isProtectedDataAvailable {
       completeProtectedDataSetup()
@@ -103,19 +84,12 @@ private final class AppRuntime: ObservableObject {
         }
       }
     }
-
-    startBadgeObservation()
   }
 
-  func attach(appDelegate: AppDelegate) {
-    self.appDelegate = appDelegate
-    if let relayClient {
-      appDelegate.relayClient = relayClient
-    }
-  }
-
+  /// Opens the database and builds the services. Nothing here runs before protected data is
+  /// available, because a launch while the iPhone is locked cannot read the database or Keychain.
   private func completeProtectedDataSetup() {
-    guard !isProtectedDataReady, let database else { return }
+    guard !isProtectedDataReady, !didStartSetup else { return }
     #if DEBUG
       let isUITesting = UITestHarness.isActive
     #else
@@ -124,19 +98,29 @@ private final class AppRuntime: ObservableObject {
 
     if !isUITesting {
       guard UIApplication.shared.isProtectedDataAvailable else { return }
+    }
+    didStartSetup = true
+    startupError = nil
+
+    if !isUITesting {
       _ = try? keychainStore.cleanupOrphansIfReinstalled(
         keyApplicationTags: [DeviceSigner.keyApplicationTag],
         isProtectedDataAvailable: true
       )
     }
 
+    let database: MailDatabase
     let bodyDiskStore: BodyDiskStore
     do {
+      database = try self.database ?? Self.openDatabase()
       bodyDiskStore = try BodyDiskStore(rootURL: customBodiesDir)
     } catch {
       self.startupError = error.localizedDescription
+      didStartSetup = false
       return
     }
+    self.database = database
+
     let oauthConfig = try? OAuthConfig.fromMainBundle()
     let clientConfig = OAuthClientConfiguration(
       googleIOSClientID: oauthConfig?.googleIOSClientID ?? "",
@@ -144,7 +128,8 @@ private final class AppRuntime: ObservableObject {
       googleWorkerClientID: oauthConfig?.googleWorkerClientID ?? "",
       microsoftIOSClientID: oauthConfig?.microsoftIOSClientID ?? "",
       microsoftWorkerClientID: oauthConfig?.microsoftWorkerClientID ?? "",
-      workerHost: oauthConfig?.workerHost ?? "dev-relay.example.com"
+      workerHost: oauthConfig?.workerHost ?? "dev-relay.example.com",
+      oauthCallbackScheme: oauthConfig?.oauthCallbackScheme ?? OAuthConfig.oauthCallbackScheme
     )
 
     let session: URLSession
@@ -189,13 +174,23 @@ private final class AppRuntime: ObservableObject {
       outboxProcessor: outboxProcessor,
       tokenManager: tokenManager
     )
-    let deviceSigner = DeviceSigner()
+    #if DEBUG
+      // UI tests must neither read nor leave device identities in the simulator Keychain.
+      let deviceSigner =
+        isUITesting
+        ? DeviceSigner(
+          keyBacking: InMemoryDeviceKeyBacking(),
+          keychainBacking: UITestKeychainBacking()
+        )
+        : DeviceSigner()
+    #else
+      let deviceSigner = DeviceSigner()
+    #endif
     let relayURL = oauthConfig?.workerBaseURL ?? URL(string: "https://dev-relay.example.com")!
     let relayClient = RelayClient(
       baseURL: relayURL,
       deviceSigner: deviceSigner,
       database: database,
-      syncEngine: syncEngine,
       urlSession: session
     )
 
@@ -205,10 +200,8 @@ private final class AppRuntime: ObservableObject {
     self.providers = providers
     self.outboxProcessor = outboxProcessor
     self.syncEngine = syncEngine
-    self.deviceSigner = deviceSigner
     self.relayClient = relayClient
-
-    appDelegate?.relayClient = relayClient
+    self.relayBaseURL = relayURL
 
     #if DEBUG
       if isUITesting {
@@ -220,6 +213,9 @@ private final class AppRuntime: ObservableObject {
           )
           await syncEngine.start()
           self.isProtectedDataReady = true
+          if self.isSceneActive {
+            self.startForegroundSyncLoop()
+          }
         }
         return
       }
@@ -233,6 +229,41 @@ private final class AppRuntime: ObservableObject {
 
     if isSceneActive {
       startForegroundSyncLoop()
+    }
+  }
+
+  private static func openDatabase() throws -> MailDatabase {
+    guard
+      let appSupport = FileManager.default.urls(
+        for: .applicationSupportDirectory,
+        in: .userDomainMask
+      ).first
+    else {
+      throw CocoaError(
+        .fileNoSuchFile,
+        userInfo: [NSLocalizedDescriptionKey: "Application Support directory unavailable."]
+      )
+    }
+    return try MailDatabase.openProductionPool(
+      at: appSupport.appendingPathComponent("RookDatabase", isDirectory: true)
+    )
+  }
+
+  // MARK: - Deep Links
+
+  /// Handles `rook://inbox` only. OAuth callbacks and every other URL are ignored, and URLs are
+  /// never logged.
+  func handleOpenURL(_ url: URL) {
+    guard url.scheme?.lowercased() == "rook",
+      url.host?.lowercased() == "inbox",
+      url.path.isEmpty || url.path == "/",
+      isProtectedDataReady,
+      let syncEngine
+    else {
+      return
+    }
+    Task {
+      await syncEngine.syncAllAccounts()
     }
   }
 
@@ -390,6 +421,15 @@ private final class AppRuntime: ObservableObject {
     let syncEngine = self.syncEngine
     let relayClient = self.relayClient
     let bodyDiskStore = self.bodyDiskStore
+    let keychainStore = self.keychainStore
+    let relayBaseURL = self.relayBaseURL
+    let loadBarkSnapshot: @Sendable () -> BarkSettingsSnapshot = {
+      Self.barkSnapshot(
+        relayClient: relayClient,
+        keychainStore: keychainStore,
+        relayBaseURL: relayBaseURL
+      )
+    }
 
     return SettingsActions(
       onAddAccount: { providerKind in
@@ -415,45 +455,49 @@ private final class AppRuntime: ObservableObject {
       },
       onTogglePushBadges: { enable, accounts in
         guard let pkceAuthSession, let relayClient else { return }
+        let toggle = PushBadgeToggle(
+          sendBarkConfig: {
+            guard let credentials = keychainStore.loadBarkCredentials() else {
+              throw RelayClientError.barkNotConfigured
+            }
+            try await relayClient.saveBarkConfig(
+              addressKey: credentials.addressKey,
+              e2eeKey: credentials.e2eeKey,
+              deliveryMode: AppSettings.load().barkDeliveryMode
+            )
+            var settings = AppSettings.load()
+            settings.pushNotice = nil
+            settings.save()
+          },
+          clearBarkConfig: {
+            try await relayClient.clearBarkConfig()
+          },
+          enroll: { account in
+            try await Self.enrollPushBadges(
+              for: account,
+              pkceAuthSession: pkceAuthSession,
+              relayClient: relayClient
+            )
+          },
+          disenroll: { account in
+            try await relayClient.disablePushBadges(accountId: account.id)
+          },
+          setEnabled: { enabled in
+            var settings = AppSettings.load()
+            settings.pushBadgesEnabled = enabled
+            settings.save()
+          }
+        )
 
         if enable {
+          // Checked before any permission prompt or OAuth sheet appears.
+          guard keychainStore.loadBarkCredentials() != nil, relayClient.isDeviceRegistered() else {
+            throw RelayClientError.barkNotConfigured
+          }
           _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.badge])
-          await MainActor.run {
-            UIApplication.shared.registerForRemoteNotifications()
-          }
-          _ = try await relayClient.ensureDeviceRegistered()
-
-          var enrolledThisPass: [Account] = []
-          do {
-            for account in accounts {
-              try await Self.enrollPushBadges(
-                for: account,
-                pkceAuthSession: pkceAuthSession,
-                relayClient: relayClient
-              )
-              enrolledThisPass.append(account)
-            }
-            var settings = AppSettings.load()
-            settings.pushBadgesEnabled = true
-            settings.save()
-            try? await relayClient.flushPendingAPNsTokenIfNeeded()
-          } catch {
-            // Atomic rollback on partial cancel/failure so mixed-account badge overwrites never occur.
-            var settings = AppSettings.load()
-            settings.pushBadgesEnabled = false
-            settings.save()
-            for enrolled in enrolledThisPass {
-              try? await relayClient.disablePushBadges(accountId: enrolled.id)
-            }
-            throw error
-          }
+          try await toggle.enable(accounts: accounts)
         } else {
-          for account in accounts where account.pushAuthState != .disabled {
-            try await relayClient.disablePushBadges(accountId: account.id)
-          }
-          var settings = AppSettings.load()
-          settings.pushBadgesEnabled = false
-          settings.save()
+          try await toggle.disable(accounts: accounts.filter { $0.pushAuthState != .disabled })
         }
       },
       onFinishPushBadgeSetup: { account in
@@ -462,8 +506,74 @@ private final class AppRuntime: ObservableObject {
           pkceAuthSession: pkceAuthSession,
           relayClient: relayClient
         )
-        try? await relayClient?.flushPendingAPNsTokenIfNeeded()
+      },
+      onLoadBarkSnapshot: loadBarkSnapshot,
+      onGenerateBarkE2EEKey: {
+        try KeychainStore.generateBarkE2EEKey()
+      },
+      onSaveBarkPush: { enrollSecret, e2eeKey, deliveryMode in
+        guard let relayClient else { throw MailError.networkUnavailable }
+        let addressKey: String
+        if let saved = keychainStore.loadBarkCredentials() {
+          addressKey = saved.addressKey
+        } else {
+          addressKey = try KeychainStore.generateBarkAddressKey()
+        }
+        // Checked first, so a mistyped key never spends an enrollment.
+        let credentials = BarkCredentials(addressKey: addressKey, e2eeKey: e2eeKey)
+        try KeychainStore.validateBarkCredentials(credentials)
+        try await relayClient.ensureDeviceRegistered(enrollSecret: enrollSecret)
+        if !AppSettings.load().pushBadgesEnabled {
+          // Accounts left over from an incomplete switch-off would start pushing again.
+          for account in try await database.fetchAccounts()
+          where account.pushAuthState != .disabled {
+            try await relayClient.disablePushBadges(accountId: account.id)
+          }
+        }
+        try await relayClient.saveBarkConfig(
+          addressKey: credentials.addressKey,
+          e2eeKey: credentials.e2eeKey,
+          deliveryMode: deliveryMode
+        )
+        // Stored only once the relay has them, so what counts as saved matches the relay.
+        try keychainStore.saveBarkCredentials(credentials)
+        var settings = AppSettings.load()
+        settings.barkDeliveryMode = deliveryMode
+        settings.pushNotice = nil
+        settings.save()
+      },
+      onSendTestBarkPush: {
+        guard let relayClient else { throw MailError.networkUnavailable }
+        try await relayClient.sendTestBarkPush()
+      },
+      onUnregisterDevice: {
+        guard let relayClient else { throw MailError.networkUnavailable }
+        try await relayClient.unregisterDevice()
+        try keychainStore.deleteBarkCredentials()
+        var settings = AppSettings.load()
+        settings.pushBadgesEnabled = false
+        // The owner removed the device on purpose, so there is nothing to explain.
+        settings.pushNotice = nil
+        settings.save()
       }
+    )
+  }
+
+  private nonisolated static func barkSnapshot(
+    relayClient: RelayClient?,
+    keychainStore: KeychainStore,
+    relayBaseURL: URL?
+  ) -> BarkSettingsSnapshot {
+    let credentials = keychainStore.loadBarkCredentials()
+    let address = credentials.flatMap { saved in
+      relayBaseURL?.appendingPathComponent("bark").appendingPathComponent(saved.addressKey)
+    }
+    return BarkSettingsSnapshot(
+      isDeviceRegistered: relayClient?.isDeviceRegistered() ?? false,
+      hasSavedCredentials: credentials != nil,
+      barkAddress: address,
+      e2eeKey: credentials?.e2eeKey,
+      notice: AppSettings.load().pushNotice
     )
   }
 
@@ -522,6 +632,8 @@ private final class AppRuntime: ObservableObject {
   ) async throws {
     guard let pkceAuthSession, let relayClient else { return }
     _ = try await relayClient.ensureDeviceRegistered()
+    // The relay refuses a mailbox it still holds under a deleted account.
+    await relayClient.removeUnknownAccounts()
     let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
       provider: account.provider,
       loginHint: account.email
@@ -561,8 +673,12 @@ private final class AppRuntime: ObservableObject {
 
   // MARK: - Badge & Scene Lifecycle
 
+  /// Mirrors the local unread count onto the app icon while the app is on screen.
   private func startBadgeObservation() {
-    guard let database else { return }
+    guard isSceneActive, isProtectedDataReady, badgeObservationCancellable == nil, let database
+    else {
+      return
+    }
     let observation = ValueObservation.tracking { db -> Int in
       try Int.fetchOne(
         db,
@@ -589,10 +705,17 @@ private final class AppRuntime: ObservableObject {
       Task {
         await processor?.resumeFromForeground()
       }
-      startForegroundSyncLoop()
+      // A launch while locked may not have seen the unlock notification yet.
+      if !didStartSetup, UIApplication.shared.isProtectedDataAvailable {
+        completeProtectedDataSetup()
+      } else {
+        startForegroundSyncLoop()
+      }
     case .background:
       isSceneActive = false
       stopForegroundSyncLoop()
+      // A background wake must not replace a pushed badge with a stale local count.
+      badgeObservationCancellable = nil
       AttachmentPreviewCoordinator.sweepTemporaryAttachments()
       let processor = outboxProcessor
       Task { [weak self] in
@@ -610,24 +733,54 @@ private final class AppRuntime: ObservableObject {
   private func startForegroundSyncLoop() {
     guard isProtectedDataReady, let syncEngine, let relayClient else { return }
     #if DEBUG
-      if UITestHarness.isActive { return }
+      if UITestHarness.isActive {
+        startBadgeObservation()
+        return
+      }
     #endif
+
+    // With push on, the icon may hold a fresher count than the database until a full sync.
+    if !AppSettings.load().pushBadgesEnabled {
+      startBadgeObservation()
+    }
 
     foregroundTimerTask?.cancel()
     foregroundTimerTask = Task { [weak self] in
       guard self != nil else { return }
       if AppSettings.load().pushBadgesEnabled {
-        try? await relayClient.fetchAccountStatuses()
+        await Self.refreshRelayStatus(relayClient)
       }
-      await syncEngine.syncAllAccounts()
 
       while !Task.isCancelled {
+        let everyAccountSynced = await syncEngine.syncAllAccounts()
+        if Task.isCancelled { break }
+        if !AppSettings.load().pushBadgesEnabled {
+          self?.startBadgeObservation()
+        } else if everyAccountSynced {
+          // A full sync skips accounts that need re-auth, so their stored counts may be stale.
+          let accounts = try? await self?.database?.fetchAccounts()
+          if Task.isCancelled { break }
+          if let accounts, !accounts.contains(where: { $0.authState == .needsReauth }) {
+            self?.startBadgeObservation()
+          }
+        }
         let intervalSeconds: UInt64 = AppSettings.load().pushBadgesEnabled ? 120 : 60
         try? await Task.sleep(for: .seconds(intervalSeconds))
-        if Task.isCancelled { break }
-        await syncEngine.syncAllAccounts()
       }
     }
+  }
+
+  /// Also the regular contact that keeps the relay from retiring this device.
+  private static func refreshRelayStatus(_ relayClient: RelayClient) async {
+    // A removed device is handled inside `RelayClient`; other failures change nothing.
+    guard let barkConfigured = try? await relayClient.fetchAccountStatuses() else { return }
+    var settings = AppSettings.load()
+    if !barkConfigured {
+      settings.pushNotice = .barkNeedsSetup
+    } else if settings.pushNotice == .barkNeedsSetup {
+      settings.pushNotice = nil
+    }
+    settings.save()
   }
 
   private func stopForegroundSyncLoop() {
@@ -645,8 +798,8 @@ struct MailApp: App {
   var body: some Scene {
     WindowGroup {
       rootView
-        .onAppear {
-          runtime.attach(appDelegate: appDelegate)
+        .onOpenURL { url in
+          runtime.handleOpenURL(url)
         }
         .onChange(of: scenePhase) { _, newPhase in
           runtime.handleScenePhaseChange(newPhase)

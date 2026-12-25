@@ -12,6 +12,7 @@ public struct OAuthClientConfiguration: Sendable, Equatable {
   public let microsoftIOSClientID: String
   public let microsoftWorkerClientID: String
   public let workerHost: String
+  public let oauthCallbackScheme: String
 
   public init(
     googleIOSClientID: String,
@@ -19,7 +20,8 @@ public struct OAuthClientConfiguration: Sendable, Equatable {
     googleWorkerClientID: String,
     microsoftIOSClientID: String,
     microsoftWorkerClientID: String,
-    workerHost: String
+    workerHost: String,
+    oauthCallbackScheme: String = "com.rookmail.rook"
   ) {
     self.googleIOSClientID = googleIOSClientID
     self.googleIOSRedirectScheme = googleIOSRedirectScheme
@@ -27,6 +29,7 @@ public struct OAuthClientConfiguration: Sendable, Equatable {
     self.microsoftIOSClientID = microsoftIOSClientID
     self.microsoftWorkerClientID = microsoftWorkerClientID
     self.workerHost = workerHost
+    self.oauthCallbackScheme = oauthCallbackScheme
   }
 
   public var googleIOSRedirectURI: String {
@@ -34,7 +37,7 @@ public struct OAuthClientConfiguration: Sendable, Equatable {
   }
 
   public var microsoftIOSRedirectURI: String {
-    "https://\(workerHost)/oauth/microsoft/ios"
+    "\(oauthCallbackScheme)://oauth/microsoft/ios"
   }
 
   public var googleWorkerRedirectURI: String {
@@ -140,6 +143,7 @@ public enum AuthError: Error, Sendable, Equatable {
   case randomGenerationFailed(OSStatus)
   case unsupportedPKCEMethod(String)
   case invalidAuthorizationURL
+  case invalidCallbackRoute
   case stateMismatch
   case missingAuthorizationCode
   case authorizationError(String)
@@ -341,7 +345,10 @@ public final class PKCEAuthSession: Sendable {
 
     let code = try extractAndValidateAuthorizationCode(
       from: callbackURL,
-      expectedState: pkce.state
+      expectedState: pkce.state,
+      expectedScheme: authRequest.expectedCallbackScheme,
+      expectedHost: authRequest.expectedCallbackHost,
+      expectedPath: authRequest.expectedCallbackPath
     )
 
     return try await exchangeCodeForIOSTokens(
@@ -375,7 +382,10 @@ public final class PKCEAuthSession: Sendable {
 
     let code = try extractAndValidateAuthorizationCode(
       from: callbackURL,
-      expectedState: pkce.state
+      expectedState: pkce.state,
+      expectedScheme: authRequest.expectedCallbackScheme,
+      expectedHost: authRequest.expectedCallbackHost,
+      expectedPath: authRequest.expectedCallbackPath
     )
 
     return WorkerMetadataAuthHandoff(
@@ -392,6 +402,9 @@ public final class PKCEAuthSession: Sendable {
     let callback: ASWebAuthenticationSession.Callback
     let redirectURI: String
     let clientID: String
+    let expectedCallbackScheme: String
+    let expectedCallbackHost: String?
+    let expectedCallbackPath: String
   }
 
   func buildIOSAuthorizationRequest(
@@ -431,7 +444,10 @@ public final class PKCEAuthSession: Sendable {
         url: url,
         callback: .customScheme(configuration.googleIOSRedirectScheme),
         redirectURI: redirectURI,
-        clientID: configuration.googleIOSClientID
+        clientID: configuration.googleIOSClientID,
+        expectedCallbackScheme: configuration.googleIOSRedirectScheme,
+        expectedCallbackHost: nil,
+        expectedCallbackPath: "/oauth2redirect"
       )
 
     case .graph:
@@ -458,9 +474,12 @@ public final class PKCEAuthSession: Sendable {
       )
       return AuthorizationRequest(
         url: url,
-        callback: .https(host: configuration.workerHost, path: "/oauth/microsoft/ios"),
+        callback: .customScheme(configuration.oauthCallbackScheme),
         redirectURI: redirectURI,
-        clientID: configuration.microsoftIOSClientID
+        clientID: configuration.microsoftIOSClientID,
+        expectedCallbackScheme: configuration.oauthCallbackScheme,
+        expectedCallbackHost: "oauth",
+        expectedCallbackPath: "/microsoft/ios"
       )
     }
   }
@@ -495,9 +514,12 @@ public final class PKCEAuthSession: Sendable {
       )
       return AuthorizationRequest(
         url: url,
-        callback: .https(host: configuration.workerHost, path: "/oauth/google/worker"),
+        callback: .customScheme(configuration.oauthCallbackScheme),
         redirectURI: redirectURI,
-        clientID: configuration.googleWorkerClientID
+        clientID: configuration.googleWorkerClientID,
+        expectedCallbackScheme: configuration.oauthCallbackScheme,
+        expectedCallbackHost: "oauth",
+        expectedCallbackPath: "/google/worker"
       )
 
     case .graph:
@@ -519,9 +541,12 @@ public final class PKCEAuthSession: Sendable {
       )
       return AuthorizationRequest(
         url: url,
-        callback: .https(host: configuration.workerHost, path: "/oauth/microsoft/worker"),
+        callback: .customScheme(configuration.oauthCallbackScheme),
         redirectURI: redirectURI,
-        clientID: configuration.microsoftWorkerClientID
+        clientID: configuration.microsoftWorkerClientID,
+        expectedCallbackScheme: configuration.oauthCallbackScheme,
+        expectedCallbackHost: "oauth",
+        expectedCallbackPath: "/microsoft/worker"
       )
     }
   }
@@ -542,14 +567,33 @@ public final class PKCEAuthSession: Sendable {
 
   // MARK: - Callback Parsing & Token Exchange
 
+  /// When `expectedScheme` is given, the callback must arrive on exactly that scheme, host and path.
   public func extractAndValidateAuthorizationCode(
     from callbackURL: URL,
-    expectedState: String
+    expectedState: String,
+    expectedScheme: String? = nil,
+    expectedHost: String? = nil,
+    expectedPath: String? = nil
   ) throws -> String {
     guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
       throw AuthError.missingAuthorizationCode
     }
+    if let expectedScheme {
+      let host = components.host?.isEmpty == true ? nil : components.host?.lowercased()
+      let pathMatches = expectedPath.map { components.path == $0 } ?? true
+      guard components.scheme?.lowercased() == expectedScheme.lowercased(),
+        host == expectedHost?.lowercased(),
+        pathMatches
+      else {
+        logger.error("OAuth callback arrived on an unexpected route")
+        throw AuthError.invalidCallbackRoute
+      }
+    }
     let queryItems = components.queryItems ?? []
+    for name in ["state", "code", "error"] where queryItems.filter({ $0.name == name }).count > 1 {
+      logger.error("OAuth callback repeated a parameter")
+      throw AuthError.invalidCallbackRoute
+    }
     let params = Dictionary(
       queryItems.compactMap { item in
         item.value.map { (item.name, $0) }

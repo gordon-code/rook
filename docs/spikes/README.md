@@ -1,27 +1,51 @@
-# Pre-TestFlight Platform Verification Spikes
+# Platform Verification Spikes
 
-These verification spikes validate external platform behaviors that cannot be fully simulated locally. Complete them before shipping TestFlight builds.
+These spikes validate external platform behaviors that cannot be fully simulated locally. Run the release checks before release.
 
-## 1. Deployed Cloudflare Worker → APNs HTTP/2 Egress (`fetch()` & `UserRelayDO.alarm()`)
+## Results: Bark badge chain (iOS 27.2)
 
-Local `workerd` / `wrangler dev` lacks an HTTP/2 client (`cloudflare/workerd#4841`), so APNs HTTP/2 transport **must** be verified on a deployed Cloudflare Worker before TestFlight.
+These were run with a small test app signed with a free Apple ID, Bark 1.6.6 (AES256 / GCM / noPadding), and a private `bark-server` 2.4.1 or pushes sent straight to Apple with Bark's published key. Rook's relay and the Rook app were not part of them.
 
-### Procedure
+| Check | Result |
+| --- | --- |
+| Shortcuts automation on a Bark notification runs an app intent that sets the badge, phone unlocked and locked | Pass |
+| Same value twice, a burst of three values, and `0` clearing the badge | Pass |
+| Automation runs after more than 30 minutes locked, on battery | Pass |
+| Bark with **Notification Center** off (with or without **Badges**) | The automation does not run |
+| Removing Bark's notification with a background delete push | Unreliable: worked twice shortly after Bark had been opened, failed 8 of 8 in an unattended run on cellular |
+| One update carrying Bark badge `0` | Does not remove the notification |
+| An update with Bark badge `1`, then the same one with `0` five seconds later | Removes all of Bark's notifications, phone in use and locked (4 of 4). The automation ran once per pair |
+| Apple accepts pushes signed with Bark's published key, topic `me.fin.bark`, sent from a Mac | Pass |
+| Secure Enclave key on a free Apple ID | Created and used. Failed with `-25308` when iOS launched the app for an automation while locked, because the key is readable only when unlocked |
+| `.ipa` zipped with macOS `._*` files | SideStore rejects it as an invalid format |
 
-1. Provision `dev` Worker secrets (`APNS_AUTH_KEY`, `TOKEN_ENCRYPTION_KEY_V1`, `WEBHOOK_LOOKUP_HMAC_KEY`, `GOOGLE_WORKER_CLIENT_SECRET`, `MICROSOFT_WORKER_CLIENT_SECRET`) and deploy:
-   ```bash
-   npx --prefix worker wrangler deploy -c worker/wrangler.local.toml --env dev
-   ```
-2. **Verify `fetch()` path**: Enroll a physical iOS device running a `Debug` build (`APS_ENVIRONMENT = development`, `APNS_HOST = https://api.sandbox.push.apple.com`), enable Immediate Push Badges, and verify `PUT /v1/devices/me/apns-token` triggers an immediate APNs `200` response and updates the app icon badge.
-3. **Verify `UserRelayDO.alarm()` path**: Send a test email to the enrolled account while the app is force-quit, allow the Worker webhook + `UserRelayDO.alarm()` debounce/renewal path to fire, and confirm `api.sandbox.push.apple.com` returns `200` (check `npx --prefix worker wrangler tail -c worker/wrangler.local.toml --env dev` for zero HTTP/2 protocol or header errors).
-4. Repeat on `--env prod` (`https://api.push.apple.com`) with a TestFlight (`Release`) build before external distribution.
+iOS labels used: trigger **When I receive a notification from** Bark with **Title contains** `Rook`, **Automation** on, **Notify** off; the action's text input set to the notification's **Body**; and in the shortcut's info under **Privacy**, **Allow Running When Locked** on.
 
-## 2. Physical Device iOS 18+ Badge-Only Push & Foreground `"a"` Routing
+Not tested: a delay shorter than 5 seconds, a phone that is offline when both pushes are sent, Low Power Mode, and Bark force-quit.
 
-1. **Force-quit badge update**: With the app terminated on a physical iOS 18+ device, send an email to an enrolled account and verify the SpringBoard app icon badge updates without showing a visible banner/sound (`{"aps":{"badge":N},"a":"<accountHash>"}`).
-2. **Foreground `"a"` routing**: With the app in the foreground, send an email and verify `UNUserNotificationCenterDelegate.userNotificationCenter(_:willPresent:)` and/or `UIApplicationDelegate.application(_:didReceiveRemoteNotification:fetchCompletionHandler:)` receives the `"a"` account hash and triggers an immediate delta sync for that account without duplicating UI alerts.
+## Release checks
 
-## 3. Personal Outlook.com Alias Discovery & `sendMail` Behavior
+### 1. Deployed relay → Bark
+
+Local `workerd` / `wrangler dev` lacks an HTTP/2 client (`cloudflare/workerd#4841`), so pushes to Apple **must** be verified on a deployed Worker. Run this before any other release check.
+
+1. Deploy following the [install guide](../bark-install-guide.md).
+2. Connect Bark through **Add to Bark** (an address with a path).
+3. Tap **Send Test Push** and confirm the notification arrives decrypted.
+
+This shows that Workers can reach Apple's push service, that Bark's published key works, and that the payload matches `bark-server`'s. If Apple rejects the key and you then replace it, wait up to 45 minutes before testing again: the relay caches its Apple sign-in token.
+
+### 2. Real Rook build and real mail
+
+With the automation set up:
+
+- A new message raises Rook's badge with the phone locked, also after a long idle.
+- Reading the mail on a computer clears the badge. Rook shows no startup error, and no stale local count overwrites the badge.
+- Let the automation launch Rook while the phone is locked, then unlock, open Rook and confirm it loads.
+- The Bark entry disappears a few seconds after a badge update, locked and unlocked.
+- **Release gate:** put the phone in Airplane Mode, cause a badge change, then reconnect. The badge itself must update, not only the notification.
+
+### 3. Personal Outlook.com
 
 Personal Outlook.com accounts sometimes expose secondary aliases via `/beta/me/profile/emails`, and Graph `sendMail` may rewrite `from:` to the primary address depending on account configuration.
 
@@ -34,3 +58,5 @@ TEST_TO_EMAIL="recipient@example.com" \
 ```
 
 Record whether `/beta/me/profile/emails` returns the alias and whether the received message preserves the `From:` header. Rook isolates this behind per-alias `sendSupported` configuration in `Alias`.
+
+On a build signed with a free Apple ID, also confirm that sign-in completes through `com.rookmail.rook://oauth/microsoft/ios`, and that turning on push completes through the relay's `302` redirect.

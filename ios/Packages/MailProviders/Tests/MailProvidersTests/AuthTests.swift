@@ -89,6 +89,97 @@ final class AuthTests: XCTestCase {
     XCTAssertTrue(backing.hasKey(applicationTag: keyTag))
   }
 
+  // MARK: - Bark Credentials
+
+  func testBarkCredentialsKeychainStorageAndReinstallCleanup() throws {
+    let backing = InMemoryKeychainBacking()
+    let suiteName = "com.rookmail.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let service = "com.rookmail.test.oauth"
+    let store = KeychainStore(backing: backing, service: service, userDefaults: defaults)
+
+    XCTAssertNil(store.loadBarkCredentials())
+
+    let credentials = BarkCredentials(
+      addressKey: try KeychainStore.generateBarkAddressKey(),
+      e2eeKey: try KeychainStore.generateBarkE2EEKey()
+    )
+    try store.saveBarkCredentials(credentials)
+    XCTAssertEqual(store.loadBarkCredentials(), credentials)
+
+    let attrs = try XCTUnwrap(
+      backing.attributes(service: service, account: KeychainStore.barkCredentialsAccount)
+    )
+    XCTAssertEqual(attrs.accessible, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+    XCTAssertFalse(attrs.synchronizable)
+
+    try store.deleteBarkCredentials()
+    XCTAssertNil(store.loadBarkCredentials())
+
+    try store.saveBarkCredentials(credentials)
+    XCTAssertTrue(
+      try store.cleanupOrphansIfReinstalled(
+        keyApplicationTags: [],
+        isProtectedDataAvailable: true
+      )
+    )
+    XCTAssertNil(store.loadBarkCredentials())
+  }
+
+  func testBarkCredentialValidation() {
+    let address = String(repeating: "a", count: 43)
+    let key = String(repeating: "!", count: 32)
+    XCTAssertNoThrow(
+      try KeychainStore.validateBarkCredentials(
+        BarkCredentials(addressKey: address, e2eeKey: key)
+      )
+    )
+
+    let invalid: [BarkCredentials] = [
+      BarkCredentials(addressKey: String(address.dropLast()), e2eeKey: key),
+      BarkCredentials(addressKey: address + "a", e2eeKey: key),
+      BarkCredentials(addressKey: String(address.dropLast()) + "/", e2eeKey: key),
+      BarkCredentials(addressKey: address, e2eeKey: String(key.dropLast())),
+      BarkCredentials(addressKey: address, e2eeKey: key + "!"),
+      BarkCredentials(addressKey: address, e2eeKey: String(key.dropLast()) + " "),
+      // 32 characters but 33 bytes.
+      BarkCredentials(addressKey: address, e2eeKey: String(key.dropLast()) + "é"),
+    ]
+    for credentials in invalid {
+      XCTAssertThrowsError(try KeychainStore.validateBarkCredentials(credentials)) { error in
+        XCTAssertEqual(error as? KeychainError, .invalidBarkCredentials)
+      }
+    }
+    XCTAssertEqual(
+      KeychainError.invalidBarkCredentials.localizedDescription,
+      "The Bark encryption key must be exactly 32 characters. Tap Generate to make a new one."
+    )
+    XCTAssertEqual(
+      KeychainError.invalidData.localizedDescription,
+      "The Keychain returned unreadable data. Restart Rook and try again."
+    )
+  }
+
+  func testBarkKeyGenerators() throws {
+    let base64URL = CharacterSet(
+      charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    )
+    var keys: Set<String> = []
+    for _ in 0..<50 {
+      let e2eeKey = try KeychainStore.generateBarkE2EEKey()
+      XCTAssertEqual(e2eeKey.utf8.count, 32)
+      XCTAssertTrue(e2eeKey.unicodeScalars.allSatisfy(base64URL.contains))
+      keys.insert(e2eeKey)
+
+      let addressKey = try KeychainStore.generateBarkAddressKey()
+      XCTAssertEqual(addressKey.utf8.count, 43)
+      XCTAssertTrue(addressKey.unicodeScalars.allSatisfy(base64URL.contains))
+      keys.insert(addressKey)
+    }
+    XCTAssertEqual(keys.count, 100)
+  }
+
   // MARK: - PKCE & OIDC Validation
 
   func testPKCEAndOIDCValidation() async throws {
@@ -191,12 +282,13 @@ final class AuthTests: XCTestCase {
     }
 
     // 5. Microsoft MSA iss pinning, aud/exp/nonce validation, and lowercase oid
-    let msPresenter = MockWebAuthPresenter { url, _, _ in
+    let msPresenter = MockWebAuthPresenter { url, callback, _ in
+      Self.assertCustomSchemeCallback(callback, path: "/oauth/microsoft/ios")
       let query = Dictionary(
         uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?
           .queryItems ?? []).map { ($0.name, $0.value ?? "") }
       )
-      XCTAssertEqual(query["redirect_uri"], "https://relay.example.com/oauth/microsoft/ios")
+      XCTAssertEqual(query["redirect_uri"], "com.rookmail.rook://oauth/microsoft/ios")
       XCTAssertEqual(query["prompt"], "select_account")
       let nonce = query["nonce"] ?? ""
       let idToken = Self.makeJWT(payload: [
@@ -220,7 +312,7 @@ final class AuthTests: XCTestCase {
           """
         return (200, [:], Data(json.utf8))
       }
-      var cb = URLComponents(string: "https://relay.example.com/oauth/microsoft/ios")!
+      var cb = URLComponents(string: "com.rookmail.rook://oauth/microsoft/ios")!
       cb.queryItems = [
         URLQueryItem(name: "code", value: "ms-code-1"),
         URLQueryItem(name: "state", value: query["state"]),
@@ -298,7 +390,11 @@ final class AuthTests: XCTestCase {
       XCTFail("Worker metadata consent must NOT exchange code on iOS")
       return (500, [:], Data())
     }
-    let workerPresenter = MockWebAuthPresenter { url, _, _ in
+    let workerPresenter = MockWebAuthPresenter { url, callback, _ in
+      Self.assertCustomSchemeCallback(callback, path: "/oauth/google/worker")
+      XCTAssertTrue(
+        url.absoluteString.contains("redirect_uri=https://relay.example.com/oauth/google/worker")
+      )
       let query = Dictionary(
         uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?
           .queryItems ?? []).map { ($0.name, $0.value ?? "") }
@@ -307,7 +403,7 @@ final class AuthTests: XCTestCase {
       XCTAssertEqual(query["login_hint"], "alice@gmail.com")
       XCTAssertEqual(query["prompt"], "consent")
       XCTAssertEqual(query["include_granted_scopes"], "false")
-      var cb = URLComponents(string: "https://relay.example.com/oauth/google/worker")!
+      var cb = URLComponents(string: "com.rookmail.rook://oauth/google/worker")!
       cb.queryItems = [
         URLQueryItem(name: "code", value: "worker-code-99"),
         URLQueryItem(name: "state", value: query["state"]),
@@ -327,6 +423,116 @@ final class AuthTests: XCTestCase {
     XCTAssertEqual(handoff.authCode, "worker-code-99")
     XCTAssertEqual(handoff.redirectURI, "https://relay.example.com/oauth/google/worker")
     XCTAssertEqual(handoff.codeVerifier.count, 43)
+  }
+
+  // MARK: - Callback Route Validation
+
+  func testCallbackRouteValidationForEveryFlow() throws {
+    let session = PKCEAuthSession(configuration: testConfig)
+    let pkce = try PKCEAuthSession.generatePKCEParameters()
+    let googleScheme = testConfig.googleIOSRedirectScheme
+    let flows: [(PKCEAuthSession.AuthorizationRequest, String)] = [
+      (
+        try session.buildIOSAuthorizationRequest(
+          provider: .gmail,
+          intent: .addAccount,
+          pkce: pkce
+        ),
+        "\(googleScheme):/oauth2redirect"
+      ),
+      (
+        try session.buildIOSAuthorizationRequest(
+          provider: .graph,
+          intent: .addAccount,
+          pkce: pkce
+        ),
+        "com.rookmail.rook://oauth/microsoft/ios"
+      ),
+      (
+        try session.buildWorkerMetadataAuthorizationRequest(
+          provider: .gmail,
+          loginHint: "a@example.com",
+          pkce: pkce
+        ),
+        "com.rookmail.rook://oauth/google/worker"
+      ),
+      (
+        try session.buildWorkerMetadataAuthorizationRequest(
+          provider: .graph,
+          loginHint: "a@example.com",
+          pkce: pkce
+        ),
+        "com.rookmail.rook://oauth/microsoft/worker"
+      ),
+    ]
+
+    func extract(_ callback: String, _ request: PKCEAuthSession.AuthorizationRequest) throws
+      -> String
+    {
+      try session.extractAndValidateAuthorizationCode(
+        from: try XCTUnwrap(URL(string: callback)),
+        expectedState: pkce.state,
+        expectedScheme: request.expectedCallbackScheme,
+        expectedHost: request.expectedCallbackHost,
+        expectedPath: request.expectedCallbackPath
+      )
+    }
+
+    let query = "?code=c1&state=\(pkce.state)"
+    let routes = flows.map(\.1)
+    for (request, route) in flows {
+      XCTAssertEqual(try extract(route + query, request), "c1", route)
+
+      var rejected = [
+        "rook://oauth/google/worker" + query,
+        "https://relay.example.com/oauth/google/worker" + query,
+        "com.rookmail.rook://inbox" + query,
+        route + "/extra" + query,
+        route + query + "&code=c2",
+        route + query + "&state=\(pkce.state)",
+        route + query + "&error=a&error=b",
+      ]
+      rejected += routes.filter { $0 != route }.map { $0 + query }
+      for callback in rejected {
+        XCTAssertThrowsError(try extract(callback, request), "\(route) accepted \(callback)") {
+          XCTAssertEqual($0 as? AuthError, .invalidCallbackRoute)
+        }
+      }
+    }
+  }
+
+  func testSignInAndWorkerConsentRejectAnotherRoutesCallback() async throws {
+    let presenter = MockWebAuthPresenter { url, _, _ in
+      let state =
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?.first(where: { $0.name == "state" })?.value ?? ""
+      return URL(string: "com.rookmail.rook://oauth/microsoft/worker?code=c&state=\(state)")!
+    }
+    let session = PKCEAuthSession(
+      configuration: testConfig,
+      presenter: presenter,
+      urlSession: makeMockURLSession()
+    )
+    MockURLProtocol.setHandler { _ in
+      XCTFail("A callback on the wrong route must not reach the token endpoint")
+      return (500, [:], Data())
+    }
+
+    do {
+      _ = try await session.signIn(provider: .graph, intent: .addAccount)
+      XCTFail("Expected invalidCallbackRoute")
+    } catch let error as AuthError {
+      XCTAssertEqual(error, .invalidCallbackRoute)
+    }
+    do {
+      _ = try await session.requestWorkerMetadataConsent(
+        provider: .gmail,
+        loginHint: "a@example.com"
+      )
+      XCTFail("Expected invalidCallbackRoute")
+    } catch let error as AuthError {
+      XCTAssertEqual(error, .invalidCallbackRoute)
+    }
   }
 
   // MARK: - TokenManager Tests
@@ -948,7 +1154,8 @@ final class AuthTests: XCTestCase {
       XCTFail("Microsoft Worker metadata consent must NOT exchange code on iOS")
       return (500, [:], Data())
     }
-    let msWorkerPresenter = MockWebAuthPresenter { url, _, _ in
+    let msWorkerPresenter = MockWebAuthPresenter { url, callback, _ in
+      Self.assertCustomSchemeCallback(callback, path: "/oauth/microsoft/worker")
       let query = Dictionary(
         uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?
           .queryItems ?? []).map { ($0.name, $0.value ?? "") }
@@ -958,7 +1165,7 @@ final class AuthTests: XCTestCase {
       XCTAssertEqual(query["login_hint"], "user@outlook.com")
       XCTAssertEqual(query["redirect_uri"], "https://relay.example.com/oauth/microsoft/worker")
 
-      var cb = URLComponents(string: "https://relay.example.com/oauth/microsoft/worker")!
+      var cb = URLComponents(string: "com.rookmail.rook://oauth/microsoft/worker")!
       cb.queryItems = [
         URLQueryItem(name: "code", value: "ms-worker-code-77"),
         URLQueryItem(name: "state", value: query["state"]),
@@ -981,6 +1188,15 @@ final class AuthTests: XCTestCase {
   }
 
   // MARK: - Helpers
+
+  private static func assertCustomSchemeCallback(
+    _ callback: ASWebAuthenticationSession.Callback,
+    path: String
+  ) {
+    let route = path.dropFirst()
+    XCTAssertTrue(callback.matchesURL(URL(string: "com.rookmail.rook://\(route)?code=c")!))
+    XCTAssertFalse(callback.matchesURL(URL(string: "https://relay.example.com\(path)?code=c")!))
+  }
 
   private func makeMockURLSession() -> URLSession {
     let config = URLSessionConfiguration.ephemeral

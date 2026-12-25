@@ -7,6 +7,54 @@ public enum RelayClientError: Error, Sendable, Equatable {
   case httpError(Int)
   case subjectMismatch
   case registrationConflict
+  case enrollmentSecretRequired
+  case barkNotConfigured
+  case barkNotConnected
+  case barkNeedsReconnect
+  case deviceNotRecognized
+  case enrollmentRejected
+  case enrollmentClosed
+  case deviceLimitReached
+  case rateLimited
+  case pushKeyRejected
+  case barkConfigRejected
+}
+
+extension RelayClientError: LocalizedError {
+  public var errorDescription: String? {
+    switch self {
+    case .invalidResponse:
+      "The relay sent an unreadable reply. Check your connection and try again."
+    case .httpError(let status):
+      "The relay answered with HTTP \(status). Try again in a few minutes."
+    case .subjectMismatch:
+      "You signed in to a different account. Try again and choose the matching account."
+    case .registrationConflict:
+      "The relay already knows this iPhone's key. Save again to use a new one."
+    case .enrollmentSecretRequired:
+      "This iPhone is not enrolled. Enter the enrollment secret in Settings and save Bark settings."
+    case .barkNotConfigured:
+      "Bark is not set up on the relay. Tap Save Bark Settings, then try again."
+    case .barkNotConnected:
+      "Bark is not connected yet. Tap Add to Bark, allow notifications in Bark, then try again."
+    case .barkNeedsReconnect:
+      "Open Bark once, then try again."
+    case .deviceNotRecognized:
+      "The relay no longer recognizes this iPhone. Enter the enrollment secret and save again."
+    case .enrollmentRejected:
+      "The relay rejected the enrollment secret. Check it and try again."
+    case .enrollmentClosed:
+      "The relay is not accepting new devices. The relay's owner must turn enrollment on and set its enrollment secret."
+    case .deviceLimitReached:
+      "The relay has reached its device limit. Revoke an old device or raise the limit."
+    case .rateLimited:
+      "Too many requests. Wait a minute and try again."
+    case .pushKeyRejected:
+      "Apple rejected the relay's push key. Update the key by following the setup guide."
+    case .barkConfigRejected:
+      "The relay rejected the Bark settings. Check the encryption key, tap Save Bark Settings, then try again."
+    }
+  }
 }
 
 private struct ChallengeResponse: Decodable {
@@ -15,29 +63,41 @@ private struct ChallengeResponse: Decodable {
 }
 
 private struct RegisterDeviceRequest: Encodable {
-  let attestation: String
-  let keyId: String
   let challenge: String
   let devicePublicKeyJwk: P256PublicKeyJWK
+  let enrollProof: String
+  let keyPopSignature: String
 
   enum CodingKeys: String, CodingKey {
-    case attestation
-    case keyId = "key_id"
     case challenge
     case devicePublicKeyJwk = "device_public_key_jwk"
+    case enrollProof = "enroll_proof"
+    case keyPopSignature = "key_pop_signature"
   }
 }
 
 private struct RegisterDeviceResponse: Decodable {
   let deviceId: String
-}
-
-private struct UpdateAPNsTokenRequest: Encodable {
-  let apnsToken: String
 
   enum CodingKeys: String, CodingKey {
-    case apnsToken = "apns_token"
+    case deviceId = "device_id"
   }
+}
+
+private struct BarkConfigRequest: Encodable {
+  let addressKey: String
+  let e2eeKey: String
+  let deliveryMode: BarkDeliveryMode
+
+  enum CodingKeys: String, CodingKey {
+    case addressKey = "address_key"
+    case e2eeKey = "e2ee_key"
+    case deliveryMode = "delivery_mode"
+  }
+}
+
+private struct ErrorResponse: Decodable {
+  let error: String
 }
 
 private struct AccountStatusItem: Decodable {
@@ -47,6 +107,7 @@ private struct AccountStatusItem: Decodable {
 
 private struct AccountStatusesResponse: Decodable {
   let accounts: [AccountStatusItem]
+  let barkConfigured: Bool
 }
 
 private struct EnablePushBadgesRequest: Encodable {
@@ -68,115 +129,114 @@ public actor RelayClient {
   private let baseURL: URL
   private let deviceSigner: DeviceSigner
   private let database: MailDatabase
-  private let syncEngine: SyncEngine
   private let urlSession: URLSession
   private let settingsProvider: @Sendable () -> AppSettings
-  private let now: @Sendable () -> Date
+  private let onDeviceRemoved: @Sendable () -> Void
   private let logger = MailLogger(category: "RelayClient")
 
-  private var pendingAPNsToken: String?
-  private var inFlightAPNsFlush: Task<Void, Error>?
   private var inFlightRegistration: Task<String, Error>?
-  private var inFlightHintSyncs: [UUID: Task<Void, Never>] = [:]
-  private var recentHintTimestamps: [String: Date] = [:]
-  private let hintDeduplicationWindow: TimeInterval
 
   public init(
     baseURL: URL,
     deviceSigner: DeviceSigner,
     database: MailDatabase,
-    syncEngine: SyncEngine,
     urlSession: URLSession = URLSession(
       configuration: .ephemeral,
       delegate: RedirectBlockingSessionDelegate(),
       delegateQueue: nil
     ),
     settingsProvider: @escaping @Sendable () -> AppSettings = { AppSettings.load() },
-    hintDeduplicationWindow: TimeInterval = 2.0,
-    now: @escaping @Sendable () -> Date = { Date() }
+    onDeviceRemoved: @escaping @Sendable () -> Void = {
+      var settings = AppSettings.load()
+      settings.pushBadgesEnabled = false
+      settings.pushNotice = .deviceRemoved
+      settings.save()
+    }
   ) {
     self.baseURL = baseURL
     self.deviceSigner = deviceSigner
     self.database = database
-    self.syncEngine = syncEngine
     self.urlSession = urlSession
     self.settingsProvider = settingsProvider
-    self.hintDeduplicationWindow = hintDeduplicationWindow
-    self.now = now
+    self.onDeviceRemoved = onDeviceRemoved
   }
 
-  // MARK: - Device Registration (App Attest + P-256 JWK Binding)
+  // MARK: - Device Registration (Enrollment Secret + P-256 Proof of Possession)
 
+  public nonisolated func isDeviceRegistered() -> Bool {
+    (try? deviceSigner.loadDeviceId()).map { !$0.isEmpty } ?? false
+  }
+
+  /// Returns the saved device ID, or enrolls with `enrollSecret`. The secret is never stored.
   @discardableResult
-  public func ensureDeviceRegistered() async throws -> String {
+  public func ensureDeviceRegistered(enrollSecret: String? = nil) async throws -> String {
     if let existing = try deviceSigner.loadDeviceId(), !existing.isEmpty {
       return existing
     }
     if let inFlight = inFlightRegistration {
       return try await inFlight.value
     }
+    guard
+      let secret = enrollSecret?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !secret.isEmpty
+    else {
+      throw RelayClientError.enrollmentSecretRequired
+    }
 
     let task = Task<String, Error> { [self] in
-      try await self.performDeviceRegistration()
+      try await self.performDeviceRegistration(enrollSecret: secret)
     }
     inFlightRegistration = task
     defer { inFlightRegistration = nil }
     return try await task.value
   }
 
-  private func performDeviceRegistration() async throws -> String {
+  private func performDeviceRegistration(enrollSecret: String) async throws -> String {
     do {
-      return try await attemptDeviceRegistration(forceRotateKey: false)
+      return try await attemptDeviceRegistration(
+        enrollSecret: enrollSecret,
+        forceRotateKey: false
+      )
     } catch RelayClientError.registrationConflict {
-      // HTTP 409 due to a previously burned attest_key_id: rotate to a fresh App Attest key and retry once.
-      return try await attemptDeviceRegistration(forceRotateKey: true)
+      // The relay already has this key: enroll once more with a fresh one.
+      return try await attemptDeviceRegistration(enrollSecret: enrollSecret, forceRotateKey: true)
     }
   }
 
-  private func attemptDeviceRegistration(forceRotateKey: Bool) async throws -> String {
-    let challengeURL = baseURL.appendingPathComponent("v1/devices/challenge")
-    var challengeReq = URLRequest(url: challengeURL)
-    challengeReq.httpMethod = "GET"
-
-    let (challengeData, challengeResp) = try await urlSession.data(for: challengeReq)
-    guard let challengeHTTP = challengeResp as? HTTPURLResponse else {
-      throw RelayClientError.invalidResponse
-    }
+  private func attemptDeviceRegistration(
+    enrollSecret: String,
+    forceRotateKey: Bool
+  ) async throws -> String {
+    let challengeReq = makeRequest("GET", "v1/devices/challenge")
+    let (challengeData, challengeHTTP) = try await send(challengeReq)
     guard challengeHTTP.statusCode == 200 else {
-      throw RelayClientError.httpError(challengeHTTP.statusCode)
+      throw Self.enrollmentError(status: challengeHTTP.statusCode, data: challengeData)
     }
-    let challengePayload = try JSONDecoder().decode(ChallengeResponse.self, from: challengeData)
+    let challenge = try JSONDecoder().decode(ChallengeResponse.self, from: challengeData).challenge
 
-    let attestPayload = try await deviceSigner.attest(
-      challenge: challengePayload.challenge,
+    let proof = try deviceSigner.signEnrollmentProof(
+      challenge: challenge,
+      enrollSecret: enrollSecret,
       forceRotateKey: forceRotateKey
     )
-    let jwk = try deviceSigner.publicKeyJWK()
 
-    let registerBody = try JSONEncoder().encode(
+    var registerReq = makeRequest("POST", "v1/devices/register")
+    registerReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    registerReq.httpBody = try JSONEncoder().encode(
       RegisterDeviceRequest(
-        attestation: attestPayload.attestation,
-        keyId: attestPayload.keyId,
-        challenge: challengePayload.challenge,
-        devicePublicKeyJwk: jwk
+        challenge: challenge,
+        devicePublicKeyJwk: proof.publicKeyJWK,
+        enrollProof: proof.enrollProof,
+        keyPopSignature: proof.keyPopSignature
       )
     )
 
-    let registerURL = baseURL.appendingPathComponent("v1/devices/register")
-    var registerReq = URLRequest(url: registerURL)
-    registerReq.httpMethod = "POST"
-    registerReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    registerReq.httpBody = registerBody
-
-    let (registerData, registerResp) = try await urlSession.data(for: registerReq)
-    guard let registerHTTP = registerResp as? HTTPURLResponse else {
-      throw RelayClientError.invalidResponse
-    }
+    let (registerData, registerHTTP) = try await send(registerReq)
     if registerHTTP.statusCode == 409 {
       throw RelayClientError.registrationConflict
     }
     guard (200...201).contains(registerHTTP.statusCode) else {
-      throw RelayClientError.httpError(registerHTTP.statusCode)
+      throw Self.enrollmentError(status: registerHTTP.statusCode, data: registerData)
     }
 
     let decoded = try JSONDecoder().decode(RegisterDeviceResponse.self, from: registerData)
@@ -184,73 +244,148 @@ public actor RelayClient {
     return decoded.deviceId
   }
 
-  // MARK: - APNs Token Management
-
-  public func updateAPNsToken(_ tokenData: Data) async throws {
-    let hexToken = tokenData.map { String(format: "%02x", $0) }.joined()
-    pendingAPNsToken = hexToken
-    try await flushPendingAPNsTokenIfNeeded()
+  private static func enrollmentError(status: Int, data: Data) -> RelayClientError {
+    switch (status, errorCode(in: data)) {
+    case (401, _): .enrollmentRejected
+    case (403, "device_limit_reached"): .deviceLimitReached
+    case (403, "enrollment_disabled"), (503, _): .enrollmentClosed
+    case (429, _): .rateLimited
+    default: .httpError(status)
+    }
   }
 
-  public func flushPendingAPNsTokenIfNeeded() async throws {
-    if let inFlight = inFlightAPNsFlush {
-      return try await inFlight.value
-    }
-    let task = Task<Void, Error> { [self] in
-      try await self.performAPNsTokenFlushLoop()
-    }
-    inFlightAPNsFlush = task
-    defer { inFlightAPNsFlush = nil }
-    try await task.value
+  // MARK: - Requests
+
+  private func makeRequest(_ method: String, _ path: String) -> URLRequest {
+    var request = URLRequest(url: baseURL.appendingPathComponent(path))
+    request.httpMethod = method
+    return request
   }
 
-  private func performAPNsTokenFlushLoop() async throws {
-    while let hexToken = pendingAPNsToken, !hexToken.isEmpty {
-      guard settingsProvider().pushBadgesEnabled else { return }
-      guard let deviceId = try deviceSigner.loadDeviceId(), !deviceId.isEmpty else { return }
+  private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let (data, response) = try await urlSession.data(for: request)
+    guard let http = response as? HTTPURLResponse else {
+      throw RelayClientError.invalidResponse
+    }
+    return (data, http)
+  }
 
-      let tokenBeingSent = hexToken
-      let url = baseURL.appendingPathComponent("v1/devices/me/apns-token")
-      let bodyData = try JSONEncoder().encode(UpdateAPNsTokenRequest(apnsToken: tokenBeingSent))
+  /// Every signed request goes through here, so a removed device is cleaned up by whichever
+  /// request learns of it first.
+  private func sendSigned(
+    _ request: URLRequest,
+    body: Data = Data()
+  ) async throws -> (Data, HTTPURLResponse) {
+    var request = request
+    if !body.isEmpty {
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
+    let signed = try deviceSigner.signRequest(request, bodyData: body)
+    let (data, http) = try await send(signed)
+    if http.statusCode == 401, Self.errorCode(in: data) == "unknown_device" {
+      await forgetRemovedDevice(signedAs: signed.value(forHTTPHeaderField: "X-Device-Id"))
+      throw RelayClientError.deviceNotRecognized
+    }
+    return (data, http)
+  }
 
-      var req = URLRequest(url: url)
-      req.httpMethod = "PUT"
-      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-      let signed = try deviceSigner.signRequest(req, bodyData: bodyData)
+  private static func errorCode(in data: Data) -> String? {
+    (try? JSONDecoder().decode(ErrorResponse.self, from: data))?.error
+  }
 
-      let (_, resp) = try await urlSession.data(for: signed)
-      guard let http = resp as? HTTPURLResponse else {
-        throw RelayClientError.invalidResponse
+  private func forgetRemovedDevice(signedAs deviceId: String?) async {
+    // A late reply for an earlier identity must not wipe the current one. No suspension point
+    // separates this check from the wipe, so concurrent replies clean up only once.
+    guard let current = try? deviceSigner.loadDeviceId(), current == deviceId else { return }
+    do {
+      try deviceSigner.clearSavedDeviceIdentity()
+    } catch {
+      logger.error("Could not clear the removed device identity: \(error)")
+    }
+    await disableAllAccountPush()
+    onDeviceRemoved()
+  }
+
+  private func disableAllAccountPush() async {
+    do {
+      for account in try await database.fetchAccounts() {
+        try await database.updatePushAuthState(accountId: account.id, pushAuthState: .disabled)
       }
+    } catch {
+      logger.error("Could not reset account push state: \(error)")
+    }
+  }
+
+  // MARK: - Bark & Device Lifecycle
+
+  public func saveBarkConfig(
+    addressKey: String,
+    e2eeKey: String,
+    deliveryMode: BarkDeliveryMode
+  ) async throws {
+    let body = try JSONEncoder().encode(
+      BarkConfigRequest(addressKey: addressKey, e2eeKey: e2eeKey, deliveryMode: deliveryMode)
+    )
+    let (data, http) = try await sendSigned(makeRequest("PUT", "v1/devices/me/bark"), body: body)
+    guard !(200...299).contains(http.statusCode) else { return }
+    switch (http.statusCode, Self.errorCode(in: data)) {
+    case (400, "invalid_bark_config"): throw RelayClientError.barkConfigRejected
+    default: throw RelayClientError.httpError(http.statusCode)
+    }
+  }
+
+  public func clearBarkConfig() async throws {
+    guard isDeviceRegistered() else { return }
+    do {
+      let (_, http) = try await sendSigned(makeRequest("DELETE", "v1/devices/me/bark"))
       guard http.statusCode == 200 else {
         throw RelayClientError.httpError(http.statusCode)
       }
-      if pendingAPNsToken == tokenBeingSent {
-        pendingAPNsToken = nil
+    } catch RelayClientError.deviceNotRecognized {
+      // The relay holds nothing for a device it does not know.
+    }
+  }
+
+  public func sendTestBarkPush() async throws {
+    let (data, http) = try await sendSigned(makeRequest("POST", "v1/devices/me/bark/test"))
+    guard !(200...299).contains(http.statusCode) else { return }
+    switch (http.statusCode, Self.errorCode(in: data)) {
+    case (400, "not_connected"): throw RelayClientError.barkNotConnected
+    case (400, "not_configured"): throw RelayClientError.barkNotConfigured
+    case (400, "invalid_config"): throw RelayClientError.barkConfigRejected
+    case (422, _): throw RelayClientError.barkNeedsReconnect
+    case (429, _): throw RelayClientError.rateLimited
+    case (502, "push_key_rejected"): throw RelayClientError.pushKeyRejected
+    default: throw RelayClientError.httpError(http.statusCode)
+    }
+  }
+
+  public func unregisterDevice() async throws {
+    let deviceId = try deviceSigner.loadDeviceId()
+    if let deviceId, !deviceId.isEmpty {
+      do {
+        let (_, http) = try await sendSigned(makeRequest("DELETE", "v1/devices/me"))
+        guard http.statusCode == 200 else {
+          throw RelayClientError.httpError(http.statusCode)
+        }
+      } catch RelayClientError.deviceNotRecognized {
+        // Already removed on the relay.
       }
     }
+    // An identity enrolled while the request was in flight must survive it.
+    guard try deviceSigner.loadDeviceId() == deviceId else { return }
+    try deviceSigner.clearSavedDeviceIdentity()
+    await disableAllAccountPush()
   }
 
   // MARK: - Account Push Registration & Status
 
-  public func fetchAccountStatuses() async throws {
-    guard settingsProvider().pushBadgesEnabled else { return }
-    guard let deviceId = try deviceSigner.loadDeviceId(), !deviceId.isEmpty else { return }
+  /// Returns whether the relay holds a Bark setup, or `nil` when no request was made.
+  @discardableResult
+  public func fetchAccountStatuses() async throws -> Bool? {
+    guard settingsProvider().pushBadgesEnabled, isDeviceRegistered() else { return nil }
 
-    let url = baseURL.appendingPathComponent("v1/accounts/status")
-    var req = URLRequest(url: url)
-    req.httpMethod = "GET"
-    let signed = try deviceSigner.signRequest(req)
-
-    let (data, resp) = try await urlSession.data(for: signed)
-    guard let http = resp as? HTTPURLResponse else {
-      throw RelayClientError.invalidResponse
-    }
-    guard http.statusCode == 200 else {
-      throw RelayClientError.httpError(http.statusCode)
-    }
-
-    let decoded = try JSONDecoder().decode(AccountStatusesResponse.self, from: data)
+    let decoded = try await loadAccountStatuses()
     var returnedAccountIds = Set<UUID>()
     for item in decoded.accounts {
       guard let accountId = UUID(uuidString: item.accountId) else { continue }
@@ -267,6 +402,47 @@ public actor RelayClient {
     where local.pushAuthState == .active && !returnedAccountIds.contains(local.id) {
       try await database.updatePushAuthState(accountId: local.id, pushAuthState: .needsReauth)
     }
+    await removeUnknownAccounts(from: decoded, localAccounts: localAccounts)
+    return decoded.barkConfigured
+  }
+
+  /// Removes accounts the relay still holds but this iPhone no longer has, because their removal
+  /// never reached it. They would keep counting toward the badge and block adding the same mailbox
+  /// again. Best effort: the next status check tries again.
+  public func removeUnknownAccounts() async {
+    guard isDeviceRegistered() else { return }
+    do {
+      let statuses = try await loadAccountStatuses()
+      let localAccounts = try await database.fetchAccounts()
+      await removeUnknownAccounts(from: statuses, localAccounts: localAccounts)
+    } catch {
+      logger.error("Could not check the relay for removed accounts: \(error)")
+    }
+  }
+
+  private func removeUnknownAccounts(
+    from statuses: AccountStatusesResponse,
+    localAccounts: [Account]
+  ) async {
+    let localIds = Set(localAccounts.map(\.id))
+    for item in statuses.accounts {
+      guard let accountId = UUID(uuidString: item.accountId), !localIds.contains(accountId) else {
+        continue
+      }
+      do {
+        try await disablePushBadges(accountId: accountId)
+      } catch {
+        logger.error("Could not remove a deleted account from the relay: \(error)")
+      }
+    }
+  }
+
+  private func loadAccountStatuses() async throws -> AccountStatusesResponse {
+    let (data, http) = try await sendSigned(makeRequest("GET", "v1/accounts/status"))
+    guard http.statusCode == 200 else {
+      throw RelayClientError.httpError(http.statusCode)
+    }
+    return try JSONDecoder().decode(AccountStatusesResponse.self, from: data)
   }
 
   public func enablePushBadges(
@@ -277,7 +453,6 @@ public actor RelayClient {
   ) async throws {
     _ = try await ensureDeviceRegistered()
 
-    let url = baseURL.appendingPathComponent("v1/accounts")
     let payload = EnablePushBadgesRequest(
       accountId: account.id.uuidString,
       provider: account.provider.rawValue,
@@ -286,17 +461,8 @@ public actor RelayClient {
       codeVerifier: codeVerifier,
       redirectUri: redirectURI
     )
-    let bodyData = try JSONEncoder().encode(payload)
-
-    var req = URLRequest(url: url)
-    req.httpMethod = "POST"
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    let signed = try deviceSigner.signRequest(req, bodyData: bodyData)
-
-    let (data, resp) = try await urlSession.data(for: signed)
-    guard let http = resp as? HTTPURLResponse else {
-      throw RelayClientError.invalidResponse
-    }
+    let body = try JSONEncoder().encode(payload)
+    let (data, http) = try await sendSigned(makeRequest("POST", "v1/accounts"), body: body)
     guard http.statusCode == 200 else {
       throw RelayClientError.httpError(http.statusCode)
     }
@@ -310,63 +476,21 @@ public actor RelayClient {
   }
 
   public func disablePushBadges(accountId: UUID) async throws {
-    guard let deviceId = try deviceSigner.loadDeviceId(), !deviceId.isEmpty else {
+    guard isDeviceRegistered() else {
       try await database.updatePushAuthState(accountId: accountId, pushAuthState: .disabled)
       return
     }
 
     let encodedId = try URLPathSegment.encode(accountId.uuidString)
-    let url = baseURL.appendingPathComponent("v1/accounts/\(encodedId)")
-    var req = URLRequest(url: url)
-    req.httpMethod = "DELETE"
-    let signed = try deviceSigner.signRequest(req)
-
-    let (_, resp) = try await urlSession.data(for: signed)
-    guard let http = resp as? HTTPURLResponse else {
-      throw RelayClientError.invalidResponse
-    }
-    guard http.statusCode == 200 || http.statusCode == 404 else {
-      throw RelayClientError.httpError(http.statusCode)
+    do {
+      let (_, http) = try await sendSigned(makeRequest("DELETE", "v1/accounts/\(encodedId)"))
+      guard http.statusCode == 200 || http.statusCode == 404 else {
+        throw RelayClientError.httpError(http.statusCode)
+      }
+    } catch RelayClientError.deviceNotRecognized {
+      // A removed device has no accounts on the relay, so push is already off.
     }
 
     try await database.updatePushAuthState(accountId: accountId, pushAuthState: .disabled)
-  }
-
-  // MARK: - Foreground Push Hint Routing
-
-  public func handleForegroundPushHint(accountHash: String?) async {
-    guard let accountHash = accountHash?.lowercased(), !accountHash.isEmpty else {
-      return
-    }
-
-    let currentNow = now()
-    if let lastSeen = recentHintTimestamps[accountHash],
-      currentNow.timeIntervalSince(lastSeen) < hintDeduplicationWindow
-    {
-      return
-    }
-    recentHintTimestamps[accountHash] = currentNow
-
-    let accounts = (try? await database.fetchAccounts()) ?? []
-    guard let matchingAccount = accounts.first(where: { $0.accountHash == accountHash }) else {
-      logger.debug("No local account matched foreground push accountHash")
-      return
-    }
-
-    if inFlightHintSyncs[matchingAccount.id] != nil {
-      return
-    }
-
-    let task = Task { [weak self] in
-      guard let self else { return }
-      try? await self.syncEngine.syncAccount(accountId: matchingAccount.id)
-      await self.clearHintSync(accountId: matchingAccount.id)
-    }
-    inFlightHintSyncs[matchingAccount.id] = task
-    await task.value
-  }
-
-  private func clearHintSync(accountId: UUID) {
-    inFlightHintSyncs.removeValue(forKey: accountId)
   }
 }

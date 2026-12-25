@@ -152,14 +152,33 @@ public actor SyncEngine {
 
   // MARK: - Sync Orchestration
 
-  public func syncAllAccounts() async {
-    let accounts = (try? await database.fetchAccounts()) ?? []
-    await withTaskGroup(of: Void.self) { group in
+  /// Returns `true` when every active account synced, or there are none.
+  @discardableResult
+  public func syncAllAccounts() async -> Bool {
+    let accounts: [Account]
+    do {
+      accounts = try await database.fetchAccounts()
+    } catch {
+      logger.error("Could not list accounts to sync: \(error)")
+      return false
+    }
+    return await withTaskGroup(of: Bool.self) { group in
       for account in accounts where account.authState == .active {
         group.addTask { [weak self] in
-          try? await self?.syncAccount(accountId: account.id)
+          guard let self else { return false }
+          do {
+            try await self.syncAccount(accountId: account.id)
+            return true
+          } catch {
+            return false
+          }
         }
       }
+      var everyAccountSynced = true
+      for await synced in group where !synced {
+        everyAccountSynced = false
+      }
+      return everyAccountSynced
     }
   }
 

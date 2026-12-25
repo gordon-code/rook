@@ -107,14 +107,22 @@ export function validateOutboundUrl(rawUrl: string, configuredApnsHost: string):
   return url;
 }
 
+// redirect: "error" throws in workerd at this compatibility date, so redirects are
+// taken manually and rejected here.
+export async function fetchWithoutRedirects(url: string, init: RequestInit): Promise<Response> {
+  const response = await fetch(url, { ...init, redirect: "manual" });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new TypeError("Outbound redirect blocked");
+  }
+  return response;
+}
+
 export async function allowlistedFetch(
   rawUrl: string,
   init: RequestInit,
   configuredApnsHost: string,
 ): Promise<Response> {
   const validated = validateOutboundUrl(rawUrl, configuredApnsHost);
-  return fetch(validated.toString(), {
-    ...init,
-    redirect: "error",
-  });
+  return fetchWithoutRedirects(validated.toString(), init);
 }

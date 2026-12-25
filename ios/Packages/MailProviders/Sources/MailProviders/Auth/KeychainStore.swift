@@ -29,6 +29,33 @@ public enum KeychainError: Error, Sendable, Equatable {
   case unexpectedStatus(OSStatus)
   case invalidData
   case invalidAttribute
+  case invalidBarkCredentials
+}
+
+extension KeychainError: LocalizedError {
+  public var errorDescription: String? {
+    switch self {
+    case .unexpectedStatus(let status):
+      "The iPhone Keychain failed (status \(status)). Unlock the iPhone and try again."
+    case .invalidData:
+      "The Keychain returned unreadable data. Restart Rook and try again."
+    case .invalidAttribute:
+      "The Keychain item could not be stored with the required protection. Restart Rook and try again."
+    case .invalidBarkCredentials:
+      "The Bark encryption key must be exactly 32 characters. Tap Generate to make a new one."
+    }
+  }
+}
+
+/// The two secrets the Bark app shares with the relay.
+public struct BarkCredentials: Codable, Sendable, Equatable {
+  public let addressKey: String
+  public let e2eeKey: String
+
+  public init(addressKey: String, e2eeKey: String) {
+    self.addressKey = addressKey
+    self.e2eeKey = e2eeKey
+  }
 }
 
 public struct KeychainItemAttributes: Sendable, Equatable {
@@ -286,6 +313,7 @@ public final class InMemoryKeychainBacking: KeychainBacking, Sendable {
 public final class KeychainStore: Sendable {
   public static let defaultService = "com.rookmail.Rook.oauth"
   public static let reinstallSentinelKey = "com.rookmail.Rook.keychainInitialized.v1"
+  public static let barkCredentialsAccount = "rook.bark_credentials.v1"
 
   private let backing: any KeychainBacking
   private let service: String
@@ -352,6 +380,72 @@ public final class KeychainStore: Sendable {
       providerSubject: providerSubject
     )
     try backing.delete(service: service, account: account)
+  }
+
+  // MARK: - Bark Credentials
+
+  public static func validateBarkCredentials(_ credentials: BarkCredentials) throws {
+    let address = credentials.addressKey.utf8
+    let isBase64URL: (UInt8) -> Bool = { byte in
+      (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte)
+        || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte)
+        || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+        || byte == UInt8(ascii: "-") || byte == UInt8(ascii: "_")
+    }
+    let key = credentials.e2eeKey.utf8
+    // Bark reads the key as 32 bytes of printable ASCII.
+    let printableASCII: ClosedRange<UInt8> = 0x21...0x7E
+    guard address.count == 43, address.allSatisfy(isBase64URL),
+      key.count == 32, key.allSatisfy(printableASCII.contains)
+    else {
+      throw KeychainError.invalidBarkCredentials
+    }
+  }
+
+  public static func generateBarkE2EEKey() throws -> String {
+    try randomBase64URL(byteCount: 24)
+  }
+
+  public static func generateBarkAddressKey() throws -> String {
+    try randomBase64URL(byteCount: 32)
+  }
+
+  private static func randomBase64URL(byteCount: Int) throws -> String {
+    var bytes = [UInt8](repeating: 0, count: byteCount)
+    let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+    guard status == errSecSuccess else {
+      throw KeychainError.unexpectedStatus(status)
+    }
+    return Data(bytes).base64URLEncodedString()
+  }
+
+  public func saveBarkCredentials(_ credentials: BarkCredentials) throws {
+    try Self.validateBarkCredentials(credentials)
+    try backing.write(
+      try encoder.encode(credentials),
+      service: service,
+      account: Self.barkCredentialsAccount,
+      accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+      synchronizable: false
+    )
+  }
+
+  public func loadBarkCredentials() -> BarkCredentials? {
+    do {
+      guard
+        let data = try backing.read(service: service, account: Self.barkCredentialsAccount)
+      else {
+        return nil
+      }
+      return try decoder.decode(BarkCredentials.self, from: data)
+    } catch {
+      logger.error("Could not read Bark credentials: \(error)")
+      return nil
+    }
+  }
+
+  public func deleteBarkCredentials() throws {
+    try backing.delete(service: service, account: Self.barkCredentialsAccount)
   }
 
   /// Synchronous launch-time reinstall orphan cleanup.

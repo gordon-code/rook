@@ -55,12 +55,25 @@ public enum PushAuthState: String, Codable, Hashable, Sendable {
   case needsReauth = "needs_reauth"
 }
 
+public enum BarkDeliveryMode: String, Codable, Hashable, Sendable, CaseIterable {
+  case passive = "passive"
+  case active = "active"
+}
+
+/// Why push stopped, so Settings can explain it.
+public enum PushNotice: String, Codable, Hashable, Sendable {
+  case barkNeedsSetup
+  case deviceRemoved
+}
+
 public struct AppSettings: Codable, Hashable, Sendable {
   public var pushBadgesEnabled: Bool
   public var sortOrder: SortOrder
   public var autoAdvanceDirection: AutoAdvanceDirection
   public var swipeConfig: SwipeConfig
   public var remoteImagePolicy: RemoteImagePolicy
+  public var barkDeliveryMode: BarkDeliveryMode
+  public var pushNotice: PushNotice?
 
   private static let defaultsKey = "com.rookmail.appSettings.v1"
 
@@ -69,13 +82,41 @@ public struct AppSettings: Codable, Hashable, Sendable {
     sortOrder: SortOrder = .newest,
     autoAdvanceDirection: AutoAdvanceDirection = .older,
     swipeConfig: SwipeConfig = .default,
-    remoteImagePolicy: RemoteImagePolicy = .smartTrackersAndPixels
+    remoteImagePolicy: RemoteImagePolicy = .smartTrackersAndPixels,
+    barkDeliveryMode: BarkDeliveryMode = .passive,
+    pushNotice: PushNotice? = nil
   ) {
     self.pushBadgesEnabled = pushBadgesEnabled
     self.sortOrder = sortOrder
     self.autoAdvanceDirection = autoAdvanceDirection
     self.swipeConfig = swipeConfig
     self.remoteImagePolicy = remoteImagePolicy
+    self.barkDeliveryMode = barkDeliveryMode
+    self.pushNotice = pushNotice
+  }
+
+  /// Every property is optional on disk, so settings saved by an earlier build keep their values.
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let defaults = AppSettings()
+    pushBadgesEnabled =
+      try container.decodeIfPresent(Bool.self, forKey: .pushBadgesEnabled)
+      ?? defaults.pushBadgesEnabled
+    sortOrder =
+      try container.decodeIfPresent(SortOrder.self, forKey: .sortOrder) ?? defaults.sortOrder
+    autoAdvanceDirection =
+      try container.decodeIfPresent(AutoAdvanceDirection.self, forKey: .autoAdvanceDirection)
+      ?? defaults.autoAdvanceDirection
+    swipeConfig =
+      try container.decodeIfPresent(SwipeConfig.self, forKey: .swipeConfig) ?? defaults.swipeConfig
+    remoteImagePolicy =
+      try container.decodeIfPresent(RemoteImagePolicy.self, forKey: .remoteImagePolicy)
+      ?? defaults.remoteImagePolicy
+    barkDeliveryMode =
+      try container.decodeIfPresent(BarkDeliveryMode.self, forKey: .barkDeliveryMode)
+      ?? defaults.barkDeliveryMode
+    // An unknown notice is dropped rather than resetting every preference.
+    pushNotice = try? container.decodeIfPresent(PushNotice.self, forKey: .pushNotice)
   }
 
   public static func load(from defaults: UserDefaults = .standard) -> AppSettings {

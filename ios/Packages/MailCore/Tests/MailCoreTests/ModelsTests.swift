@@ -37,11 +37,6 @@ final class ModelsTests: XCTestCase {
     account.pushAuthState = .active
     XCTAssertEqual(account.authState, .needsReauth)
     XCTAssertEqual(account.pushAuthState, .active)
-    XCTAssertEqual(account.accountHash.count, 16)
-    XCTAssertEqual(
-      account.accountHash,
-      Account.computeAccountHash(provider: .gmail, providerSubject: "sub-123")
-    )
   }
 
   func testDraftFields() {
@@ -337,5 +332,78 @@ final class ModelsTests: XCTestCase {
     XCTAssertFalse(redactedHeaders.contains("sig999"))
     XCTAssertTrue(redactedHeaders.contains("Authorization: Basic [REDACTED]"))
     XCTAssertTrue(redactedHeaders.contains("X-Signature: [REDACTED]"))
+  }
+
+  func testLoggerRedactsBarkAndEnrollmentSecrets() {
+    let keys = [
+      "device_key", "deviceKey", "address_key", "addressKey", "bark_e2ee_key", "barkE2eeKey",
+      "e2ee_key", "e2eeKey", "encryption_key", "encryptionKey", "ciphertext", "enroll_secret",
+      "enrollSecret", "enroll_proof", "enrollProof", "key_pop_signature", "keyPopSignature",
+    ]
+    for key in keys {
+      let redacted = MailLogger.redact("{\"\(key)\": \"s3cr3t-value\"}")
+      XCTAssertFalse(redacted.contains("s3cr3t-value"), "\(key) was not redacted")
+      XCTAssertEqual(redacted, "{\"\(key)\": \"[REDACTED]\"}")
+    }
+
+    let fragment = MailLogger.redact("open https://example.com/setup#enroll-abc123 now")
+    XCTAssertEqual(fragment, "open https://example.com/setup#[REDACTED] now")
+
+    let address = MailLogger.redact("GET https://relay.example.com/bark/aB3_x-secretKey/register")
+    XCTAssertEqual(address, "GET https://relay.example.com/bark/[REDACTED]/register")
+  }
+
+  func testBadgeCountParser() {
+    // The relay's side of this text is asserted in worker/test/barkClient.test.ts.
+    XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "Rook unread: 3"), 3)
+    XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "Rook unread: 5"), 5)
+    XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "Rook unread: 0"), 0)
+    XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "  rook UNREAD:12\n"), 12)
+    XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "42"), 42)
+    XCTAssertEqual(BadgeCountParser.parseUnreadCount(from: "999999"), 99_999)
+    XCTAssertEqual(
+      BadgeCountParser.parseUnreadCount(from: "Rook unread: 99999999999999999999999"),
+      99_999
+    )
+    XCTAssertNil(BadgeCountParser.parseUnreadCount(from: "-3"))
+    XCTAssertNil(BadgeCountParser.parseUnreadCount(from: "Your 2FA code is 123456"))
+    XCTAssertNil(BadgeCountParser.parseUnreadCount(from: "Rook unread: 5 and more"))
+    XCTAssertNil(BadgeCountParser.parseUnreadCount(from: "Rook unread:"))
+    XCTAssertNil(BadgeCountParser.parseUnreadCount(from: "\u{0663}"))
+    XCTAssertNil(BadgeCountParser.parseUnreadCount(from: ""))
+  }
+
+  func testAppSettingsDecodesSettingsWithoutPushFields() throws {
+    let legacy = """
+      {"pushBadgesEnabled":true,"sortOrder":"sender","autoAdvanceDirection":"newer",
+       "swipeConfig":{"leading":"archive","trailing":["delete"]},"remoteImagePolicy":"block_all"}
+      """
+    let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacy.utf8))
+    XCTAssertEqual(
+      decoded,
+      AppSettings(
+        pushBadgesEnabled: true,
+        sortOrder: .sender,
+        autoAdvanceDirection: .newer,
+        swipeConfig: SwipeConfig(leading: .archive, trailing: [.delete]),
+        remoteImagePolicy: .blockAll,
+        barkDeliveryMode: .passive,
+        pushNotice: nil
+      )
+    )
+
+    let unknownNotice = try JSONDecoder().decode(
+      AppSettings.self,
+      from: Data(#"{"sortOrder":"oldest","pushNotice":"somethingNew"}"#.utf8)
+    )
+    XCTAssertNil(unknownNotice.pushNotice)
+    XCTAssertEqual(unknownNotice.sortOrder, .oldest)
+
+    let current = AppSettings(barkDeliveryMode: .active, pushNotice: .deviceRemoved)
+    let roundTripped = try JSONDecoder().decode(
+      AppSettings.self,
+      from: JSONEncoder().encode(current)
+    )
+    XCTAssertEqual(roundTripped, current)
   }
 }

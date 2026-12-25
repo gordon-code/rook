@@ -1,9 +1,21 @@
-import { APNS_TOKEN_REGEX } from "./apns/client";
-import { handleChallenge, handleRegister } from "./auth/appAttest";
-import { verifySignedDeviceRequest } from "./auth/deviceAuth";
-import { computeWebhookLookupKey, logSecurityEvent } from "./crypto";
+import { hasUnnormalizedPath, verifySignedDeviceRequest } from "./auth/deviceAuth";
+import {
+  handleChallenge,
+  handleRegister,
+  retireDevice,
+  retireRevokedDevices,
+  revokeDevice,
+} from "./auth/deviceRegister";
+import { handleBarkRequest } from "./bark/server";
+import {
+  BARK_ADDRESS_KEY_REGEX,
+  BARK_E2EE_KEY_REGEX,
+  computeBarkLookup,
+  computeWebhookLookupKey,
+  logSecurityEvent,
+} from "./crypto";
 import { ApnsAuthDO } from "./do/ApnsAuthDO";
-import { UserRelayDO } from "./do/UserRelayDO";
+import { UserRelayDO, type BarkTestResult } from "./do/UserRelayDO";
 import { GmailWebhookError, verifyGmailPubSubRequest } from "./providers/gmail";
 import {
   handleGraphValidationHandshake,
@@ -17,6 +29,173 @@ const DELETE_ACCOUNT_PATH_REGEX = /^\/v1\/accounts\/([A-Za-z0-9_-]{1,128})$/;
 const CRON_DEVICE_BATCH_SIZE = 20;
 const MAX_CRON_DEVICES_PER_TICK = 400;
 const CRON_RENEWAL_LOOKAHEAD_SECONDS = 86_400;
+const DEVICE_INACTIVITY_SECONDS = 30 * 86_400;
+const CRON_RETIRE_BATCH_SIZE = 20;
+
+const OAUTH_REDIRECTS: Record<string, string> = {
+  "/oauth/google/worker": "com.rookmail.rook://oauth/google/worker",
+  "/oauth/microsoft/worker": "com.rookmail.rook://oauth/microsoft/worker",
+};
+const OAUTH_STATE_REGEX = /^[A-Za-z0-9_-]{32,128}$/;
+const OAUTH_CODE_REGEX = /^[\x21-\x7e]{1,2048}$/;
+const OAUTH_ERROR_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
+
+const BARK_TEST_ERROR_STATUS: Record<string, number> = {
+  invalid_config: 400,
+  rate_limited: 429,
+  push_key_rejected: 502,
+  upstream_error: 502,
+  network_error: 502,
+  timeout: 504,
+};
+
+function oauthError(status: 400 | 404): Response {
+  return Response.json(
+    { error: status === 400 ? "invalid_request" : "not_found" },
+    { status, headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
+  );
+}
+
+// Hands the provider's answer to the app's custom scheme. Only the allowlisted parameters are
+// forwarded, re-encoded; query strings and URLs are never logged.
+function handleOAuthRedirect(request: Request, url: URL): Response {
+  const target = Object.hasOwn(OAUTH_REDIRECTS, url.pathname)
+    ? OAUTH_REDIRECTS[url.pathname]
+    : undefined;
+  if (!target || request.method !== "GET" || hasUnnormalizedPath(request.url, url.pathname)) {
+    return oauthError(404);
+  }
+
+  const params = url.searchParams;
+  if (["state", "code", "error"].some((name) => params.getAll(name).length > 1)) {
+    return oauthError(400);
+  }
+  const state = params.get("state");
+  const code = params.get("code");
+  const error = params.get("error");
+  if (state === null || !OAUTH_STATE_REGEX.test(state) || (code === null) === (error === null)) {
+    return oauthError(400);
+  }
+
+  let forwarded: URLSearchParams;
+  if (code !== null && OAUTH_CODE_REGEX.test(code)) {
+    forwarded = new URLSearchParams({ state, code });
+  } else if (error !== null && OAUTH_ERROR_REGEX.test(error)) {
+    forwarded = new URLSearchParams({ state, error });
+  } else {
+    return oauthError(400);
+  }
+
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: `${target}?${forwarded.toString()}`,
+      "Cache-Control": "no-store, no-cache, max-age=0, private",
+      Pragma: "no-cache",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": "default-src 'none'",
+      "X-Content-Type-Options": "nosniff",
+      "X-Robots-Tag": "noindex, nofollow",
+    },
+  });
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function serviceUnavailable(event: string, deviceId: string, err: unknown): Response {
+  logSecurityEvent({
+    event,
+    outcome: "error",
+    reason: err instanceof Error ? err.message : "unavailable",
+    deviceId,
+    statusCode: 503,
+  });
+  return Response.json({ error: "service_unavailable" }, { status: 503 });
+}
+
+async function handleSaveBarkConfig(
+  env: Env,
+  deviceId: string,
+  bodyText: string,
+): Promise<Response> {
+  const body = parseJsonObject(bodyText);
+  if (!body) {
+    return Response.json({ error: "invalid_json" }, { status: 400 });
+  }
+  const { address_key: addressKey, e2ee_key: e2eeKey } = body;
+  const deliveryMode = body["delivery_mode"] === undefined ? "passive" : body["delivery_mode"];
+  if (
+    typeof addressKey !== "string" ||
+    !BARK_ADDRESS_KEY_REGEX.test(addressKey) ||
+    typeof e2eeKey !== "string" ||
+    !BARK_E2EE_KEY_REGEX.test(e2eeKey) ||
+    (deliveryMode !== "passive" && deliveryMode !== "active")
+  ) {
+    return Response.json({ error: "invalid_bark_config" }, { status: 400 });
+  }
+
+  const unknownDevice = Response.json({ error: "unknown_device" }, { status: 401 });
+  let replaced: Array<{ device_id: string }>;
+  try {
+    const keyLookup = await computeBarkLookup(env.WEBHOOK_LOOKUP_HMAC_KEY, "address", addressKey);
+    const stub = env.USER_RELAY_DO.get(env.USER_RELAY_DO.idFromName(deviceId));
+    if (!(await stub.setBarkConfig({ e2eeKey, deliveryMode }, deviceId, keyLookup))) {
+      return unknownDevice;
+    }
+
+    // One transaction: a device revoked meanwhile revokes nobody.
+    const [saved, revoked] = await env.DB.batch<{ device_id: string }>([
+      env.DB.prepare(
+        "UPDATE device_public_keys SET bark_key_lookup = ? WHERE device_id = ? AND revoked_at IS NULL",
+      ).bind(keyLookup, deviceId),
+      env.DB.prepare(
+        `UPDATE device_public_keys SET revoked_at = ?1
+         WHERE bark_key_lookup = ?2 AND device_id != ?3 AND revoked_at IS NULL
+           AND EXISTS (
+             SELECT 1 FROM device_public_keys WHERE device_id = ?3 AND revoked_at IS NULL
+           )
+         RETURNING device_id`,
+      ).bind(Math.floor(Date.now() / 1000), keyLookup, deviceId),
+    ]);
+    if (saved?.meta.changes === 0) {
+      return unknownDevice;
+    }
+    replaced = revoked?.results ?? [];
+  } catch (err) {
+    return serviceUnavailable("bark_config_save_failed", deviceId, err);
+  }
+
+  // Older copies of this setup are gone before the app enrolls accounts.
+  await retireRevokedDevices(env, replaced);
+  return Response.json({ ok: true }, { status: 200 });
+}
+
+function barkTestResponse(result: BarkTestResult): Response {
+  switch (result.status) {
+    case "ok":
+      return Response.json({ ok: true }, { status: 200 });
+    case "not_configured":
+    case "not_connected":
+      return Response.json({ error: result.status }, { status: 400 });
+    case "invalid_token":
+      return Response.json({ error: result.reason }, { status: 422 });
+    case "error":
+      return Response.json(
+        { error: result.reason },
+        { status: BARK_TEST_ERROR_STATUS[result.reason] ?? 502 },
+      );
+  }
+}
 
 export async function checkRateLimit(env: Env, key: string): Promise<Response | null> {
   const result = await env.ENROLL_RATE_LIMITER.limit({ key });
@@ -52,35 +231,12 @@ export default {
       return Response.json({ status: "ok" }, { status: 200 });
     }
 
-    if (
-      request.method === "GET" &&
-      url.pathname === "/.well-known/apple-app-site-association"
-    ) {
-      return new Response(
-        JSON.stringify({
-          webcredentials: {
-            apps: [`${env.APNS_TEAM_ID}.${env.APNS_BUNDLE_ID}`],
-          },
-        }),
-        {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json",
-            "Cache-Control": "public, max-age=300",
-          },
-        },
-      );
+    if (url.pathname.startsWith("/bark/")) {
+      return handleBarkRequest(request, env);
     }
 
     if (url.pathname.startsWith("/oauth/")) {
-      return new Response(JSON.stringify({ error: "not_found" }), {
-        status: 404,
-        headers: {
-          "Content-Type": "application/json",
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer",
-        },
-      });
+      return handleOAuthRedirect(request, url);
     }
 
     if (request.method === "GET" && url.pathname === "/v1/devices/challenge") {
@@ -105,39 +261,49 @@ export default {
       return handleRegister(request, env);
     }
 
-    if (request.method === "PUT" && url.pathname === "/v1/devices/me/apns-token") {
+    if (request.method === "PUT" && url.pathname === "/v1/devices/me/bark") {
       const auth = await verifySignedDeviceRequest(request, env);
       if (!auth.ok) {
         return auth.response;
       }
+      return handleSaveBarkConfig(env, auth.context.deviceId, auth.context.bodyText);
+    }
 
-      let body: { apns_token?: unknown };
-      try {
-        const parsed: unknown = JSON.parse(auth.context.bodyText);
-        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return Response.json({ error: "invalid_json" }, { status: 400 });
-        }
-        body = parsed;
-      } catch {
-        return Response.json({ error: "invalid_json" }, { status: 400 });
+    if (request.method === "DELETE" && url.pathname === "/v1/devices/me/bark") {
+      const auth = await verifySignedDeviceRequest(request, env);
+      if (!auth.ok) {
+        return auth.response;
       }
-
-      if (typeof body.apns_token !== "string" || !APNS_TOKEN_REGEX.test(body.apns_token)) {
-        logSecurityEvent({
-          event: "apns_token_rejected",
-          outcome: "deny",
-          reason: "invalid_apns_token_format",
-          deviceId: auth.context.deviceId,
-          path: url.pathname,
-          statusCode: 400,
-        });
-        return Response.json({ error: "invalid_apns_token" }, { status: 400 });
-      }
-
       const stub = env.USER_RELAY_DO.get(
         env.USER_RELAY_DO.idFromName(auth.context.deviceId),
       );
-      await stub.setApnsToken(body.apns_token, undefined, auth.context.deviceId);
+      await stub.clearBarkConfig(auth.context.deviceId);
+      return Response.json({ ok: true }, { status: 200 });
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/devices/me/bark/test") {
+      const auth = await verifySignedDeviceRequest(request, env);
+      if (!auth.ok) {
+        return auth.response;
+      }
+      const stub = env.USER_RELAY_DO.get(
+        env.USER_RELAY_DO.idFromName(auth.context.deviceId),
+      );
+      return barkTestResponse(await stub.sendTestBarkPush(auth.context.deviceId));
+    }
+
+    if (request.method === "DELETE" && url.pathname === "/v1/devices/me") {
+      const auth = await verifySignedDeviceRequest(request, env);
+      if (!auth.ok) {
+        return auth.response;
+      }
+      const { deviceId } = auth.context;
+      try {
+        await revokeDevice(env, deviceId);
+      } catch (err) {
+        return serviceUnavailable("device_revoke_failed", deviceId, err);
+      }
+      await retireRevokedDevices(env, [{ device_id: deviceId }]);
       return Response.json({ ok: true }, { status: 200 });
     }
 
@@ -149,8 +315,8 @@ export default {
       const stub = env.USER_RELAY_DO.get(
         env.USER_RELAY_DO.idFromName(auth.context.deviceId),
       );
-      const accounts = await stub.listAccountStatuses();
-      return Response.json({ accounts }, { status: 200 });
+      const { accounts, barkConfigured } = await stub.getDeviceStatus();
+      return Response.json({ accounts, barkConfigured }, { status: 200 });
     }
 
     if (request.method === "POST" && url.pathname === "/v1/accounts") {
@@ -359,6 +525,34 @@ export default {
     await env.DB.prepare("DELETE FROM replay_nonces WHERE expires_at <= ?")
       .bind(nowSec)
       .run();
+
+    // Retire devices the owner revoked and devices silent for too long, before the sweep
+    const lapsed = await env.DB.prepare(
+      "SELECT device_id, revoked_at FROM device_public_keys WHERE revoked_at IS NOT NULL OR last_seen_at < ? LIMIT ?",
+    )
+      .bind(nowSec - DEVICE_INACTIVITY_SECONDS, CRON_RETIRE_BATCH_SIZE)
+      .all<{ device_id: string; revoked_at: number | null }>();
+    await Promise.allSettled(
+      lapsed.results.map(async (row) => {
+        const reason = row.revoked_at === null ? "inactive" : "revoked";
+        try {
+          await retireDevice(env, row.device_id);
+          logSecurityEvent({
+            event: "device_retired",
+            outcome: "allow",
+            reason,
+            deviceId: row.device_id,
+          });
+        } catch (err) {
+          logSecurityEvent({
+            event: "device_retire_failed",
+            outcome: "error",
+            reason: err instanceof Error ? err.message : "retire_error",
+            deviceId: row.device_id,
+          });
+        }
+      }),
+    );
 
     // 2. Prioritize devices with due watch/subscription renewals (via idx_webhook_routes_status_renewal),
     // then include remaining registered/routed devices up to MAX_CRON_DEVICES_PER_TICK.

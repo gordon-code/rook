@@ -9,6 +9,11 @@ new_sqlite_classes = ["UserRelayDO", "ApnsAuthDO"]
 [triggers]
 crons = ["0 3 * * *"]
 
+# Invocation logs record request URLs, and Bark's carry the address key and push token.
+[observability.logs]
+enabled = true
+invocation_logs = false
+
 # Top-level dev defaults for local vitest / wrangler dev
 [[d1_databases]]
 binding = "DB"
@@ -29,11 +34,13 @@ simple = { limit = 30, period = 60 }
 
 [vars]
 ENVIRONMENT = "dev"
-APNS_HOST = "https://api.sandbox.push.apple.com"
-ALLOW_SIMULATOR_ATTEST_BYPASS = "false"
-APNS_KEY_ID = "PLACEHOLDER_APNS_KEY_ID"
-APNS_TEAM_ID = "PLACEHOLDER_TEAM_ID"
-APNS_BUNDLE_ID = "com.rookmail.Rook"
+# Pushes go to the Bark app with the key its developer publishes; these identifiers are public.
+APNS_HOST = "https://api.push.apple.com"
+APNS_KEY_ID = "LH4T9V5U4R"
+APNS_TEAM_ID = "5U8LBRXG3A"
+APNS_BUNDLE_ID = "me.fin.bark"
+MAX_ENROLLED_DEVICES = "5"
+ENROLLMENT_ENABLED = "true"
 WORKER_BASE_URL = "https://dev-relay.example.com"
 GMAIL_WEBHOOK_AUDIENCE = "https://dev-relay.example.com/webhooks/gmail"
 PUBSUB_PUSH_SA_EMAIL = "rook-pubsub@placeholder-project.iam.gserviceaccount.com"
@@ -64,11 +71,12 @@ simple = { limit = 30, period = 60 }
 
 [env.dev.vars]
 ENVIRONMENT = "dev"
-APNS_HOST = "https://api.sandbox.push.apple.com"
-ALLOW_SIMULATOR_ATTEST_BYPASS = "false"
-APNS_KEY_ID = "PLACEHOLDER_APNS_KEY_ID"
-APNS_TEAM_ID = "PLACEHOLDER_TEAM_ID"
-APNS_BUNDLE_ID = "com.rookmail.Rook"
+APNS_HOST = "https://api.push.apple.com"
+APNS_KEY_ID = "LH4T9V5U4R"
+APNS_TEAM_ID = "5U8LBRXG3A"
+APNS_BUNDLE_ID = "me.fin.bark"
+MAX_ENROLLED_DEVICES = "5"
+ENROLLMENT_ENABLED = "true"
 WORKER_BASE_URL = "https://dev-relay.example.com"
 GMAIL_WEBHOOK_AUDIENCE = "https://dev-relay.example.com/webhooks/gmail"
 PUBSUB_PUSH_SA_EMAIL = "rook-pubsub@placeholder-project.iam.gserviceaccount.com"
@@ -100,10 +108,11 @@ simple = { limit = 30, period = 60 }
 [env.prod.vars]
 ENVIRONMENT = "prod"
 APNS_HOST = "https://api.push.apple.com"
-ALLOW_SIMULATOR_ATTEST_BYPASS = "false"
-APNS_KEY_ID = "PLACEHOLDER_APNS_KEY_ID"
-APNS_TEAM_ID = "PLACEHOLDER_TEAM_ID"
-APNS_BUNDLE_ID = "com.rookmail.Rook"
+APNS_KEY_ID = "LH4T9V5U4R"
+APNS_TEAM_ID = "5U8LBRXG3A"
+APNS_BUNDLE_ID = "me.fin.bark"
+MAX_ENROLLED_DEVICES = "5"
+ENROLLMENT_ENABLED = "true"
 WORKER_BASE_URL = "https://relay.example.com"
 GMAIL_WEBHOOK_AUDIENCE = "https://relay.example.com/webhooks/gmail"
 PUBSUB_PUSH_SA_EMAIL = "rook-pubsub@placeholder-project.iam.gserviceaccount.com"

@@ -63,7 +63,7 @@ final class RookUITests: XCTestCase {
     }
     app.buttons["settings-button"].tap()
     let autoAdvancePicker = app.buttons["settings-auto-advance-picker"]
-    XCTAssertTrue(autoAdvancePicker.waitForExistence(timeout: 5))
+    XCTAssertTrue(scrollUntilHittable(autoAdvancePicker, direction: .up))
     autoAdvancePicker.tap()
     app.buttons["Newer Message"].tap()
     app.buttons["settings-done-button"].tap()
@@ -79,7 +79,8 @@ final class RookUITests: XCTestCase {
       app.navigationBars.buttons.element(boundBy: 0).tap()
     }
     app.buttons["settings-button"].tap()
-    app.buttons["settings-auto-advance-picker"].tap()
+    XCTAssertTrue(scrollUntilHittable(autoAdvancePicker, direction: .up))
+    autoAdvancePicker.tap()
     app.buttons["Back to List"].tap()
     app.buttons["settings-done-button"].tap()
 
@@ -263,6 +264,44 @@ final class RookUITests: XCTestCase {
     ).firstMatch
     XCTAssertTrue(fullBody.waitForExistence(timeout: 10))
     XCTAssertFalse(retryButton.exists)
+  }
+
+  // MARK: - Flow 7: Bark Push Settings
+
+  func testFlow7BarkPushSettingsRenderAndGenerateKey() {
+    waitForInboxReady()
+    app.buttons["settings-button"].tap()
+
+    // Listed top to bottom, so each one is reached by scrolling further down.
+    let controls = [
+      app.secureTextFields["settings-enroll-secret-field"],
+      app.buttons["settings-bark-add-button"],
+      app.secureTextFields["settings-bark-e2ee-key-field"],
+      app.buttons["settings-bark-e2ee-reveal-toggle"],
+      app.buttons["settings-bark-generate-key-button"],
+      app.buttons["settings-bark-delivery-picker"],
+      app.buttons["settings-bark-save-button"],
+      app.buttons["settings-bark-test-button"],
+    ]
+    for control in controls {
+      XCTAssertTrue(scrollUntilHittable(control, direction: .up), "\(control) is not reachable")
+      // Checked while on screen, because the list drops rows that scroll away.
+      if control.identifier == "settings-bark-add-button" {
+        XCTAssertFalse(control.isEnabled, "No address yet")
+        XCTAssertTrue(app.staticTexts["Save Bark Settings first to get the address."].exists)
+      }
+    }
+    XCTAssertFalse(app.buttons["settings-bark-save-button"].isEnabled, "No key yet")
+    XCTAssertFalse(app.buttons["settings-bark-test-button"].isEnabled, "Not enrolled")
+
+    let generate = app.buttons["settings-bark-generate-key-button"]
+    XCTAssertTrue(scrollUntilHittable(generate, direction: .down))
+    generate.tap()
+
+    let revealedKey = app.textFields["settings-bark-e2ee-key-field"]
+    XCTAssertTrue(revealedKey.waitForExistence(timeout: 5))
+    XCTAssertEqual((revealedKey.value as? String)?.count, 32)
+    XCTAssertTrue(app.staticTexts["Not saved yet"].exists)
   }
 
   private enum ScrollDirection {

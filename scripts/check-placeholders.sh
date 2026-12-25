@@ -35,7 +35,7 @@ from pathlib import Path
 project_path, wrangler_path, info_path, entitlements_path = sys.argv[1:]
 
 HOSTS = {"dev-relay.example.com", "relay.example.com"}
-URL_HOSTS = HOSTS | {"api.push.apple.com", "api.sandbox.push.apple.com", "api.day.app"}
+URL_HOSTS = HOSTS | {"api.push.apple.com"}
 UUIDS = {f"00000000-0000-0000-0000-00000000000{n}" for n in range(3)}
 # Microsoft's shared tenant for personal accounts; the same for every app.
 PUBLIC_UUIDS = {"9188040d-6c67-4c5b-b112-36a304b66dad"}
@@ -47,24 +47,33 @@ PLACEHOLDERS = {
     "GOOGLE_WORKER_CLIENT_ID": "PLACEHOLDER_GOOGLE_WORKER_CLIENT_ID.apps.googleusercontent.com",
     "MICROSOFT_IOS_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
     "MICROSOFT_WORKER_CLIENT_ID": "00000000-0000-0000-0000-000000000002",
-    "APNS_KEY_ID": "PLACEHOLDER_APNS_KEY_ID",
-    "APNS_TEAM_ID": "PLACEHOLDER_TEAM_ID",
-}
-TEMPLATES = {
-    "aps-environment": "$(APS_ENVIRONMENT)",
-    "com.apple.developer.devicecheck.appattest-environment": "$(APP_ATTEST_ENVIRONMENT)",
+    # The Bark app's published push identifiers and Apple's production host. They are public
+    # and the same for every deployment, so they are required as they are.
+    "APNS_HOST": "https://api.push.apple.com",
+    "APNS_KEY_ID": "LH4T9V5U4R",
+    "APNS_TEAM_ID": "5U8LBRXG3A",
+    "APNS_BUNDLE_ID": "me.fin.bark",
 }
 GOOGLE_CLOUD_KEYS = {"PUBSUB_PUSH_SA_EMAIL", "PUBSUB_SUBSCRIPTION_NAME", "GMAIL_PUBSUB_TOPIC"}
 
 IOS_IDS = [key for key in PLACEHOLDERS if not key.startswith("APNS_")]
 REQUIRED_IOS = [*IOS_IDS, "WORKER_HOST"]
-REQUIRED_WORKER = ["GOOGLE_WORKER_CLIENT_ID", "MICROSOFT_WORKER_CLIENT_ID", "WORKER_BASE_URL"]
+REQUIRED_WORKER = [
+    "GOOGLE_WORKER_CLIENT_ID",
+    "MICROSOFT_WORKER_CLIENT_ID",
+    "WORKER_BASE_URL",
+    "APNS_HOST",
+    "APNS_KEY_ID",
+    "APNS_TEAM_ID",
+    "APNS_BUNDLE_ID",
+]
 
 FORBIDDEN_IOS = {
     "configFiles",
     "include",
     "DEVELOPMENT_TEAM",
     "DevelopmentTeam",
+    "entitlements",
     "PROVISIONING_PROFILE",
     "PROVISIONING_PROFILE_SPECIFIER",
 }
@@ -112,16 +121,17 @@ def check_common(source, data):
 
     for path, key, value in walk(data):
         text = str(value)
-        if key in PLACEHOLDERS and text not in (PLACEHOLDERS[key], f"$({key})"):
-            fail(path, "must stay on its placeholder")
-        if key in TEMPLATES and text != TEMPLATES[key]:
-            fail(path, f"must be {TEMPLATES[key]}")
+        if key in PLACEHOLDERS:
+            # The APNS_ values reach the Worker as written, so a variable would not be expanded.
+            allowed = {PLACEHOLDERS[key]}
+            if not key.startswith("APNS_"):
+                allowed.add(f"$({key})")
+            if text not in allowed:
+                fail(path, "must stay on its placeholder")
         if key == "WORKER_HOST" and text not in HOSTS | {"$(WORKER_HOST)"}:
             fail(path, "must be an example.com placeholder host")
         if key in GOOGLE_CLOUD_KEYS and "placeholder-project" not in text:
             fail(path, "must use placeholder-project")
-        if key == "com.apple.developer.associated-domains" and text != "webcredentials:$(WORKER_HOST)":
-            fail(path, "must use $(WORKER_HOST)")
         if key == "CFBundleURLSchemes" and text not in URL_SCHEMES:
             fail(path, "unexpected URL scheme")
         if any(match.lower() not in UUIDS for match in UUID.findall(text)):
@@ -166,25 +176,32 @@ for path, key, value in walk(info):
         errors.append(f"{info_path}: {'.'.join(map(str, path))}: must be $({key})")
 
 if Path(entitlements_path).exists():
-    with open(entitlements_path, "rb") as handle:
-        check_common(entitlements_path, plistlib.load(handle))
+    errors.append(f"{entitlements_path}: must not exist")
 
 with open(wrangler_path, "rb") as handle:
     wrangler = tomllib.load(handle)
 check_common(wrangler_path, wrangler)
 for path, key, value in walk(wrangler):
+    # A bundle ID, although it reads like a hostname.
+    if key == "APNS_BUNDLE_ID" and value == PLACEHOLDERS[key]:
+        continue
     if isinstance(value, str) and (HEX_ID.match(value) or BARE_HOST.match(value)) and value not in HOSTS:
         errors.append(f"{wrangler_path}: {'.'.join(map(str, path))}: looks like a real ID or hostname")
 for path, key, value in all_keys(wrangler):
     where = f"{wrangler_path}: {'.'.join(map(str, path))}"
     if FORBIDDEN_WORKER.match(key):
         errors.append(f"{where}: must not be in the tracked file")
-    if key == "ALLOW_SIMULATOR_ATTEST_BYPASS" and value != "false":
-        errors.append(f'{where}: must be "false"')
     if key == "database_id" and value not in UUIDS:
         errors.append(f"{where}: must be a placeholder UUID")
 scopes = {"top level": wrangler, **{f"env.{k}": v for k, v in wrangler.get("env", {}).items()}}
 for name, scope in scopes.items():
+    # Invocation logs and traces record request URLs, and Bark's carry the key and push token.
+    if name == "top level" or "observability" in scope:
+        observability = scope.get("observability", {})
+        if observability.get("logs", {}).get("invocation_logs") is not False:
+            errors.append(f"{wrangler_path} {name}: observability.logs.invocation_logs must be false")
+        if "traces" in observability:
+            errors.append(f"{wrangler_path} {name}: observability.traces must not be set")
     require(f"{wrangler_path} {name}", scope.get("vars", {}), REQUIRED_WORKER)
     for database in scope.get("d1_databases", []) or [{}]:
         if "database_id" not in database:

@@ -5,10 +5,18 @@ export type ProviderKind = "gmail" | "graph";
 
 export type AccountStatus = "active" | "reauth_required";
 
-export type ApnsSendResult =
+export type PushSendResult =
   | { status: "ok" }
   | { status: "invalid_token"; reason: string }
   | { status: "error"; httpStatus: number; reason: string };
+
+export type BarkDeliveryMode = "passive" | "active";
+
+// The relay never stores the Bark address key, only its HMAC.
+export interface BarkConfig {
+  e2eeKey: string;
+  deliveryMode: BarkDeliveryMode;
+}
 
 export interface SecurityAuditEvent {
   event: string;
@@ -33,7 +41,6 @@ export interface Env {
   ENROLL_RATE_LIMITER: RateLimit;
 
   ENVIRONMENT: string;
-  ALLOW_SIMULATOR_ATTEST_BYPASS: string;
 
   TOKEN_ENCRYPTION_KEY_V1: string;
   TOKEN_ENCRYPTION_KEY_V2?: string;
@@ -44,6 +51,11 @@ export interface Env {
   APNS_KEY_ID: string;
   APNS_TEAM_ID: string;
   APNS_BUNDLE_ID: string;
+
+  // Device enrollment
+  ENROLL_SECRET?: string;
+  MAX_ENROLLED_DEVICES?: string;
+  ENROLLMENT_ENABLED?: string;
 
   // Optional provider & OAuth bindings
   WORKER_BASE_URL?: string;
@@ -84,7 +96,7 @@ export type RegisterAccountResult =
     }
   | {
       ok: false;
-      status: 400 | 403 | 409 | 502;
+      status: 400 | 401 | 403 | 409 | 502;
       error: string;
     };
 
