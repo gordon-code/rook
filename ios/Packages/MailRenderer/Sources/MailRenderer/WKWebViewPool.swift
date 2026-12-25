@@ -178,6 +178,8 @@ public final class PooledWebView: NSObject, WKNavigationDelegate, WKUIDelegate {
   private var loadGeneration: UInt64 = 0
   private var isResettingToBlank = false
   private var activeNavigation: WKNavigation?
+  /// True from the first `load` until a purge completes with no newer `load` or reset.
+  private var holdsContent = false
 
   public init(
     cidHandler: CIDSchemeHandler = CIDSchemeHandler(),
@@ -222,6 +224,7 @@ public final class PooledWebView: NSObject, WKNavigationDelegate, WKUIDelegate {
   ) async -> SanitizedHTML {
     loadGeneration &+= 1
     let generation = loadGeneration
+    holdsContent = true
 
     if let previous = activeMessageNonce {
       cidHandler.revokeMessageNonce(previous)
@@ -299,10 +302,18 @@ public final class PooledWebView: NSObject, WKNavigationDelegate, WKUIDelegate {
       activeMessageNonce = nil
     }
 
-    webView.stopLoading()
     webView.overrideUserInterfaceStyle = .unspecified
     webView.configuration.userContentController.removeAllContentRuleLists()
     activeContentRuleListIdentifier = nil
+
+    // With nothing loaded since the last purge there is no content or site data to remove.
+    // WebKit suspends the process of an idle web view, and a purge waits for that process.
+    guard holdsContent else {
+      return
+    }
+    let generation = loadGeneration
+
+    webView.stopLoading()
     isResettingToBlank = true
     if let blankURL = URL(string: "about:blank") {
       webView.load(URLRequest(url: blankURL))
@@ -311,6 +322,9 @@ public final class PooledWebView: NSObject, WKNavigationDelegate, WKUIDelegate {
     let dataStore = webView.configuration.websiteDataStore
     let types = WKWebsiteDataStore.allWebsiteDataTypes()
     await dataStore.removeData(ofTypes: types, modifiedSince: .distantPast)
+    if generation == loadGeneration {
+      holdsContent = false
+    }
   }
 
   // MARK: - WKNavigationDelegate

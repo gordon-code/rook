@@ -463,6 +463,33 @@ final class DarkModeWebViewTests: XCTestCase {
     XCTAssertEqual(pool.idleCount, 2)
   }
 
+  func testReturningWebViewPurgesSiteDataAfterEveryLoad() async throws {
+    let pool = WKWebViewPool(maxIdleCount: 1)
+    let cookie = try XCTUnwrap(
+      HTTPCookie(properties: [
+        .name: "tracker", .value: "1", .domain: "example.com", .path: "/",
+      ])
+    )
+
+    // The second round reuses a web view whose previous content was already purged
+    for round in 1...2 {
+      let pooled = await pool.checkout()
+      _ = await pooled.load(
+        rawHTML: "<p>Hello</p>",
+        policy: .blockAll,
+        messageNonce: "round-\(round)"
+      )
+      let cookieStore = pooled.webView.configuration.websiteDataStore.httpCookieStore
+      await cookieStore.setCookie(cookie)
+      let cookiesBefore = await cookieStore.allCookies()
+      XCTAssertEqual(cookiesBefore.count, 1, "round \(round)")
+
+      await pool.returnWebView(pooled)
+      let cookiesAfter = await cookieStore.allCookies()
+      XCTAssertTrue(cookiesAfter.isEmpty, "round \(round)")
+    }
+  }
+
   private static func parseRGBString(_ str: String) -> [Double]? {
     guard let start = str.firstIndex(of: "("),
       let end = str.lastIndex(of: ")")
