@@ -16,8 +16,9 @@
   ],
   "packageRules": [
     {
-      "description": "A tool that workflows download and run needs a human to read its release notes first.",
+      "description": "A tool that workflows download and run needs a human to read its release notes first. Its own group keeps it from turning off automerge for every other update.",
       "matchManagers": ["custom.regex"],
+      "groupName": "CI tools",
       "automerge": false
     },
     {

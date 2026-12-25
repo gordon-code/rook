@@ -52,7 +52,7 @@ Install [prek](https://github.com/j178/prek), [uv](https://docs.astral.sh/uv/) a
 
 ## CI Workflows
 
-Every workflow runs on pushes to `main`, on pull requests to `main`, and on demand. Three gate jobs are the ones to require before merging: `security`, `ios`, and `worker`. Each gate is always created, so it can be required even when its checks are skipped. After retargeting a pull request to `main`, push to it or close and reopen it so the gates run.
+Every workflow runs on pushes to `main`, on pull requests to `main`, and on demand; Security CI also covers pull requests to other branches. Three gate jobs are the ones to require before merging: `security`, `ios`, and `worker`. Each gate is always created, so it can be required even when its checks are skipped. After retargeting a pull request to `main`, push to it or close and reopen it so the gates run.
 
 - **`.github/workflows/security-ci.yml`** (gate `security`): Runs on every PR; repeats the secret, placeholder and WebKit store checks from `prek.toml` over all tracked files and the PR's commits.
 - **`.github/workflows/worker-ci.yml`** (gate `worker`): A `changes` job skips the checks on a pull request that touches nothing under `worker/` or this workflow; otherwise `worker-checks` runs `npm ci`, `typecheck`, `lint`, and `test` on `ubuntu-latest`.

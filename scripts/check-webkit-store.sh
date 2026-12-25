@@ -24,6 +24,7 @@ OUTSIDE_POOL=(
   "a web view configuration or data store|WKWebViewConfiguration|WKWebsiteDataStore"
   "a web view created directly|WKWebView *(\\. *init *)?\\("
   "a web view created with .init|: *WKWebView *= *\\. *init"
+  "a web view subclass|class +[A-Za-z0-9_]+ *: *WKWebView([^[:alnum:]_]|\$)"
   "a web view returned with .init|-> *WKWebView *[?!]? *\\{ *(return +)?\\. *init"
   "a SwiftUI web view or page|(^|[^[:alnum:]_])(WebView|WebPage) *(\\. *(init|Configuration) *)?\\("
 )
