@@ -490,6 +490,29 @@ final class DarkModeWebViewTests: XCTestCase {
     }
   }
 
+  func testLoadDuringPendingPurgeIsPurgedByNextReset() async throws {
+    let pooled = PooledWebView()
+    _ = await pooled.load(rawHTML: "<p>First</p>", policy: .blockAll, messageNonce: "first")
+
+    // The load starts once the reset has suspended, so the reset must not mark it as purged
+    let reset = Task { await pooled.resetForPool() }
+    await Task.yield()
+    _ = await pooled.load(rawHTML: "<p>Second</p>", policy: .blockAll, messageNonce: "second")
+    await reset.value
+
+    let cookie = try XCTUnwrap(
+      HTTPCookie(properties: [
+        .name: "tracker", .value: "1", .domain: "example.com", .path: "/",
+      ])
+    )
+    let cookieStore = pooled.webView.configuration.websiteDataStore.httpCookieStore
+    await cookieStore.setCookie(cookie)
+
+    await pooled.resetForPool()
+    let cookiesAfter = await cookieStore.allCookies()
+    XCTAssertTrue(cookiesAfter.isEmpty)
+  }
+
   private static func parseRGBString(_ str: String) -> [Double]? {
     guard let start = str.firstIndex(of: "("),
       let end = str.lastIndex(of: ")")
