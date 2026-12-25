@@ -5,35 +5,134 @@ permissions:
 
 on:
   push:
-    paths:
-      - "ios/**"
-      - "scripts/test-ios.sh"
-      - ".swift-format"
-      - ".github/workflows/ios-ci.yml"
+    branches: [main]
   pull_request:
-    paths:
-      - "ios/**"
-      - "scripts/test-ios.sh"
-      - ".swift-format"
-      - ".github/workflows/ios-ci.yml"
+    branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
-  ios:
-    runs-on: macos-26
+  # Only a pull request may skip the iOS jobs, and only when it touches nothing they cover.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.diff.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Select Xcode 16.3+
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect iOS changes
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          SELECTED="$(ls -d /Applications/Xcode_16.[3-9]*.app /Applications/Xcode_1[7-9]*.app /Applications/Xcode_2*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -n "$SELECTED" ]]; then
-            sudo xcode-select -s "$SELECTED/Contents/Developer"
+          if [[ -z "$BASE_SHA" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          paths=(ios scripts/test-ios.sh .swift-format .github/workflows/ios-ci.yml)
+          status=0
+          git diff --quiet --no-renames "$BASE_SHA...$HEAD_SHA" -- "${paths[@]}" || status=$?
+          case "$status" in
+            0) echo "run=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "git diff failed with status $status" >&2
+              exit 1
+              ;;
+          esac
+
+  swift-format:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Lint Swift formatting
+        run: swift format lint --strict --recursive ios/
+
+  ios-tests:
+    name: ios-${{ matrix.suite }}-tests
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [unit, ui]
+    env:
+      SPM_CACHE_PATH: ${{ github.workspace }}/.build/spm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SPM_CACHE_PATH }}
+          key: spm-${{ runner.os }}-${{ hashFiles('ios/Packages/*/Package.resolved') }}
+      - name: Show toolchain versions
+        run: |
           xcodebuild -version
           swift --version
       - name: Install XcodeGen
-        run: command -v xcodegen >/dev/null || brew install xcodegen
-      - name: Lint Swift formatting
-        run: swift format lint --strict --recursive ios/
+        env:
+          # renovate: github-release-attachments=yonaskolb/XcodeGen
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+        run: |
+          dir="$RUNNER_TEMP/xcodegen-download"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $dir/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$dir/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Build and test iOS
-        run: ./scripts/test-ios.sh
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: ./scripts/test-ios.sh "--${SUITE}-only"
+
+  # Branch protection requires this job. It passes when the iOS jobs passed, or when every one
+  # was skipped because the pull request touches nothing they cover.
+  ios:
+    needs: [changes, swift-format, ios-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check job results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGES_RUN: ${{ needs.changes.outputs.run }}
+          FORMAT_RESULT: ${{ needs.swift-format.result }}
+          TESTS_RESULT: ${{ needs.ios-tests.result }}
+        run: |
+          echo "changes=$CHANGES_RESULT (run=$CHANGES_RUN) swift-format=$FORMAT_RESULT ios-tests=$TESTS_RESULT"
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            echo "The changes job did not succeed." >&2
+            exit 1
+          fi
+          case "$CHANGES_RUN" in
+            true) want="success" ;;
+            false) want="skipped" ;;
+            *)
+              echo "The changes job gave no usable result." >&2
+              exit 1
+              ;;
+          esac
+          if [[ "$FORMAT_RESULT" != "$want" || "$TESTS_RESULT" != "$want" ]]; then
+            echo "Expected the iOS jobs to be $want." >&2
+            exit 1
+          fi

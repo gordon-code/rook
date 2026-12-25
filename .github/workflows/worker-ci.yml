@@ -5,20 +5,58 @@ permissions:
 
 on:
   push:
-    paths:
-      - "worker/**"
-      - ".github/workflows/worker-ci.yml"
+    branches: [main]
   pull_request:
-    paths:
-      - "worker/**"
-      - ".github/workflows/worker-ci.yml"
+    branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
-  worker:
+  # Only a pull request may skip the Worker checks, and only when it touches nothing they cover.
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.diff.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect Worker changes
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ -z "$BASE_SHA" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          paths=(worker .github/workflows/worker-ci.yml)
+          status=0
+          git diff --quiet --no-renames "$BASE_SHA...$HEAD_SHA" -- "${paths[@]}" || status=$?
+          case "$status" in
+            0) echo "run=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "git diff failed with status $status" >&2
+              exit 1
+              ;;
+          esac
+
+  worker-checks:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "26"
@@ -32,3 +70,35 @@ jobs:
         run: npm --prefix worker run lint
       - name: Test
         run: npm --prefix worker test
+
+  # Branch protection requires this job. It passes when the Worker checks passed, or when they
+  # were skipped because the pull request touches nothing they cover.
+  worker:
+    needs: [changes, worker-checks]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check job results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGES_RUN: ${{ needs.changes.outputs.run }}
+          CHECKS_RESULT: ${{ needs.worker-checks.result }}
+        run: |
+          echo "changes=$CHANGES_RESULT (run=$CHANGES_RUN) worker-checks=$CHECKS_RESULT"
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            echo "The changes job did not succeed." >&2
+            exit 1
+          fi
+          case "$CHANGES_RUN" in
+            true) want="success" ;;
+            false) want="skipped" ;;
+            *)
+              echo "The changes job gave no usable result." >&2
+              exit 1
+              ;;
+          esac
+          if [[ "$CHECKS_RESULT" != "$want" ]]; then
+            echo "Expected the Worker checks to be $want." >&2
+            exit 1
+          fi
