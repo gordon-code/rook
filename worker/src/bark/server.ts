@@ -110,11 +110,6 @@ async function handleBarkRegister(
 
   if (deleted) {
     await stub.deleteBarkToken(row.device_id, keyLookup);
-    await env.DB.prepare(
-      "UPDATE device_public_keys SET bark_token_lookup = NULL WHERE device_id = ? AND bark_key_lookup = ? AND revoked_at IS NULL",
-    )
-      .bind(row.device_id, keyLookup)
-      .run();
     return registered;
   }
 
@@ -122,53 +117,15 @@ async function handleBarkRegister(
     return failure(404, "not found");
   }
 
-  const tokenLookup = await computeBarkLookup(env.WEBHOOK_LOOKUP_HMAC_KEY, "token", deviceToken);
-  return (await claimPushToken(env, row, keyLookup, tokenLookup))
-    ? registered
-    : failure(404, "not found");
-}
-
-/**
- * Records the push token on the row and retires the other enrollments of the same phone. Only
- * the newest one, ordered by (created_at, device_id), survives: Bark registers with every server
- * in its list, so an old address left there must never retire the current enrollment.
- */
-async function claimPushToken(
-  env: Env,
-  row: DeviceRow,
-  keyLookup: string,
-  tokenLookup: string,
-): Promise<boolean> {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const [claimed, retiredSelf, retiredOlder] = await env.DB.batch<{ device_id: string }>([
-    env.DB.prepare(
-      "UPDATE device_public_keys SET bark_token_lookup = ? WHERE device_id = ? AND bark_key_lookup = ? AND revoked_at IS NULL",
-    ).bind(tokenLookup, row.device_id, keyLookup),
-    env.DB.prepare(
-      `UPDATE device_public_keys SET revoked_at = ?1
-       WHERE device_id = ?2 AND bark_key_lookup = ?3 AND revoked_at IS NULL
-         AND EXISTS (
-           SELECT 1 FROM device_public_keys AS newer
-           WHERE newer.bark_token_lookup = ?4 AND newer.revoked_at IS NULL AND newer.device_id != ?2
-             AND (newer.created_at > ?5 OR (newer.created_at = ?5 AND newer.device_id > ?2))
-         )
-       RETURNING device_id`,
-    ).bind(nowSec, row.device_id, keyLookup, tokenLookup, row.created_at),
-    env.DB.prepare(
-      `UPDATE device_public_keys SET revoked_at = ?1
-       WHERE bark_token_lookup = ?4 AND device_id != ?2 AND revoked_at IS NULL
-         AND (created_at < ?5 OR (created_at = ?5 AND device_id < ?2))
-         AND EXISTS (
-           SELECT 1 FROM device_public_keys
-           WHERE device_id = ?2 AND bark_key_lookup = ?3 AND revoked_at IS NULL
-         )
-       RETURNING device_id`,
-    ).bind(nowSec, row.device_id, keyLookup, tokenLookup, row.created_at),
-  ]);
-
+  const { claimed, revoked } = await stub.claimBarkToken(
+    deviceToken,
+    row.device_id,
+    keyLookup,
+    row.created_at,
+  );
   // These rows are already revoked: the cron retries a failed teardown and logs it.
-  for (const revoked of [...(retiredSelf?.results ?? []), ...(retiredOlder?.results ?? [])]) {
-    await retireDevice(env, revoked.device_id).catch(() => undefined);
+  for (const deviceId of revoked) {
+    await retireDevice(env, deviceId).catch(() => undefined);
   }
-  return claimed?.meta.changes !== 0 && retiredSelf?.results.length === 0;
+  return claimed ? registered : failure(404, "not found");
 }
