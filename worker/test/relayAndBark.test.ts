@@ -1268,6 +1268,11 @@ describe("Bark ping and register", () => {
     const addressKey = randomAddressKey();
     await saveBark(older, olderKey);
     await saveBark(newer, addressKey);
+    for (const { deviceId } of [older, newer]) {
+      const keyLookup = (await deviceRow(deviceId))?.bark_key_lookup ?? "";
+      await stubFor(deviceId).setBarkToken(TOKEN_A, deviceId, keyLookup);
+    }
+    logs = [];
     const consoles = [
       vi.spyOn(console, "log"),
       vi.spyOn(console, "warn").mockImplementation(() => undefined),
@@ -1275,9 +1280,11 @@ describe("Bark ping and register", () => {
     ];
     consoles.forEach((spy) => spy.mockClear());
 
-    // The Durable Object is replaced, so any line would come from the Worker's own handling
-    const quietDo = envWithDo(() => ({
+    // Only the claim reaches the Durable Object, so any line would come from the Worker itself
+    const quietDo = envWithDo((real) => ({
       setBarkToken: () => Promise.resolve(true),
+      claimBarkToken: (...args: Parameters<UserRelayDO["claimBarkToken"]>) =>
+        real.claimBarkToken(...args),
       deleteBarkToken: () => Promise.resolve(),
       teardownDevice: () => Promise.reject(new Error("do_down")),
     }));
@@ -1537,8 +1544,11 @@ describe("one phone, one enrollment", () => {
     const older = await connected({ createdAt: 1000 });
     await barkRegister(older.addressKey, TOKEN_A);
     const revoked = await connected({ createdAt: 2000 });
-    const testEnv = envWithDo(() => ({
-      setBarkToken: async () => {
+    const testEnv = envWithDo((real) => ({
+      claimBarkToken: (...args: Parameters<UserRelayDO["claimBarkToken"]>) =>
+        real.claimBarkToken(...args),
+      setBarkToken: async (...args: Parameters<UserRelayDO["setBarkToken"]>) => {
+        expect(await real.setBarkToken(...args)).toBe(true);
         await typedEnv.DB.prepare(
           "UPDATE device_public_keys SET revoked_at = 1 WHERE device_id = ?",
         )
@@ -1561,6 +1571,8 @@ describe("one phone, one enrollment", () => {
       const replacement = randomAddressKey();
 
       const testEnv = envWithDo((real) => ({
+        claimBarkToken: (...args: Parameters<UserRelayDO["claimBarkToken"]>) =>
+          real.claimBarkToken(...args),
         setBarkToken: async (apnsToken: string, deviceId: string, keyLookup: string) => {
           if (!changeAfterStoring) {
             expect((await saveBark(device, replacement)).status).toBe(200);
@@ -1577,6 +1589,431 @@ describe("one phone, one enrollment", () => {
       expect((await deviceRow(device.deviceId))?.bark_token_lookup).toBeNull();
       await expectCurrent(older.deviceId);
     }
+  });
+
+  it("forgets the push token of an address that was replaced", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(newer.addressKey, TOKEN_A);
+
+    // The same address again keeps the token and its lookup
+    expect((await saveBark(newer, newer.addressKey)).status).toBe(200);
+    expect((await deviceState(newer.deviceId)).enc_bark_token).not.toBeNull();
+    expect((await deviceRow(newer.deviceId))?.bark_token_lookup).not.toBeNull();
+
+    expect((await saveBark(newer, randomAddressKey())).status).toBe(200);
+    expect((await deviceState(newer.deviceId)).enc_bark_token).toBeNull();
+    expect((await deviceRow(newer.deviceId))?.bark_token_lookup).toBeNull();
+
+    expect((await barkRegister(older.addressKey, TOKEN_A)).status).toBe(200);
+    await expectCurrent(older.deviceId);
+    await expectCurrent(newer.deviceId);
+  });
+
+  it("forgets a push token registered while its address is being replaced", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    const testEnv = envWithDo((real) => ({
+      setBarkConfig: async (...args: Parameters<UserRelayDO["setBarkConfig"]>) => {
+        expect((await barkRegister(newer.addressKey, TOKEN_A)).status).toBe(200);
+        return real.setBarkConfig(...args);
+      },
+    }));
+
+    expect((await saveBark(newer, randomAddressKey(), undefined, testEnv)).status).toBe(200);
+    expect((await deviceState(newer.deviceId)).enc_bark_token).toBeNull();
+    expect((await barkRegister(older.addressKey, TOKEN_A)).status).toBe(200);
+    await expectCurrent(older.deviceId);
+  });
+
+  it("forgets the push token even when the new address cannot be stored in D1", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(newer.addressKey, TOKEN_A);
+    const testEnv = {
+      ...typedEnv,
+      DB: {
+        prepare: (query: string) => typedEnv.DB.prepare(query),
+        batch: () => Promise.reject(new Error("d1_down")),
+      } as unknown as D1Database,
+    };
+
+    expect((await saveBark(newer, randomAddressKey(), undefined, testEnv)).status).toBe(503);
+    expect((await deviceState(newer.deviceId)).enc_bark_token).toBeNull();
+    expect((await barkRegister(older.addressKey, TOKEN_A)).status).toBe(200);
+    await expectCurrent(older.deviceId);
+  });
+
+  /** A Worker env that runs `before` once the Durable Object is saved, right before the D1 batch. */
+  function envBeforeBatch(before: () => Promise<void>): Env {
+    return {
+      ...typedEnv,
+      DB: {
+        prepare: (query: string) => typedEnv.DB.prepare(query),
+        batch: async (statements: D1PreparedStatement[]) => {
+          await before();
+          return typedEnv.DB.batch(statements);
+        },
+      } as unknown as D1Database,
+    };
+  }
+
+  it("ignores a dropped push token before the new address reaches D1", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(newer.addressKey, TOKEN_A);
+    let registered = 0;
+    const batchEnv = envBeforeBatch(async () => {
+      expect((await deviceState(newer.deviceId)).enc_bark_token).toBeNull();
+      registered = (await barkRegister(older.addressKey, TOKEN_A)).status;
+    });
+    const testEnv = {
+      ...batchEnv,
+      USER_RELAY_DO: envWithDo((real) => ({
+        setBarkConfig: async (...args: Parameters<UserRelayDO["setBarkConfig"]>) => {
+          // Bark launches once more with the old address while the save is on its way
+          expect((await barkRegister(newer.addressKey, TOKEN_A)).status).toBe(200);
+          return real.setBarkConfig(...args);
+        },
+      })).USER_RELAY_DO,
+    };
+
+    expect((await saveBark(newer, randomAddressKey(), undefined, testEnv)).status).toBe(200);
+    expect(registered).toBe(200);
+    await expectCurrent(older.deviceId);
+    await expectCurrent(newer.deviceId);
+    expect((await deviceRow(newer.deviceId))?.bark_token_lookup).toBeNull();
+  });
+
+  it("spares an older enrollment that dropped the push token but has not reached D1", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(older.addressKey, TOKEN_A);
+    const testEnv = envBeforeBatch(async () => {
+      expect((await barkRegister(newer.addressKey, TOKEN_A)).status).toBe(200);
+    });
+
+    expect((await saveBark(older, randomAddressKey(), undefined, testEnv)).status).toBe(200);
+    await expectCurrent(older.deviceId);
+    await expectCurrent(newer.deviceId);
+  });
+
+  it("keeps the claim on the push token when the new address cannot be saved", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(newer.addressKey, TOKEN_A);
+    const testEnv = envWithDo(() => ({
+      setBarkConfig: () => Promise.reject(new Error("do_down")),
+    }));
+
+    expect((await saveBark(newer, randomAddressKey(), undefined, testEnv)).status).toBe(503);
+    expect((await deviceState(newer.deviceId)).enc_bark_token).not.toBeNull();
+    expect((await barkRegister(older.addressKey, TOKEN_A)).status).toBe(404);
+    await expectRetired(older.deviceId);
+    await expectCurrent(newer.deviceId);
+  });
+
+  /** Runs `before` ahead of each D1 call of an env; `queries` is what the call executes. */
+  function interceptDb(real: Env, before: (queries: string[]) => Promise<void>): Env {
+    const queryOf = new WeakMap<object, string>();
+    const originals = new WeakMap<object, D1PreparedStatement>();
+    const track = (statement: D1PreparedStatement, query: string): D1PreparedStatement => {
+      const tracked = new Proxy(statement, {
+        get(target, name) {
+          const value: unknown = Reflect.get(target, name, target);
+          if (typeof value !== "function") {
+            return value;
+          }
+          const call = value as (...args: unknown[]) => unknown;
+          if (name === "bind") {
+            return (...values: unknown[]) =>
+              track(call.apply(target, values) as D1PreparedStatement, query);
+          }
+          return async (...args: unknown[]) => {
+            await before([query]);
+            return call.apply(target, args);
+          };
+        },
+      });
+      queryOf.set(tracked, query);
+      originals.set(tracked, statement);
+      return tracked;
+    };
+    return {
+      ...real,
+      DB: {
+        prepare: (query: string) => track(real.DB.prepare(query), query),
+        batch: async (statements: D1PreparedStatement[]) => {
+          await before(statements.map((statement) => queryOf.get(statement) ?? ""));
+          return real.DB.batch(statements.map((statement) => originals.get(statement) ?? statement));
+        },
+      } as unknown as D1Database,
+    };
+  }
+
+  /** Does the same to the D1 calls that a Durable Object makes itself. */
+  function interceptDeviceDb(
+    deviceId: string,
+    before: (queries: string[]) => Promise<void>,
+  ): Promise<void> {
+    return inDevice(deviceId, (instance) => {
+      const target = instance as unknown as { env: Env };
+      target.env = interceptDb(target.env, before);
+    });
+  }
+
+  it("spares the older enrollment when the newer one drops the token just before the claim", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(newer.addressKey, TOKEN_A);
+    const saveReachedD1 = gate();
+    const releaseSave = gate();
+    const saveEnv = envBeforeBatch(async () => {
+      saveReachedD1.open();
+      await releaseSave.opened;
+    });
+
+    const revoking = gate();
+    const releaseRevoke = gate();
+    const holdRevoke = async (queries: string[]) => {
+      if (queries.some((query) => query.includes("SET revoked_at"))) {
+        revoking.open();
+        await releaseRevoke.opened;
+      }
+    };
+    await interceptDeviceDb(older.deviceId, holdRevoke);
+    const register = barkRegister(older.addressKey, TOKEN_A, interceptDb(typedEnv, holdRevoke));
+    await revoking.opened;
+    // The save has changed the Durable Object, but its own D1 write is still on its way
+    const save = saveBark(newer, randomAddressKey(), undefined, saveEnv);
+    await saveReachedD1.opened;
+    expect((await deviceState(newer.deviceId)).enc_bark_token).toBeNull();
+    releaseRevoke.open();
+
+    expect((await register).status).toBe(200);
+    await expectCurrent(older.deviceId);
+    releaseSave.open();
+    expect((await save).status).toBe(200);
+    await expectCurrent(newer.deviceId);
+  });
+
+  it("ignores a delayed registration of a token that was replaced meanwhile", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(older.addressKey, TOKEN_A);
+    let current: string | null | undefined;
+    const testEnv = envWithDo((real) => ({
+      setBarkToken: async (...args: Parameters<UserRelayDO["setBarkToken"]>) => {
+        const stored = await real.setBarkToken(...args);
+        expect((await barkRegister(newer.addressKey, TOKEN_B)).status).toBe(200);
+        current = (await deviceRow(newer.deviceId))?.bark_token_lookup;
+        return stored;
+      },
+      claimBarkToken: (...args: Parameters<UserRelayDO["claimBarkToken"]>) =>
+        real.claimBarkToken(...args),
+      teardownDevice: (deviceId: string) => real.teardownDevice(deviceId),
+    }));
+
+    await barkRegister(newer.addressKey, TOKEN_A, testEnv);
+    await expectCurrent(older.deviceId);
+    await expectCurrent(newer.deviceId);
+    expect(current).not.toBeNull();
+    expect((await deviceRow(newer.deviceId))?.bark_token_lookup).toBe(current);
+  });
+
+  it("gives up the old token's claim before a replacement token is claimed", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(newer.addressKey, TOKEN_A);
+    const testEnv = envWithDo((real) => ({
+      setBarkToken: async (...args: Parameters<UserRelayDO["setBarkToken"]>) => {
+        const stored = await real.setBarkToken(...args);
+        expect((await barkRegister(older.addressKey, TOKEN_A)).status).toBe(200);
+        return stored;
+      },
+      claimBarkToken: (...args: Parameters<UserRelayDO["claimBarkToken"]>) =>
+        real.claimBarkToken(...args),
+    }));
+
+    expect((await barkRegister(newer.addressKey, TOKEN_B, testEnv)).status).toBe(200);
+    await expectCurrent(older.deviceId);
+    await expectCurrent(newer.deviceId);
+  });
+
+  it("keeps the token and its claim together when the claim cannot be cleared", async () => {
+    const device = await connected();
+    await barkRegister(device.addressKey, TOKEN_A);
+    const before = (await deviceState(device.deviceId)).enc_bark_token;
+    await interceptDeviceDb(device.deviceId, () => Promise.reject(new Error("d1_down")));
+
+    expect((await saveBark(device, randomAddressKey())).status).toBe(503);
+    expect((await barkRegister(device.addressKey, TOKEN_B)).status).toBe(503);
+    expect((await barkRegister(device.addressKey, "deleted")).status).toBe(503);
+    expect((await deviceState(device.deviceId)).enc_bark_token).toBe(before);
+    expect((await deviceRow(device.deviceId))?.bark_token_lookup).not.toBeNull();
+  });
+
+  it("does not retire an unreachable enrollment whose save failed after dropping the token", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(older.addressKey, TOKEN_A);
+    const saveEnv = envBeforeBatch(() => Promise.reject(new Error("d1_down")));
+    expect((await saveBark(older, randomAddressKey(), undefined, saveEnv)).status).toBe(503);
+    expect((await deviceState(older.deviceId)).enc_bark_token).toBeNull();
+
+    const olderId = typedEnv.USER_RELAY_DO.idFromName(older.deviceId);
+    const testEnv = {
+      ...typedEnv,
+      USER_RELAY_DO: {
+        idFromName: (name: string) => typedEnv.USER_RELAY_DO.idFromName(name),
+        get: (id: DurableObjectId) => {
+          if (id.equals(olderId)) {
+            throw new Error("do_down");
+          }
+          return typedEnv.USER_RELAY_DO.get(id);
+        },
+      } as unknown as Env["USER_RELAY_DO"],
+    };
+    expect((await barkRegister(newer.addressKey, TOKEN_A, testEnv)).status).toBe(200);
+    await expectCurrent(older.deviceId);
+    await expectCurrent(newer.deviceId);
+  });
+
+  it("forgets a push token that was cleared after repeated rejections", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(newer.addressKey, TOKEN_A);
+    await inDevice(newer.deviceId, async (instance) => {
+      record(instance, () => REJECTED);
+      seedAccount(instance, "acct", 1);
+      const t0 = nowSeconds();
+      for (const nowSec of [t0, t0 + 60, t0 + DAY]) {
+        await instance.pushBadgeIfNeeded({ reason: "force", nowSec });
+      }
+      expect(instance.getDeviceState().enc_bark_token).toBeNull();
+    });
+
+    expect((await barkRegister(older.addressKey, TOKEN_A)).status).toBe(200);
+    await expectCurrent(older.deviceId);
+  });
+
+  it("keeps the claim in step with the push token when a save meets the 14-day wipe", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(newer.addressKey, TOKEN_A);
+    const keyLookup = (await deviceRow(newer.deviceId))?.bark_key_lookup ?? "";
+    let accountsDone = false;
+    const wiping = gate();
+    const release = gate();
+    // The first D1 call after the accounts are done is the one next to the wipe itself
+    await interceptDeviceDb(newer.deviceId, async () => {
+      if (accountsDone) {
+        accountsDone = false;
+        wiping.open();
+        await release.opened;
+      }
+    });
+    const teardown = inDevice(newer.deviceId, async (instance) => {
+      seedAccount(instance, "acct", 1);
+      instance.setProviderHooksForTest({
+        teardownAccount() {
+          accountsDone = true;
+          return Promise.resolve();
+        },
+      });
+      await instance.clearBarkConfig(newer.deviceId, nowSeconds() - 15 * DAY);
+      return instance.executeUninstallTeardownIfDue();
+    });
+
+    await wiping.opened;
+    // A real RPC, so it passes the same gates as a save from the app
+    const save = stubFor(newer.deviceId).setBarkConfig(
+      { e2eeKey: E2EE_KEY, deliveryMode: "active" },
+      newer.deviceId,
+      keyLookup,
+    );
+    await Promise.race([save, new Promise((resolve) => setTimeout(resolve, 200))]);
+    release.open();
+    await teardown;
+    expect(await save).toBe(true);
+
+    const state = await deviceState(newer.deviceId);
+    expect(state.enc_bark_config).not.toBeNull();
+    const held = state.enc_bark_token !== null;
+    expect((await deviceRow(newer.deviceId))?.bark_token_lookup !== null).toBe(held);
+    expect((await barkRegister(older.addressKey, TOKEN_A)).status).toBe(held ? 404 : 200);
+    await expectCurrent(newer.deviceId);
+  });
+
+  it.each(["during", "after"] as const)(
+    "restores the webhook routes when a save lands %s a 14-day wipe that fails",
+    async (when) => {
+      const device = await connected();
+      await barkRegister(device.addressKey, TOKEN_A);
+      const wiping = gate();
+      const release = gate();
+      let wipeFailed = false;
+      let failRouteWrites = false;
+      await interceptDeviceDb(device.deviceId, async (queries) => {
+        if (!wipeFailed && queries.some((q) => q.includes("SET bark_token_lookup = NULL"))) {
+          wipeFailed = true;
+          wiping.open();
+          await release.opened;
+          throw new Error("d1_down");
+        }
+        if (failRouteWrites && queries.some((q) => q.includes("INSERT INTO webhook_routes"))) {
+          throw new Error("d1_down");
+        }
+      });
+      const teardown = inDevice(device.deviceId, async (instance) => {
+        seedAccount(instance, "acct", 1);
+        await instance.syncRoutesToD1();
+        instance.setProviderHooksForTest({ teardownAccount: () => Promise.resolve() });
+        // Cleared now and run ahead of time, so no real alarm starts a second cycle
+        await instance.clearBarkConfig(device.deviceId);
+        await instance.runAlarmCycle(Date.now() + 15 * DAY * 1000);
+      });
+
+      await wiping.opened;
+      expect(await routeCount(device.deviceId)).toBe(0);
+      let save: Promise<Response>;
+      if (when === "during") {
+        save = saveBark(device, device.addressKey);
+        // Long enough for the save to queue behind the wipe
+        await Promise.race([save, new Promise((resolve) => setTimeout(resolve, 200))]);
+        release.open();
+        await teardown;
+      } else {
+        release.open();
+        await teardown;
+        // A save that cannot restore the routes must not report success
+        failRouteWrites = true;
+        expect((await saveBark(device, device.addressKey)).status).toBe(503);
+        expect((await deviceState(device.deviceId)).enc_bark_config).toBeNull();
+        failRouteWrites = false;
+        save = saveBark(device, device.addressKey);
+      }
+
+      expect((await save).status).toBe(200);
+      await inDevice(device.deviceId, (instance) => {
+        expect(instance.listAccountStatuses()).toEqual([{ accountId: "acct", status: "active" }]);
+      });
+      expect(await routeCount(device.deviceId)).toBe(1);
+    },
+  );
+
+  it("forgets the push token that the 14-day teardown wipes", async () => {
+    const older = await connected({ createdAt: 1000 });
+    const newer = await connected({ createdAt: 2000 });
+    await barkRegister(newer.addressKey, TOKEN_A);
+    await inDevice(newer.deviceId, async (instance) => {
+      await instance.clearBarkConfig(newer.deviceId, nowSeconds() - 15 * DAY);
+      expect(await instance.executeUninstallTeardownIfDue()).toBe(true);
+      expect(instance.getDeviceState().enc_bark_token).toBeNull();
+    });
+
+    expect((await barkRegister(older.addressKey, TOKEN_A)).status).toBe(200);
+    await expectCurrent(older.deviceId);
   });
 });
 
@@ -1964,6 +2401,240 @@ describe("device retirement", () => {
     // A retired object can still be torn down again, so cron can retry
     await stubFor(deviceId).teardownDevice(deviceId);
     await expectWiped(deviceId);
+  });
+});
+
+describe("push restored while the 14-day teardown is in flight", () => {
+  const TOKEN_URL = "https://oauth2.googleapis.com/token";
+  const STOP_URL = "https://gmail.googleapis.com/gmail/v1/users/me/stop";
+  const WATCH_URL = "https://gmail.googleapis.com/gmail/v1/users/me/watch";
+  const REVOKE_URL = "https://oauth2.googleapis.com/revoke";
+  const MS_TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+  const GRAPH_SUBSCRIPTIONS_URL = "https://graph.microsoft.com/v1.0/subscriptions";
+
+  /**
+   * Provider fake that remembers which grants and watches are alive. The first request that
+   * matches `holdAt` takes effect and then waits for `release`.
+   */
+  function fakeProviders(holdAt: (url: string, body: string) => boolean) {
+    const reached = gate();
+    const release = gate();
+    const calls: string[] = [];
+    const revoked = new Set<string>();
+    const watching = new Set<string>(["rt-first", "rt-second", "sub-old"]);
+    let held = false;
+
+    function respond(url: string, method: string, body: string, bearer: string): Response {
+      if (url === TOKEN_URL || url === MS_TOKEN_URL) {
+        const token = new URLSearchParams(body).get("refresh_token") ?? "";
+        return revoked.has(token)
+          ? Response.json({ error: "invalid_grant" }, { status: 400 })
+          : Response.json({
+              access_token: token,
+              scope:
+                url === TOKEN_URL
+                  ? "https://www.googleapis.com/auth/gmail.metadata openid email"
+                  : "https://graph.microsoft.com/Mail.ReadBasic openid email offline_access",
+            });
+      }
+      if (url === STOP_URL) {
+        watching.delete(bearer);
+        return new Response(null, { status: 204 });
+      }
+      if (url === WATCH_URL) {
+        watching.add(bearer);
+        return Response.json({ historyId: "1", expiration: String(Date.now() + 7 * DAY * 1000) });
+      }
+      if (url === REVOKE_URL) {
+        revoked.add(new URLSearchParams(body).get("token") ?? "");
+        return new Response(null, { status: 200 });
+      }
+      if (url.startsWith(GRAPH_SUBSCRIPTIONS_URL)) {
+        const id = url.slice(GRAPH_SUBSCRIPTIONS_URL.length + 1);
+        const expirationDateTime = new Date(Date.now() + 2 * DAY * 1000).toISOString();
+        if (method === "POST") {
+          watching.add("sub-new");
+          return Response.json({ id: "sub-new", expirationDateTime }, { status: 201 });
+        }
+        if (method === "DELETE") {
+          watching.delete(id);
+          return new Response(null, { status: 204 });
+        }
+        return watching.has(id)
+          ? Response.json({ id, expirationDateTime })
+          : new Response(null, { status: 404 });
+      }
+      throw new TypeError(`unexpected fetch ${url}`);
+    }
+
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      const body = await request.text();
+      const bearer = (request.headers.get("Authorization") ?? "").replace("Bearer ", "");
+      calls.push(request.url);
+      const response = respond(request.url, request.method, body, bearer);
+      if (!held && holdAt(`${request.method} ${request.url}`, body)) {
+        held = true;
+        reached.open();
+        await release.opened;
+      }
+      return response;
+    });
+    return { reached, release, calls, revoked, watching };
+  }
+
+  async function seedSignedIn(
+    instance: UserRelayDO,
+    deviceId: string,
+    accountId: string,
+    provider: "gmail" | "graph" = "gmail",
+  ): Promise<void> {
+    const token = await encryptRefreshToken(
+      typedEnv,
+      { deviceId, accountId, provider, providerSubject: `sub-${accountId}` },
+      `rt-${accountId}`,
+    );
+    seedAccount(instance, accountId, 1, {
+      provider,
+      encRefreshToken: token.ciphertext,
+      keyVersion: token.keyVersion,
+      watchExpiresAt: nowSeconds() + 5 * DAY,
+      ...(provider === "graph" ? { subscriptionId: "sub-old", lookupKey: "sub-old" } : {}),
+    });
+  }
+
+  /** Saves the Bark setup while the teardown waits for the held provider request. */
+  async function restoreDuringTeardown(
+    fake: ReturnType<typeof fakeProviders>,
+    instance: UserRelayDO,
+    deviceId: string,
+    keyLookup: string,
+  ): Promise<void> {
+    await instance.clearBarkConfig(deviceId, nowSeconds() - 15 * DAY);
+    await instance.syncRoutesToD1();
+
+    const teardown = instance.runAlarmCycle();
+    await fake.reached.opened;
+    expect(instance.getDeviceState().enc_bark_config).toBeNull();
+    const save = instance.setBarkConfig(
+      { e2eeKey: E2EE_KEY, deliveryMode: "active" },
+      deviceId,
+      keyLookup,
+    );
+    await vi.waitFor(() => {
+      expect(instance.getDeviceState().enc_bark_config).not.toBeNull();
+    });
+    fake.release.open();
+    await teardown;
+    expect(await save).toBe(true);
+  }
+
+  async function routeStatuses(deviceId: string): Promise<Record<string, string>> {
+    const { results } = await typedEnv.DB.prepare(
+      "SELECT account_id, status FROM webhook_routes WHERE device_id = ?",
+    )
+      .bind(deviceId)
+      .all<{ account_id: string; status: string }>();
+    return Object.fromEntries(results.map((r) => [r.account_id, r.status]));
+  }
+
+  it("neither stops nor revokes when the save lands before the watch is stopped", async () => {
+    const deviceId = crypto.randomUUID();
+    const fake = fakeProviders((request) => request === `POST ${TOKEN_URL}`);
+    await inDevice(deviceId, async (instance) => {
+      record(instance);
+      const keyLookup = await configure(instance, deviceId);
+      await seedSignedIn(instance, deviceId, "first");
+      await restoreDuringTeardown(fake, instance, deviceId, keyLookup);
+
+      expect(fake.calls).toEqual([TOKEN_URL]);
+      expect(instance.listAccountStatuses()).toEqual([{ accountId: "first", status: "active" }]);
+    });
+    expect(await routeStatuses(deviceId)).toEqual({ first: "active" });
+  });
+
+  it("keeps the grant and starts the watch again when the save lands during the stop", async () => {
+    const deviceId = crypto.randomUUID();
+    const fake = fakeProviders((request) => request === `POST ${STOP_URL}`);
+    await inDevice(deviceId, async (instance) => {
+      record(instance);
+      const keyLookup = await configure(instance, deviceId);
+      await seedSignedIn(instance, deviceId, "first");
+      await restoreDuringTeardown(fake, instance, deviceId, keyLookup);
+
+      expect(fake.calls).toContain(STOP_URL);
+      expect(fake.calls).not.toContain(REVOKE_URL);
+      await instance.runAlarmCycle();
+      expect(fake.watching).toContain("rt-first");
+      expect(instance.listAccountStatuses()).toEqual([{ accountId: "first", status: "active" }]);
+      expect(instance.getAccountForTest("first")?.watch_expires_at).toBeGreaterThan(
+        nowSeconds() + DAY,
+      );
+    });
+    expect(await routeStatuses(deviceId)).toEqual({ first: "active" });
+  });
+
+  it("asks for a new sign-in when the save lands during the revocation", async () => {
+    const deviceId = crypto.randomUUID();
+    const fake = fakeProviders((request) => request === `POST ${REVOKE_URL}`);
+    await inDevice(deviceId, async (instance) => {
+      record(instance);
+      const keyLookup = await configure(instance, deviceId);
+      await seedSignedIn(instance, deviceId, "first");
+      await restoreDuringTeardown(fake, instance, deviceId, keyLookup);
+
+      expect(fake.revoked).toContain("rt-first");
+      // Known from the revocation itself, not from a later refresh that Google refuses
+      expect(fake.calls).toEqual([TOKEN_URL, STOP_URL, REVOKE_URL]);
+      expect(instance.getAccountForTest("first")).toMatchObject({
+        status: "reauth_required",
+        enc_refresh_token: "",
+        watch_expires_at: null,
+      });
+    });
+    expect(await routeStatuses(deviceId)).toEqual({ first: "reauth_required" });
+  });
+
+  it("tells a finished account from an untouched one when the save lands between them", async () => {
+    const deviceId = crypto.randomUUID();
+    const fake = fakeProviders(
+      (request, body) => request === `POST ${TOKEN_URL}` && body.includes("rt-second"),
+    );
+    await inDevice(deviceId, async (instance) => {
+      record(instance);
+      const keyLookup = await configure(instance, deviceId);
+      await seedSignedIn(instance, deviceId, "first");
+      await seedSignedIn(instance, deviceId, "second");
+      await restoreDuringTeardown(fake, instance, deviceId, keyLookup);
+
+      expect([...fake.revoked]).toEqual(["rt-first"]);
+      expect([...fake.watching]).toContain("rt-second");
+      expect(instance.listAccountStatuses()).toEqual([
+        { accountId: "first", status: "reauth_required" },
+        { accountId: "second", status: "active" },
+      ]);
+    });
+    expect(await routeStatuses(deviceId)).toEqual({ first: "reauth_required", second: "active" });
+  });
+
+  it("recreates an Outlook subscription that was deleted before the save", async () => {
+    const deviceId = crypto.randomUUID();
+    const fake = fakeProviders((request) => request.startsWith("DELETE "));
+    await inDevice(deviceId, async (instance) => {
+      record(instance);
+      const keyLookup = await configure(instance, deviceId);
+      await seedSignedIn(instance, deviceId, "first", "graph");
+      await restoreDuringTeardown(fake, instance, deviceId, keyLookup);
+
+      expect(fake.watching).not.toContain("sub-old");
+      await instance.runAlarmCycle();
+      expect(fake.watching).toContain("sub-new");
+      expect(instance.getAccountForTest("first")).toMatchObject({
+        status: "active",
+        subscription_id: "sub-new",
+      });
+    });
+    expect(await routeStatuses(deviceId)).toEqual({ first: "active" });
   });
 });
 

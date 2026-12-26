@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { APNS_TOKEN_REGEX, HttpBarkClient, type PushClient } from "../bark/client";
 import {
   apnsTokenHashPrefix,
+  computeBarkLookup,
   computeWebhookLookupKey,
   decryptBarkConfig,
   decryptBarkToken,
@@ -105,6 +106,7 @@ export class UserRelayDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private readonly accountOpChains = new Map<string, Promise<void>>();
   private pushChain: Promise<void> = Promise.resolve();
+  private tokenChain: Promise<void> = Promise.resolve();
   private pushClientOverride: PushClient | null = null;
   private providerHooks: ProviderHooks = {};
   private deviceIdCache: string | null = null;
@@ -720,9 +722,15 @@ export class UserRelayDO extends DurableObject<Env> {
     return (row?.cnt ?? 0) > 0;
   }
 
+  /**
+   * Ends provider access. `stillDue` is asked right before each step that cannot be undone, and
+   * the account row records each step taken, so an account that is kept after all is either
+   * renewed or shown as signed out.
+   */
   private async teardownAccountInternal(
     acct: AccountRow,
     options: { skipGmailStop: boolean },
+    stillDue: () => boolean = () => true,
   ): Promise<void> {
     if (this.providerHooks.teardownAccount) {
       await this.providerHooks.teardownAccount(acct, options);
@@ -745,11 +753,28 @@ export class UserRelayDO extends DurableObject<Env> {
       if (!options.skipGmailStop) {
         try {
           const refreshed = await refreshGoogleAccessToken(this.env, refreshToken);
+          if (!stillDue()) {
+            return;
+          }
+          this.markWatchEnded(acct.account_id);
           await stopGmailWatch(this.env, refreshed.accessToken);
         } catch {
           // Best-effort watch stop
         }
+        if (!stillDue()) {
+          return;
+        }
         await revokeGoogleToken(this.env, refreshToken);
+        this.sql.exec(
+          `UPDATE accounts SET
+            enc_refresh_token = '',
+            status = 'reauth_required',
+            watch_expires_at = NULL,
+            renewal_retry_after = NULL,
+            debounce_due_at = NULL
+           WHERE account_id = ?`,
+          acct.account_id,
+        );
       }
       return;
     }
@@ -757,11 +782,24 @@ export class UserRelayDO extends DurableObject<Env> {
     if (acct.subscription_id) {
       try {
         const refreshed = await refreshMicrosoftAccessToken(this.env, refreshToken);
+        if (!stillDue()) {
+          return;
+        }
+        this.markWatchEnded(acct.account_id);
         await deleteGraphSubscription(this.env, refreshed.accessToken, acct.subscription_id);
       } catch {
         // Best-effort Graph subscription delete
       }
     }
+  }
+
+  /** Makes the watch due for renewal, which starts a new one if the account is kept. */
+  private markWatchEnded(accountId: string): void {
+    this.sql.exec(
+      "UPDATE accounts SET watch_expires_at = ?, renewal_retry_after = NULL WHERE account_id = ?",
+      Math.floor(Date.now() / 1000),
+      accountId,
+    );
   }
 
   async registerAccount(input: RegisterAccountInput): Promise<RegisterAccountResult> {
@@ -1268,29 +1306,38 @@ export class UserRelayDO extends DurableObject<Env> {
   ): Promise<boolean> {
     this.persistDeviceId(deviceId);
     const encrypted = await encryptBarkConfig(this.env, this.getDeviceId(), config);
-    const wasConfigured = this.getDeviceState().enc_bark_config !== null;
-
-    // The stored push token belongs to one Bark address, so a new address drops it.
-    const written = this.sql
-      .exec(
-        `UPDATE device_state SET
-          enc_bark_config = ?,
-          bark_key_version = ?,
-          enc_bark_token = CASE WHEN bark_key_lookup = ? THEN enc_bark_token END,
-          bark_token_key_version = CASE WHEN bark_key_lookup = ? THEN bark_token_key_version END,
-          bark_key_lookup = ?,
-          bark_cleared_at = NULL,
-          bark_reject_count = 0,
-          bark_first_rejected_at = NULL
-         WHERE id = 1 AND retired_at IS NULL
-         RETURNING id`,
-        encrypted.ciphertext,
-        encrypted.keyVersion,
-        keyLookup,
-        keyLookup,
-        keyLookup,
-      )
-      .toArray();
+    const { written, wasConfigured } = await this.onTokenChain(async () => {
+      // A 14-day cleanup that failed halfway leaves accounts without webhook routes.
+      if (this.getDeviceState().enc_bark_config === null && this.countAccounts() > 0) {
+        await this.syncRoutesToD1();
+      }
+      // The stored push token belongs to one Bark address, so a new address drops it.
+      if (this.getDeviceState().bark_key_lookup !== keyLookup) {
+        await this.clearTokenLookup();
+      }
+      const configured = this.getDeviceState().enc_bark_config !== null;
+      const rows = this.sql
+        .exec(
+          `UPDATE device_state SET
+            enc_bark_config = ?,
+            bark_key_version = ?,
+            enc_bark_token = CASE WHEN bark_key_lookup = ? THEN enc_bark_token END,
+            bark_token_key_version = CASE WHEN bark_key_lookup = ? THEN bark_token_key_version END,
+            bark_key_lookup = ?,
+            bark_cleared_at = NULL,
+            bark_reject_count = 0,
+            bark_first_rejected_at = NULL
+           WHERE id = 1 AND retired_at IS NULL
+           RETURNING id`,
+          encrypted.ciphertext,
+          encrypted.keyVersion,
+          keyLookup,
+          keyLookup,
+          keyLookup,
+        )
+        .toArray();
+      return { written: rows, wasConfigured: configured };
+    });
     if (written.length === 0) {
       return false;
     }
@@ -1331,6 +1378,86 @@ export class UserRelayDO extends DurableObject<Env> {
     );
   }
 
+  /**
+   * Runs one change of the push token at a time, together with its lookup in D1. The lookup is
+   * cleared before the token goes and written after it is stored, so a lookup in D1 always
+   * describes a token that is held. Tasks must not wait for the push chain, which waits for them.
+   */
+  private onTokenChain<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.tokenChain.then(task);
+    this.tokenChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /** Call on the token chain, before the token is dropped or replaced. */
+  private async clearTokenLookup(): Promise<void> {
+    await this.env.DB.prepare(
+      "UPDATE device_public_keys SET bark_token_lookup = NULL WHERE device_id = ?",
+    )
+      .bind(this.getDeviceId())
+      .run();
+  }
+
+  /**
+   * Records the push token in D1 and revokes the other enrollments of the same phone, in one
+   * transaction. Only the newest one, ordered by (created_at, device_id), survives: Bark
+   * registers with every server in its list, so an old address left there must never retire the
+   * current enrollment. The caller retires the revoked devices, which may include this one.
+   */
+  claimBarkToken(
+    apnsToken: string,
+    deviceId: string,
+    keyLookup: string,
+    createdAt: number,
+  ): Promise<{ claimed: boolean; revoked: string[] }> {
+    this.persistDeviceId(deviceId);
+    return this.onTokenChain(async () => {
+      // The token may have been replaced or dropped since it was stored.
+      if (!(await this.isStoredBarkToken(apnsToken, keyLookup))) {
+        return { claimed: false, revoked: [] };
+      }
+      const tokenLookup = await computeBarkLookup(
+        this.env.WEBHOOK_LOOKUP_HMAC_KEY,
+        "token",
+        apnsToken,
+      );
+      const nowSec = Math.floor(Date.now() / 1000);
+      const [claimed, retiredSelf, retiredOlder] = await this.env.DB.batch<{ device_id: string }>([
+        this.env.DB.prepare(
+          "UPDATE device_public_keys SET bark_token_lookup = ? WHERE device_id = ? AND bark_key_lookup = ? AND revoked_at IS NULL",
+        ).bind(tokenLookup, deviceId, keyLookup),
+        this.env.DB.prepare(
+          `UPDATE device_public_keys SET revoked_at = ?1
+           WHERE device_id = ?2 AND bark_key_lookup = ?3 AND revoked_at IS NULL
+             AND EXISTS (
+               SELECT 1 FROM device_public_keys AS newer
+               WHERE newer.bark_token_lookup = ?4 AND newer.revoked_at IS NULL AND newer.device_id != ?2
+                 AND (newer.created_at > ?5 OR (newer.created_at = ?5 AND newer.device_id > ?2))
+             )
+           RETURNING device_id`,
+        ).bind(nowSec, deviceId, keyLookup, tokenLookup, createdAt),
+        this.env.DB.prepare(
+          `UPDATE device_public_keys SET revoked_at = ?1
+           WHERE bark_token_lookup = ?4 AND device_id != ?2 AND revoked_at IS NULL
+             AND (created_at < ?5 OR (created_at = ?5 AND device_id < ?2))
+             AND EXISTS (
+               SELECT 1 FROM device_public_keys
+               WHERE device_id = ?2 AND bark_key_lookup = ?3 AND revoked_at IS NULL
+             )
+           RETURNING device_id`,
+        ).bind(nowSec, deviceId, keyLookup, tokenLookup, createdAt),
+      ]);
+      const self = retiredSelf?.results ?? [];
+      return {
+        claimed: claimed?.meta.changes !== 0 && self.length === 0,
+        revoked: [...self, ...(retiredOlder?.results ?? [])].map((row) => row.device_id),
+      };
+    });
+  }
+
   /** Returns false when the device is retired or no longer uses this Bark address. */
   async setBarkToken(
     apnsToken: string,
@@ -1343,29 +1470,36 @@ export class UserRelayDO extends DurableObject<Env> {
       throw new Error("Invalid APNs token format");
     }
 
-    // Bark registers again on every launch, so an unchanged token must not send anything.
-    if (await this.isStoredBarkToken(apnsToken, keyLookup)) {
-      return true;
-    }
-
     const encrypted = await encryptBarkToken(this.env, this.getDeviceId(), apnsToken);
-    const written = this.sql
-      .exec(
-        `UPDATE device_state SET
-          enc_bark_token = ?,
-          bark_token_key_version = ?,
-          bark_reject_count = 0,
-          bark_first_rejected_at = NULL,
-          last_sent_badge = NULL
-         WHERE id = 1 AND retired_at IS NULL AND bark_key_lookup = ?
-         RETURNING id`,
-        encrypted.ciphertext,
-        encrypted.keyVersion,
-        keyLookup,
-      )
-      .toArray();
-    if (written.length === 0) {
-      return false;
+    const outcome = await this.onTokenChain(async () => {
+      // Bark registers again on every launch, so an unchanged token must not send anything.
+      if (await this.isStoredBarkToken(apnsToken, keyLookup)) {
+        return "unchanged";
+      }
+      const state = this.getDeviceState();
+      if (state.retired_at !== null || state.bark_key_lookup !== keyLookup) {
+        return "refused";
+      }
+      await this.clearTokenLookup();
+      const written = this.sql
+        .exec(
+          `UPDATE device_state SET
+            enc_bark_token = ?,
+            bark_token_key_version = ?,
+            bark_reject_count = 0,
+            bark_first_rejected_at = NULL,
+            last_sent_badge = NULL
+           WHERE id = 1 AND retired_at IS NULL AND bark_key_lookup = ?
+           RETURNING id`,
+          encrypted.ciphertext,
+          encrypted.keyVersion,
+          keyLookup,
+        )
+        .toArray();
+      return written.length === 0 ? "refused" : "stored";
+    });
+    if (outcome !== "stored") {
+      return outcome === "unchanged";
     }
 
     logSecurityEvent({
@@ -1378,12 +1512,17 @@ export class UserRelayDO extends DurableObject<Env> {
     return true;
   }
 
-  deleteBarkToken(deviceId: string, keyLookup: string): void {
+  async deleteBarkToken(deviceId: string, keyLookup: string): Promise<void> {
     this.persistDeviceId(deviceId);
-    this.sql.exec(
-      "UPDATE device_state SET enc_bark_token = NULL, bark_token_key_version = NULL WHERE id = 1 AND bark_key_lookup = ?",
-      keyLookup,
-    );
+    await this.onTokenChain(async () => {
+      if (this.getDeviceState().bark_key_lookup !== keyLookup) {
+        return;
+      }
+      await this.clearTokenLookup();
+      this.sql.exec(
+        "UPDATE device_state SET enc_bark_token = NULL, bark_token_key_version = NULL WHERE id = 1",
+      );
+    });
   }
 
   async clearBarkConfig(
@@ -1497,41 +1636,48 @@ export class UserRelayDO extends DurableObject<Env> {
         const acct = this.sql
           .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", accountId)
           .toArray()[0];
-        if (!acct) {
+        if (!acct || !stillDue()) {
           return;
         }
         try {
           const skipGmailStop =
             acct.provider === "gmail" &&
             (await this.hasOtherActiveGmailRoutes(acct.lookup_key, deviceId));
-          await this.teardownAccountInternal(acct, { skipGmailStop });
+          await this.teardownAccountInternal(acct, { skipGmailStop }, stillDue);
         } catch {
           // Best-effort provider teardown: a dead token must never block cleanup
         }
       });
     }
 
-    // No await between this check and the wipe
-    if (!stillDue()) {
+    // On the token chain, so a save lands either before this check or after the wipe
+    const wiped = await this.onTokenChain(async () => {
+      if (!stillDue()) {
+        return false;
+      }
+      await this.clearTokenLookup();
+      this.sql.exec("DELETE FROM accounts");
+      this.sql.exec(
+        `UPDATE device_state SET
+          enc_bark_config = NULL,
+          bark_key_version = NULL,
+          enc_bark_token = NULL,
+          bark_token_key_version = NULL,
+          bark_key_lookup = NULL,
+          bark_clear_due_at = NULL,
+          bark_cleared_at = NULL,
+          bark_reject_count = 0,
+          bark_first_rejected_at = NULL,
+          last_sent_badge = NULL
+         WHERE id = 1`,
+      );
+      return true;
+    });
+    if (!wiped) {
       await this.syncRoutesToD1();
       return false;
     }
 
-    this.sql.exec("DELETE FROM accounts");
-    this.sql.exec(
-      `UPDATE device_state SET
-        enc_bark_config = NULL,
-        bark_key_version = NULL,
-        enc_bark_token = NULL,
-        bark_token_key_version = NULL,
-        bark_key_lookup = NULL,
-        bark_clear_due_at = NULL,
-        bark_cleared_at = NULL,
-        bark_reject_count = 0,
-        bark_first_rejected_at = NULL,
-        last_sent_badge = NULL
-       WHERE id = 1`,
-    );
     await this.syncRoutesToD1();
     await this.ctx.storage.deleteAlarm();
     return true;
@@ -1700,18 +1846,40 @@ export class UserRelayDO extends DurableObject<Env> {
       return;
     }
 
-    this.sql.exec(
-      `UPDATE device_state SET
-        enc_bark_config = NULL,
-        bark_key_version = NULL,
-        enc_bark_token = NULL,
-        bark_token_key_version = NULL,
-        bark_clear_due_at = NULL,
-        bark_cleared_at = ?
-       WHERE id = 1 AND enc_bark_token = ?`,
-      nowSec,
-      encToken,
-    );
+    try {
+      await this.onTokenChain(async () => {
+        // A save or a new token since then starts the count again.
+        const state = this.getDeviceState();
+        if (
+          state.enc_bark_token !== encToken ||
+          state.bark_reject_count < BARK_REJECTIONS_BEFORE_CLEAR
+        ) {
+          return;
+        }
+        await this.clearTokenLookup();
+        this.sql.exec(
+          `UPDATE device_state SET
+            enc_bark_config = NULL,
+            bark_key_version = NULL,
+            enc_bark_token = NULL,
+            bark_token_key_version = NULL,
+            bark_clear_due_at = NULL,
+            bark_cleared_at = ?
+           WHERE id = 1 AND enc_bark_token = ?`,
+          nowSec,
+          encToken,
+        );
+      });
+    } catch (err) {
+      // The token stays with its lookup, and the next rejected push tries again.
+      logSecurityEvent({
+        event: "bark_token_lookup_clear_failed",
+        outcome: "error",
+        deviceId: this.getDeviceId(),
+        reason: err instanceof Error ? err.message : "d1_error",
+      });
+      return;
+    }
     await this.rescheduleAlarm(nowSec * 1000);
   }
 
