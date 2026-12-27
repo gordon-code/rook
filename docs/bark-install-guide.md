@@ -274,13 +274,15 @@ curl -s https://<WORKER_HOST>/health
 The second command prints:
 
 ```json
-{"status":"ok"}
+{"status":"ok","api":1}
 ```
+
+`api` is the relay's [API level](setup.md#api-level). A newer relay can show a higher number.
 
 For extra safety, after your phone is registered (Part 5), set `ENROLLMENT_ENABLED = "false"` in `[env.prod.vars]` and deploy again. No new phone can register until you set it back.
 
 > **Check before continuing**
-> - [ ] `/health` returns `{"status":"ok"}`
+> - [ ] `/health` returns `"status":"ok"` and an `api` number
 > - [ ] The deploy output shows the address you wrote down as `<WORKER_HOST>`
 > - [ ] `npx --prefix worker wrangler secret list -c worker/wrangler.local.toml --env prod` lists every secret you uploaded
 
