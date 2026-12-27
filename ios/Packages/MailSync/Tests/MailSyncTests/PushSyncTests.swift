@@ -251,6 +251,18 @@ final class PushSyncTests: XCTestCase {
     XCTAssertEqual(env.provider.recordedBatchRequests.count, 1)
   }
 
+  func testPushWithoutAnAccountThatCanSyncAsksNobody() async throws {
+    let env = try await makeEnvironment()
+    try await env.database.updateAuthState(accountId: env.account.id, authState: .needsReauth)
+    let withoutActiveAccount = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertTrue(withoutActiveAccount)
+
+    try await env.database.deleteAccountAndData(accountId: env.account.id)
+    let withoutAnyAccount = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertTrue(withoutAnyAccount)
+    XCTAssertEqual(env.provider.deltaCallCount, 0)
+  }
+
   // MARK: - Two at once
 
   func testPushDuringAnOlderFullSyncAsksTheServerAgain() async throws {
@@ -444,6 +456,37 @@ final class PushSyncTests: XCTestCase {
     XCTAssertEqual(env.provider.deltaCallCount, 0)
   }
 
+  func testACancelledPushCleansUpAfterItself() async throws {
+    let env = try await makeEnvironment()
+    let gate = Gate()
+    let isHeld = OSAllocatedUnfairLock(initialState: true)
+    env.provider.deltaHandler = { account, _, _ in
+      if isHeld.withLock({ $0 }) {
+        await Task.detached { await gate.pass() }.value
+      }
+      return Self.page([Self.message("m1", accountId: account.id)], cursor: "101")
+    }
+
+    let push = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    await gate.waitForArrival()
+    let started = ContinuousClock.now
+    push.cancel()
+    let synced = await push.value
+    XCTAssertFalse(synced)
+    XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
+
+    isHeld.withLock { $0 = false }
+    gate.release()
+    try await Task.sleep(for: .milliseconds(100))
+    let idsAfterCancel = try await messageIds(env)
+    XCTAssertEqual(idsAfterCancel, [])
+
+    let next = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertTrue(next)
+    let ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1"])
+  }
+
   func testTheTimeLimitNeverCancelsAFullSync() async throws {
     let env = try await makeEnvironment()
     let gate = Gate()
@@ -465,6 +508,64 @@ final class PushSyncTests: XCTestCase {
   }
 
   // MARK: - Errors and rate limits
+
+  func testOneAccountInTroubleDoesNotHoldBackTheOther() async throws {
+    let env = try await makeEnvironment()
+    let other = Account(
+      provider: .gmail,
+      providerSubject: "other",
+      email: "other@example.com",
+      displayName: "Other"
+    )
+    try await env.database.upsertAccount(other)
+    try await env.database.upsertCursor(
+      SyncCursor(accountId: other.id, scope: Self.gmailScope, cursor: "500")
+    )
+    let healthyId = env.account.id
+    let calls = OSAllocatedUnfairLock<[UUID: Int]>(initialState: [:])
+    env.provider.deltaHandler = { account, _, cursor in
+      let call = calls.withLock { counts -> Int in
+        counts[account.id, default: 0] += 1
+        return counts[account.id]!
+      }
+      guard account.id == healthyId else { throw MailError.rateLimited(retryAfter: 600) }
+      return Self.page([Self.message("m\(call)", accountId: account.id)], cursor: "10\(call)")
+    }
+
+    let first = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertFalse(first, "One account failed")
+    _ = await env.engine.syncAfterPush(limit: .seconds(30))
+
+    let ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1", "m2"], "Only the limited account pauses")
+    XCTAssertEqual(calls.withLock { $0[other.id] }, 1)
+  }
+
+  func testTheTimeLimitKeepsTheAccountThatFinished() async throws {
+    let env = try await makeEnvironment()
+    let slow = Account(
+      provider: .gmail,
+      providerSubject: "slow",
+      email: "slow@example.com",
+      displayName: "Slow"
+    )
+    try await env.database.upsertAccount(slow)
+    try await env.database.upsertCursor(
+      SyncCursor(accountId: slow.id, scope: Self.gmailScope, cursor: "500")
+    )
+    let slowId = slow.id
+    env.provider.deltaHandler = { account, _, _ in
+      if account.id == slowId { try await Task.sleep(for: .seconds(60)) }
+      return Self.page([Self.message("m1", accountId: account.id)], cursor: "101")
+    }
+
+    let synced = await env.engine.syncAfterPush(limit: .milliseconds(500))
+    XCTAssertFalse(synced)
+    let ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1"])
+    let stored = try await cursor(env)
+    XCTAssertEqual(stored, "101")
+  }
 
   func testALockedKeychainLeavesTheAccountSignedIn() async throws {
     let env = try await makeEnvironment()

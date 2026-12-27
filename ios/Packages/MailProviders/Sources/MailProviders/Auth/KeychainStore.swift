@@ -123,6 +123,15 @@ extension KeychainBacking {
 public final class SecurityKeychainBacking: KeychainBacking, Sendable {
   public init() {}
 
+  private static func itemQuery(service: String, account: String) -> [CFString: Any] {
+    [
+      kSecClass: kSecClassGenericPassword,
+      kSecAttrService: service,
+      kSecAttrAccount: account,
+      kSecAttrSynchronizable: kCFBooleanFalse as Any,
+    ]
+  }
+
   public func read(
     service: String,
     account: String
@@ -159,12 +168,7 @@ public final class SecurityKeychainBacking: KeychainBacking, Sendable {
     try Self.validate(accessible: accessible)
     guard !synchronizable else { throw KeychainError.invalidAttribute }
 
-    let query: [CFString: Any] = [
-      kSecClass: kSecClassGenericPassword,
-      kSecAttrService: service,
-      kSecAttrAccount: account,
-      kSecAttrSynchronizable: kCFBooleanFalse as Any,
-    ]
+    let query = Self.itemQuery(service: service, account: account)
 
     let attributesToUpdate: [CFString: Any] = [
       kSecValueData: data,
@@ -195,12 +199,7 @@ public final class SecurityKeychainBacking: KeychainBacking, Sendable {
     accessible: String
   ) throws {
     try Self.validate(accessible: accessible)
-    let query: [CFString: Any] = [
-      kSecClass: kSecClassGenericPassword,
-      kSecAttrService: service,
-      kSecAttrAccount: account,
-      kSecAttrSynchronizable: kCFBooleanFalse as Any,
-    ]
+    let query = Self.itemQuery(service: service, account: account)
     let status = SecItemUpdate(
       query as CFDictionary,
       [kSecAttrAccessible: accessible] as CFDictionary
@@ -214,12 +213,7 @@ public final class SecurityKeychainBacking: KeychainBacking, Sendable {
     service: String,
     account: String
   ) throws {
-    let query: [CFString: Any] = [
-      kSecClass: kSecClassGenericPassword,
-      kSecAttrService: service,
-      kSecAttrAccount: account,
-      kSecAttrSynchronizable: kCFBooleanFalse as Any,
-    ]
+    let query = Self.itemQuery(service: service, account: account)
     let status = SecItemDelete(query as CFDictionary)
     guard status == errSecSuccess || status == errSecItemNotFound else {
       throw KeychainError.unexpectedStatus(status)

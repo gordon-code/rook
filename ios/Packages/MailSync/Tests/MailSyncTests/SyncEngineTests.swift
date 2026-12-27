@@ -1161,6 +1161,53 @@ final class SyncEngineTests: XCTestCase {
     )
   }
 
+  func testColdStartSendsADraftThatWasInterrupted() async throws {
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+    let account = Account(
+      provider: .gmail,
+      providerSubject: "sub-interrupted",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await env.db.upsertAccount(account)
+    let draft = Draft(
+      sendState: .sending,
+      accountId: account.id,
+      composeAction: .new,
+      fromAddress: "user@example.com",
+      to: ["b@example.com"],
+      subject: "Interrupted",
+      htmlBody: "<p>Hi</p>"
+    )
+    try await env.db.writer.write { db in
+      try MailDatabase.upsertDraft(draft, in: db)
+      try OutboxStore.enqueue(
+        PendingMutation(
+          accountId: account.id,
+          targetType: .draft,
+          targetId: draft.localDraftId.uuidString,
+          op: .sendDraft
+        ),
+        in: db
+      )
+      try db.execute(sql: "UPDATE pending_mutations SET state = 'in_flight'")
+    }
+
+    let provider = MockSyncMailProvider(kind: .gmail)
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: [.gmail: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    await outbox.start()
+    await outbox.flushAccount(accountId: account.id)
+
+    XCTAssertEqual(provider.recordedSentDrafts.map(\.localDraftId), [draft.localDraftId])
+  }
+
   func testColdStartRecoversOrphanedInFlightRows() async throws {
     let env = try makeTestEnvironment()
     defer { try? FileManager.default.removeItem(at: env.tempDir) }

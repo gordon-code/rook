@@ -1,5 +1,6 @@
 import AppIntents
 import MailCore
+import MailSync
 import UserNotifications
 
 /// Sets the app icon badge from the body of a Bark notification, for a Shortcuts automation, and then
@@ -25,18 +26,10 @@ struct UpdateBadgeIntent: AppIntent {
     guard let count = BadgeCountParser.parseUnreadCount(from: notificationText) else {
       return .result()
     }
-    // The badge comes first, so a slow network never delays it. If it fails, the mail still loads.
-    let badge = await Self.setBadge(count)
-    await AppRuntime.shared.syncAfterPush()
-    try badge.get()
+    try await setBadgeThenSync(
+      setBadge: { try await UNUserNotificationCenter.current().setBadgeCount(count) },
+      sync: { await AppRuntime.shared.syncAfterPush() }
+    )
     return .result()
-  }
-
-  private static func setBadge(_ count: Int) async -> Result<Void, any Error> {
-    do {
-      return .success(try await UNUserNotificationCenter.current().setBadgeCount(count))
-    } catch {
-      return .failure(error)
-    }
   }
 }

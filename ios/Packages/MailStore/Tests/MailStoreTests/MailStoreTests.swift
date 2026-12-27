@@ -446,6 +446,27 @@ final class MailStoreTests: XCTestCase {
     }
   }
 
+  func testBodyFolderIsNotTouchedUntilItIsPrepared() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("BodyFolder-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let store = try BodyDiskStore(rootURL: root, preparesDirectory: false)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+
+    try store.prepareDirectory()
+    try store.prepareDirectory()
+    var isDirectory: ObjCBool = false
+    XCTAssertTrue(FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory))
+    XCTAssertTrue(isDirectory.boolValue)
+    let isExcluded = try root.resourceValues(forKeys: [.isExcludedFromBackupKey])
+    XCTAssertEqual(isExcluded.isExcludedFromBackup, true)
+
+    let accountId = UUID()
+    let path = try store.writeBody(accountId: accountId, data: Data("body".utf8))
+    XCTAssertEqual(try store.readBody(accountId: accountId, relativePath: path), Data("body".utf8))
+  }
+
   func testBodyDiskStore() throws {
     let tempRoot = FileManager.default.temporaryDirectory
       .appendingPathComponent("MailStoreTests-\(UUID().uuidString)", isDirectory: true)

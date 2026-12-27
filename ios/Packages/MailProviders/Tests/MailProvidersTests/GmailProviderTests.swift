@@ -235,6 +235,10 @@ final class GmailProviderTests: XCTestCase {
             """
           return (200, [:], Data(json.utf8))
         }
+        if query.contains("startHistoryId=no-id") {
+          let json = #"{"history": [{}], "nextPageToken": "n", "historyId": "200"}"#
+          return (200, [:], Data(json.utf8))
+        }
         if query.contains("startHistoryId=stuck") {
           let json = #"{"history": [{"id": "stuck"}], "nextPageToken": "n", "historyId": "200"}"#
           return (200, [:], Data(json.utf8))
@@ -274,13 +278,15 @@ final class GmailProviderTests: XCTestCase {
     XCTAssertFalse(last.hasMore)
     XCTAssertEqual(last.authoritativeInboxUnreadCount, 7)
 
-    let stuck = try await provider.fetchDeltaPage(
-      account: account,
-      scope: "gmail_history",
-      cursor: "stuck"
-    )
-    XCTAssertEqual(stuck.nextCursor, "stuck")
-    XCTAssertFalse(stuck.hasMore, "A page that does not advance must not repeat forever")
+    for cursor in ["stuck", "no-id"] {
+      let page = try await provider.fetchDeltaPage(
+        account: account,
+        scope: "gmail_history",
+        cursor: cursor
+      )
+      XCTAssertEqual(page.nextCursor, cursor)
+      XCTAssertFalse(page.hasMore, "A page that does not advance must not repeat forever")
+    }
 
     do {
       _ = try await provider.fetchDeltaPage(

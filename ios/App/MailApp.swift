@@ -310,16 +310,21 @@ final class AppRuntime: ObservableObject {
   }
 
   private func prepareForPushSync() -> Bool {
-    if UIApplication.shared.isProtectedDataAvailable {
-      completeProtectedDataSetup()
-      return isProtectedDataReady
-    }
     do {
-      // Without a database there is no account: Rook was just installed, and an earlier
-      // installation may have left tokens that only an unlocked launch can remove.
-      guard MailDatabase.databaseFileExists(at: try Self.databaseDirectory()) else { return false }
-      try buildServicesIfNeeded()
-      return true
+      let access = PushAccess(
+        isProtectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
+        databaseExists: MailDatabase.databaseFileExists(at: try Self.databaseDirectory())
+      )
+      switch access {
+      case .everything:
+        completeProtectedDataSetup()
+        return isProtectedDataReady
+      case .newMailOnly:
+        try buildServicesIfNeeded()
+        return true
+      case .badgeOnly:
+        return false
+      }
     } catch {
       // Expected after a restart until the first unlock. The unlocked launch tries again.
       logger.notice("No sync for this push: \(error)")
