@@ -110,12 +110,12 @@ The relay and the app share one number line. The relay reports its own level. Th
 | `GET /health` | anyone | `status` and `api`, the relay's level |
 | `GET /v1/relay` | enrolled devices, signed | `api`; `min_api`, the lowest app level the relay serves; `google_client_id` and `microsoft_client_id`, the relay's own sign-in IDs, or `null` while an ID is empty or still a placeholder |
 
-Both levels are constants in `worker/src/relayInfo.ts`:
+The relay's two constants are in `worker/src/relayInfo.ts`:
 
-- **`RELAY_API_LEVEL`** goes up by one when the relay offers something new to the app: a route, a field, or a changed text in the badge push that `UpdateBadgeIntent` reads (`Rook unread: 3`).
-- **`MIN_APP_API_LEVEL`** goes up only when older apps must stop.
+- **`RELAY_API_LEVEL`** is the relay's own level. It goes up by one when the relay offers something new to the app: a route, a field, or a changed text in the badge push that `UpdateBadgeIntent` reads (`Rook unread: 3`).
+- **`MIN_APP_API_LEVEL`** is what `min_api` reports. It goes up only when older apps must stop. The relay only reports it and does not refuse older apps.
 
-Relay changes are additive: the relay keeps serving older apps. Routes, fields and texts that an app at `MIN_APP_API_LEVEL` or above uses keep working and keep their meaning.
+Relay changes are additive: the relay keeps serving older apps. Routes, fields and texts that an app at `MIN_APP_API_LEVEL` or above uses keep working and keep their meaning. This matters most for the badge text: every phone gets the same one, and an app that can't read it leaves its badge unchanged without an error. If a new text can't be read by older apps, `MIN_APP_API_LEVEL` has to go up too.
 
 ## 4. iOS Build Settings
 

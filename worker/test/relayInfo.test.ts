@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { base64UrlEncode, sha256Hex } from "../src/crypto";
 import worker from "../src/index";
 import type { Env } from "../src/types";
+import wranglerToml from "../wrangler.toml?raw";
 
 const typedEnv = env as unknown as Env;
 const HOST = "https://relay.example.com";
@@ -161,6 +162,28 @@ describe("GET /v1/relay", () => {
       google_client_id: null,
       microsoft_client_id: null,
     });
+  });
+
+  it("answers null for every ID that wrangler.toml ships", async () => {
+    const shipped = (name: string) =>
+      [...wranglerToml.matchAll(new RegExp(`^${name} = "(.*)"$`, "gm"))].map((match) => match[1]);
+    const googleIds = shipped("GOOGLE_WORKER_CLIENT_ID");
+    const microsoftIds = shipped("MICROSOFT_WORKER_CLIENT_ID");
+    // One each for the top level, dev and prod
+    expect([googleIds.length, microsoftIds.length]).toEqual([3, 3]);
+
+    const device = await createDevice();
+    for (const [index, googleId] of googleIds.entries()) {
+      const response = await worker.fetch(await signedRequest(device), {
+        ...typedEnv,
+        GOOGLE_WORKER_CLIENT_ID: googleId,
+        MICROSOFT_WORKER_CLIENT_ID: microsoftIds[index],
+      });
+      expect(await response.json()).toMatchObject({
+        google_client_id: null,
+        microsoft_client_id: null,
+      });
+    }
   });
 
   it("reports each ID on its own and trims it", async () => {
