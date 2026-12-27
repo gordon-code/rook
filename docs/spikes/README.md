@@ -25,9 +25,46 @@ Not tested: a delay shorter than 5 seconds, a phone that is offline when both pu
 
 ## Release checks
 
-### 1. Deployed relay → Bark
+### 1. Deployed relay without a phone
 
 Local `workerd` / `wrangler dev` lacks an HTTP/2 client (`cloudflare/workerd#4841`), so pushes to Apple **must** be verified on a deployed Worker. Run this before any other release check.
+
+`scripts/smoke-relay.mjs` plays a phone (Node 22 or later, no packages). It enrolls a test device, has the relay push to a made-up token, judges Apple's answer and removes the device again. Put only the relay's `ENROLL_SECRET` in a private file outside the repository, and delete the file afterwards. The relay needs a free device place and `ENROLLMENT_ENABLED` not set to `"false"`.
+
+On the first deploy, prove once that a pass really means Apple accepted the push key:
+
+1. Put a wrong `APNS_KEY_ID` (10 other letters and digits) in `[env.prod.vars]` in `worker/wrangler.local.toml` and deploy.
+2. This must pass:
+   ```bash
+   node scripts/smoke-relay.mjs https://<WORKER_HOST> --secret-file <path> --expect-key-rejected
+   ```
+3. Put the right `APNS_KEY_ID` back and deploy.
+
+Then, and after every later deploy, run the normal test:
+
+```bash
+node scripts/smoke-relay.mjs https://<WORKER_HOST> --secret-file <path>
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Passed. Apple accepted the push key and refused only the made-up token |
+| 1 | A step failed, or the test device could not be removed. For the second case the script prints the command that revokes it |
+| 2 | Wrong usage |
+| 3 | The push key was rejected. The relay also answers this when it can't read `APNS_AUTH_KEY` and never asked Apple, so step 2 alone proves nothing: the normal test has to pass too |
+| 4 | The relay can't reach Apple. A local relay always ends here |
+| 5 | Apple gave another answer. Look for `bark_push_failed` in the relay log |
+| 6 | The push key was accepted, but `--expect-key-rejected` was given |
+
+The script reports whether the relay's Google and Microsoft sign-in IDs are set. "Set" means that the ID and its secret exist, not that sign-in works.
+
+With `ENROLLMENT_ENABLED = "false"`, this checks that the relay runs and refuses new devices. It needs no secret:
+
+```bash
+node scripts/smoke-relay.mjs https://<WORKER_HOST> --expect-closed
+```
+
+### 2. Deployed relay → Bark
 
 1. Deploy following the [install guide](../bark-install-guide.md).
 2. Connect Bark through **Add to Bark** (an address with a path).
@@ -35,7 +72,7 @@ Local `workerd` / `wrangler dev` lacks an HTTP/2 client (`cloudflare/workerd#484
 
 This shows that Workers can reach Apple's push service, that Bark's published key works, and that the payload matches `bark-server`'s. If Apple rejects the key and you then replace it, wait up to 45 minutes before testing again: the relay caches its Apple sign-in token.
 
-### 2. Real Rook build and real mail
+### 3. Real Rook build and real mail
 
 With the automation set up:
 
@@ -45,7 +82,7 @@ With the automation set up:
 - The Bark entry disappears a few seconds after a badge update, locked and unlocked.
 - **Release gate:** put the phone in Airplane Mode, cause a badge change, then reconnect. The badge itself must update, not only the notification.
 
-### 3. Personal Outlook.com
+### 4. Personal Outlook.com
 
 Personal Outlook.com accounts sometimes expose secondary aliases via `/beta/me/profile/emails`, and Graph `sendMail` may rewrite `from:` to the primary address depending on account configuration.
 
