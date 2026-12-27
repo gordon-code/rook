@@ -282,6 +282,37 @@ test("a device that can't be removed fails the run and is named with the revoke 
   assert.ok(output.includes(`WHERE device_id = '${relay.deviceId}'"`), output);
 });
 
+test("tries the removal twice, and accepts that the first one worked unseen", async (t) => {
+  for (const [first, second] of [
+    [503, undefined],
+    [503, [401, { error: "unknown_device" }]],
+  ]) {
+    const answers = [[first, { error: "service_unavailable" }], second];
+    const relay = await startRelay(t, { "DELETE /v1/devices/me": () => answers.shift() });
+    const { code, output } = await run(relay.url, "--secret-file", secretFile);
+    assert.equal(code, 0, output);
+    assert.deepEqual(answers, []);
+  }
+
+  const relay = await startRelay(t, {
+    "DELETE /v1/devices/me": [401, { error: "invalid_signature" }],
+  });
+  assert.equal((await run(relay.url, "--secret-file", secretFile)).code, 1);
+});
+
+test("enrolls nothing when this computer's clock is wrong", async (t) => {
+  for (const minutes of [-2, 2]) {
+    const date = new Date(Date.now() + minutes * 60_000).toUTCString();
+    const relay = await startRelay(t, {
+      "GET /v1/devices/challenge": [200, { challenge: "c".repeat(43) }, { date }],
+    });
+    const { code, output } = await run(relay.url, "--secret-file", secretFile);
+    assert.equal(code, 1, output);
+    assert.match(output, /clock/);
+    assert.equal(relay.calls.at(-1), "GET /v1/devices/challenge");
+  }
+});
+
 test("says that a device may be left when the registration answer is unusable", async (t) => {
   for (const answer of [
     [201, { device_id: "x'; DROP TABLE device_public_keys; --" }],

@@ -29,29 +29,32 @@ Not tested: a delay shorter than 5 seconds, a phone that is offline when both pu
 
 Local `workerd` / `wrangler dev` lacks an HTTP/2 client (`cloudflare/workerd#4841`), so pushes to Apple **must** be verified on a deployed Worker. Run this before any other release check.
 
-`scripts/smoke-relay.mjs` plays a phone (Node 22 or later, no packages). It enrolls a test device, has the relay push to a made-up token, judges Apple's answer and removes the device again. Put only the relay's `ENROLL_SECRET` in a private file outside the repository, and delete the file afterwards. The relay needs a free device place and `ENROLLMENT_ENABLED` not set to `"false"`.
+`scripts/smoke-relay.mjs` plays a phone (Node 22 or later, no packages). It enrolls a test device, has the relay push to a made-up token, judges Apple's answer and removes the device again. Put only the relay's `ENROLL_SECRET` in a private file outside the repository, and delete the file afterwards. The relay needs a free device place.
 
-On the first deploy, prove once that a pass really means Apple accepted the push key:
+Set up the relay with [Part 3 of the install guide](../bark-install-guide.md#part-3-deploy-the-relay). On the first deploy, prove once that a pass really means Apple accepted the push key:
 
-1. Put a wrong `APNS_KEY_ID` (10 other letters and digits) in `[env.prod.vars]` in `worker/wrangler.local.toml` and deploy.
+1. Before you deploy, put a wrong `APNS_KEY_ID` (10 other letters and digits) in `[env.prod.vars]` in `worker/wrangler.local.toml`. This is the one time to change an `APNS_*` value on purpose. Then deploy.
 2. This must pass:
    ```bash
    node scripts/smoke-relay.mjs https://<WORKER_HOST> --secret-file <path> --expect-key-rejected
    ```
 3. Put the right `APNS_KEY_ID` back and deploy.
 
-Then, and after every later deploy, run the normal test:
+Then run the normal test. Repeat it after later deploys:
 
 ```bash
 node scripts/smoke-relay.mjs https://<WORKER_HOST> --secret-file <path>
 ```
 
-If you closed enrollment, open it for this test and close it again. The relay keeps its Apple sign-in token for 45 minutes per Key ID. After you change `APNS_AUTH_KEY` or `APNS_TEAM_ID` without a new Key ID, wait that long, or the result can still be about the old values.
+The relay can go on using old values for a while, and the result is then about those:
+
+- **5 minutes after a deploy or a changed secret, unless the relay was never used before.** Cloudflare lets a running Durable Object [keep its old version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/) that long. Wait before you run the script.
+- **45 minutes after a new `APNS_AUTH_KEY` or `APNS_TEAM_ID` without a new `APNS_KEY_ID`.** The relay keeps its Apple sign-in token that long per Key ID.
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Passed. Apple accepted the push key and refused only the made-up token. Whether real pushes arrive, with the right `APNS_HOST` and `APNS_BUNDLE_ID`, only check 2 shows |
-| 1 | A step failed, or the test device could not be removed. For the second case the script prints the command that revokes it |
+| 0 | Passed. In the normal test: Apple accepted the push key and refused only the made-up token. Whether real pushes arrive, with the right `APNS_HOST` and `APNS_BUNDLE_ID`, only check 2 shows |
+| 1 | A step failed, or the test device may be left on the relay. The script then says how to revoke it |
 | 2 | Wrong usage |
 | 3 | The push key was rejected. The relay also answers this when it can't read `APNS_AUTH_KEY` and never asked Apple, so step 2 alone proves nothing: the normal test has to pass too |
 | 4 | The relay can't reach Apple. A local relay with a readable `APNS_AUTH_KEY` always ends here |
@@ -60,7 +63,7 @@ If you closed enrollment, open it for this test and close it again. The relay ke
 
 The script reports whether the relay's Google and Microsoft sign-in IDs are set. "Set" means that the ID and its secret exist, not that sign-in works.
 
-With `ENROLLMENT_ENABLED = "false"`, this checks that the relay runs and refuses new devices. It needs no secret:
+The normal test needs open enrollment. After you close it with `ENROLLMENT_ENABLED = "false"` and deploy, this checks that the relay runs and refuses new devices. It needs no secret:
 
 ```bash
 node scripts/smoke-relay.mjs https://<WORKER_HOST> --expect-closed
@@ -68,11 +71,11 @@ node scripts/smoke-relay.mjs https://<WORKER_HOST> --expect-closed
 
 ### 2. Deployed relay → Bark
 
-1. Deploy following the [install guide](../bark-install-guide.md).
+1. Use the relay from check 1 and follow the [install guide](../bark-install-guide.md) from Part 4.
 2. Connect Bark through **Add to Bark** (an address with a path).
 3. Tap **Send Test Push** and confirm the notification arrives decrypted.
 
-This shows that Workers can reach Apple's push service, that Bark's published key works, and that the payload matches `bark-server`'s. If you change the push key first, mind the 45 minutes described in check 1.
+This shows that Workers can reach Apple's push service, that Bark's published key works, and that the payload matches `bark-server`'s. If you change the push key first, mind the waiting times in check 1.
 
 ### 3. Real Rook build and real mail
 

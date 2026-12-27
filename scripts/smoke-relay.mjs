@@ -25,6 +25,8 @@ Exit codes:
 
 const MIN_SECRET_LENGTH = 32;
 const REQUEST_TIMEOUT_MS = 20_000;
+// The relay allows 60 seconds; the rest is room for the Date header's whole seconds and slow answers.
+const MAX_CLOCK_DIFFERENCE_MS = 50_000;
 const UUID_REGEX = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const PRINTABLE_ERROR_REGEX = /^[A-Za-z0-9_ ]{1,64}$/;
 
@@ -33,7 +35,6 @@ const HINTS = {
   enrollment_disabled: 'ENROLLMENT_ENABLED is "false".',
   enrollment_not_configured: "ENROLL_SECRET is missing on the relay or shorter than 32 characters.",
   invalid_enroll_proof: "The file holds another secret than the relay's ENROLL_SECRET.",
-  timestamp_out_of_window: "This computer's clock is more than a minute off.",
 };
 
 class UsageError extends Error {}
@@ -135,7 +136,7 @@ async function send(origin, step, method, path, { headers, body, finish = false 
     } catch {
       // Not the relay's own answer; the status says enough.
     }
-    return { status: response.status, json };
+    return { status: response.status, json, date: response.headers.get("date") };
   } catch (err) {
     if (interrupt.signal.aborted && !finish) {
       throw new StepError(`${step}: interrupted`);
@@ -201,12 +202,13 @@ function signP1363(privateKey, message) {
 
 async function enroll(origin, secret) {
   const step = "enroll a test device";
-  const { challenge } = expect(
-    step,
-    await send(origin, step, "GET", "/v1/devices/challenge"),
-    200,
-    (json) => typeof json?.challenge === "string",
-  );
+  const start = await send(origin, step, "GET", "/v1/devices/challenge");
+  const { challenge } = expect(step, start, 200, (json) => typeof json?.challenge === "string");
+  // With a wrong clock the relay would accept the registration but refuse the removal. A relay
+  // that sends no date, such as a local one, is not checked.
+  if (Math.abs(Date.now() - Date.parse(start.date)) > MAX_CLOCK_DIFFERENCE_MS) {
+    throw new StepError(`${step}: this computer's clock differs too much from the relay's`);
+  }
 
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const { x, y } = publicKey.export({ format: "jwk" });
@@ -308,7 +310,10 @@ function judgePush(answer, expectKeyRejected) {
   switch (`${answer.status} ${errorName(answer)}`) {
     case "422 invalid_device_token":
       return expectKeyRejected
-        ? [6, "Apple accepted the push key, but it should have been rejected."]
+        ? [
+            6,
+            "Apple accepted the push key, but it should have been rejected. The relay can use old values for 5 minutes after a deploy.",
+          ]
         : [0, "Apple accepted the push key and refused only the made-up token."];
     case "502 push_key_rejected":
       // The relay gives the same answer when it can't use its key at all.
@@ -316,7 +321,7 @@ function judgePush(answer, expectKeyRejected) {
         ? [0, "The push key was rejected, as expected. Now run the normal test with the right key."]
         : [
             3,
-            "The push key was rejected. Check APNS_KEY_ID, APNS_TEAM_ID and APNS_AUTH_KEY. The relay log shows bark_push_failed: status 403 is Apple's answer, 502 means the relay could not read APNS_AUTH_KEY. If you changed the key or the team ID but not the key ID, the relay may use its old Apple sign-in for up to 45 minutes.",
+            "The push key was rejected. Check APNS_KEY_ID, APNS_TEAM_ID and APNS_AUTH_KEY. The relay log shows bark_push_failed: status 403 is Apple's answer, 502 means the relay could not read APNS_AUTH_KEY. The relay can use old values for 5 minutes after a deploy, and for 45 minutes after a new key or team ID without a new key ID.",
           ];
     case "502 network_error":
     case "504 timeout":
@@ -333,19 +338,29 @@ function judgePush(answer, expectKeyRejected) {
 
 async function removeDevice(origin, device) {
   const step = "remove the test device";
-  try {
-    const path = "/v1/devices/me";
-    expect(step, await sendSigned(origin, device, step, "DELETE", path, { finish: true }), 200);
-    passed(step);
-    return true;
-  } catch (err) {
-    console.error(`FAIL: ${err.message}`);
-    console.error(`The test device ${device.deviceId} still takes a device place. Revoke it (for a dev relay, use rook-relay-dev and --env dev):
+  let failure;
+  for (const attempt of [1, 2]) {
+    try {
+      const path = "/v1/devices/me";
+      const answer = await sendSigned(origin, device, step, "DELETE", path, { finish: true });
+      // The first attempt can remove the device even though its answer never arrives.
+      const wasRemoved =
+        attempt === 2 && answer.status === 401 && errorName(answer) === "unknown_device";
+      if (!wasRemoved) {
+        expect(step, answer, 200);
+      }
+      passed(step);
+      return true;
+    } catch (err) {
+      failure = err.message;
+    }
+  }
+  console.error(`FAIL: ${failure}`);
+  console.error(`The test device ${device.deviceId} may still take a device place. Revoke it (for a dev relay, use rook-relay-dev and --env dev):
 
 npx --prefix worker wrangler d1 execute rook-relay-prod -c worker/wrangler.local.toml --env prod --remote --command "UPDATE device_public_keys SET revoked_at = unixepoch() WHERE device_id = '${device.deviceId}'"
 `);
-    return false;
-  }
+  return false;
 }
 
 async function testPush({ origin, secret, expectKeyRejected }) {
