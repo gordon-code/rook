@@ -133,7 +133,8 @@ describe("GET /v1/relay", () => {
     ] as const) {
       const value = configuredEnv[name];
       expect(value, name).toBeTruthy();
-      expect(body, name).not.toContain(value);
+      // As it would appear inside JSON, where the line breaks of a PEM key are escaped
+      expect(body, name).not.toContain(JSON.stringify(value).slice(1, -1));
     }
   });
 

@@ -10,7 +10,10 @@ const PLACEHOLDER_ID_REGEX = /^(?:PLACEHOLDER_.*|0{8}-0{4}-0{4}-0{4}-0{11}[0-9])
 // Null unless both are set: without the secret, a sign-in fails after the user has consented.
 function usableClientId(clientId: string | undefined, secret: string | undefined): string | null {
   const id = clientId?.trim() ?? "";
-  return id === "" || PLACEHOLDER_ID_REGEX.test(id) || !secret?.trim() ? null : id;
+  if (id === "" || PLACEHOLDER_ID_REGEX.test(id) || !secret?.trim()) {
+    return null;
+  }
+  return id;
 }
 
 export function relayInfoResponse(env: Env): Response {
