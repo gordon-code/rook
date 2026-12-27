@@ -280,9 +280,23 @@ final class AppRuntime: ObservableObject {
     #endif
     guard prepareForPushSync(), let syncEngine else { return }
 
-    // Lasts until the database is suspended, which can be after the intent has returned.
+    let endBackgroundTask = beginBackgroundTask()
+    let limit = Self.pushSyncLimit
+    let suspension = await databaseAccess.withWindow {
+      await syncEngine.syncAfterPush(limit: limit)
+    }
+    // The database can be suspended after the intent has returned.
+    Task {
+      await suspension?.value
+      endBackgroundTask()
+    }
+  }
+
+  /// Asks iOS to keep the app running until the returned closure is called. If iOS ends that early,
+  /// the database is suspended first.
+  private func beginBackgroundTask() -> () -> Void {
     var backgroundTask = UIBackgroundTaskIdentifier.invalid
-    let endBackgroundTask = {
+    let end = {
       if backgroundTask != .invalid {
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid
@@ -290,16 +304,9 @@ final class AppRuntime: ObservableObject {
     }
     backgroundTask = UIApplication.shared.beginBackgroundTask { [databaseAccess] in
       databaseAccess.expire()
-      endBackgroundTask()
+      end()
     }
-    let limit = Self.pushSyncLimit
-    let suspension = await databaseAccess.withWindow {
-      await syncEngine.syncAfterPush(limit: limit)
-    }
-    Task {
-      await suspension?.value
-      endBackgroundTask()
-    }
+    return end
   }
 
   private func prepareForPushSync() -> Bool {
@@ -795,7 +802,12 @@ final class AppRuntime: ObservableObject {
       // A background wake must not replace a pushed badge with a stale local count.
       badgeObservationCancellable = nil
       AttachmentPreviewCoordinator.sweepTemporaryAttachments()
-      databaseAccess.sceneEnteredBackground()
+      let endBackgroundTask = beginBackgroundTask()
+      let suspension = databaseAccess.sceneEnteredBackground()
+      Task {
+        await suspension.value
+        endBackgroundTask()
+      }
     case .inactive:
       break
     @unknown default:

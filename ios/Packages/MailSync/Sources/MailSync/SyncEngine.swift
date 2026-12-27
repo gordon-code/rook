@@ -244,9 +244,10 @@ public actor SyncEngine {
     try await sync(accountId: accountId, kind: .full)
   }
 
-  /// Runs one sync per account at a time. A full sync shares a running full sync. A push shares only
-  /// a sync that started after the push arrived, because an older one may have asked the server
-  /// before the new mail was there.
+  /// Runs one sync per account at a time, apart from a cancelled one that is still ending and can no
+  /// longer write. A full sync shares a running full sync. A push shares only a sync that started
+  /// after the push arrived, because an older one may have asked the server before the new mail was
+  /// there.
   private func sync(accountId: UUID, kind: SyncKind) async throws {
     let numberOnArrival = lastSyncNumber
     while let running = inFlightSyncs[accountId] {
