@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { base64UrlEncode, sha256Hex } from "../src/crypto";
 import worker from "../src/index";
+import { MIN_APP_API_LEVEL, RELAY_API_LEVEL } from "../src/relayInfo";
 import type { Env } from "../src/types";
 import wranglerToml from "../wrangler.toml?raw";
 
@@ -78,6 +79,12 @@ describe("GET /health", () => {
     const response = await worker.fetch(new Request(`${HOST}/health`), configuredEnv);
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('{"status":"ok","api":1}');
+  });
+});
+
+describe("API levels", () => {
+  it("lets an app at the relay's own level pass", () => {
+    expect(MIN_APP_API_LEVEL).toBeLessThanOrEqual(RELAY_API_LEVEL);
   });
 });
 
