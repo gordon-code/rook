@@ -26,7 +26,21 @@ public actor SyncEngine {
   private static let maxBackfillPagesPerFolder = 5
   private static let maxConcurrentInlineDownloads = 4
   private static let maxGraphInboxVerificationPages = 10
+  private static let defaultPushPause: TimeInterval = 60
+  private static let maxPushPause: TimeInterval = 15 * 60
   static let graphInboxVerificationScope = "graph_inbox_verified_at"
+
+  private enum SyncKind {
+    case full
+    /// New inbox metadata only, for the short time a push gives the app in the background.
+    case afterPush
+  }
+
+  private struct InFlightSync {
+    let number: UInt64
+    let kind: SyncKind
+    let task: Task<Void, Error>
+  }
 
   private struct DebouncedDraftSave {
     let token: UUID
@@ -46,7 +60,10 @@ public actor SyncEngine {
   private let logger = MailLogger(category: "SyncEngine")
 
   private var onUnreadCountChanged: (@Sendable () async -> Void)?
-  private var inFlightSyncs: [UUID: Task<Void, Error>] = [:]
+  private var inFlightSyncs: [UUID: InFlightSync] = [:]
+  private var lastSyncNumber: UInt64 = 0
+  private var waitingPushes = 0
+  private var pushSyncsPausedUntil: [UUID: Date] = [:]
   private var backfillTasks: [UUID: Task<Void, Never>] = [:]
   private var threadLoadTasks: [UUID: [UUID: Task<LoadedThreadContent, Error>]] = [:]
   private var debouncedDraftSaves: [UUID: DebouncedDraftSave] = [:]
@@ -87,7 +104,7 @@ public actor SyncEngine {
 
   deinit {
     authUpdatesTask?.cancel()
-    for task in inFlightSyncs.values { task.cancel() }
+    for sync in inFlightSyncs.values { sync.task.cancel() }
     for task in backfillTasks.values { task.cancel() }
     for taskMap in threadLoadTasks.values {
       for task in taskMap.values { task.cancel() }
@@ -98,8 +115,8 @@ public actor SyncEngine {
   public func cancelAllWork(for accountId: UUID) {
     removedAccountIds.insert(accountId)
     removedAccountsLock.withLock { _ = $0.insert(accountId) }
-    inFlightSyncs[accountId]?.cancel()
-    inFlightSyncs.removeValue(forKey: accountId)
+    inFlightSyncs.removeValue(forKey: accountId)?.task.cancel()
+    pushSyncsPausedUntil.removeValue(forKey: accountId)
     backfillTasks[accountId]?.cancel()
     backfillTasks.removeValue(forKey: accountId)
     if let loads = threadLoadTasks.removeValue(forKey: accountId) {
@@ -155,6 +172,46 @@ public actor SyncEngine {
   /// Returns `true` when every active account synced, or there are none.
   @discardableResult
   public func syncAllAccounts() async -> Bool {
+    await syncAllAccounts(kind: .full)
+  }
+
+  /// Loads new inbox mail for every active account and returns within `limit`. Whatever was stored
+  /// by then stays, and the next sync continues from there. Returns `true` if all accounts synced.
+  @discardableResult
+  public func syncAfterPush(limit: Duration) async -> Bool {
+    waitingPushes += 1
+    let (results, continuation) = AsyncStream.makeStream(of: Bool.self)
+    // Not a task group: that would wait for a token refresh, which ignores cancellation.
+    let work = Task {
+      continuation.yield(await self.syncAllAccounts(kind: .afterPush))
+    }
+    let sleep = self.sleep
+    let timer = Task {
+      try await sleep(limit)
+      continuation.yield(false)
+    }
+    defer {
+      work.cancel()
+      timer.cancel()
+      waitingPushes -= 1
+      if waitingPushes == 0 {
+        cancelPushSyncs()
+      }
+    }
+    for await syncedInTime in results {
+      return syncedInTime
+    }
+    return false
+  }
+
+  private func cancelPushSyncs() {
+    for (accountId, sync) in inFlightSyncs where sync.kind == .afterPush {
+      sync.task.cancel()
+      inFlightSyncs.removeValue(forKey: accountId)
+    }
+  }
+
+  private func syncAllAccounts(kind: SyncKind) async -> Bool {
     let accounts: [Account]
     do {
       accounts = try await database.fetchAccounts()
@@ -167,7 +224,7 @@ public actor SyncEngine {
         group.addTask { [weak self] in
           guard let self else { return false }
           do {
-            try await self.syncAccount(accountId: account.id)
+            try await self.sync(accountId: account.id, kind: kind)
             return true
           } catch {
             return false
@@ -183,18 +240,42 @@ public actor SyncEngine {
   }
 
   public func syncAccount(accountId: UUID) async throws {
-    if let existing = inFlightSyncs[accountId] {
-      return try await existing.value
+    try await sync(accountId: accountId, kind: .full)
+  }
+
+  /// Runs one sync per account at a time. A full sync shares a running full sync. A push shares only
+  /// a sync that started after the push arrived, because an older one may have asked the server
+  /// before the new mail was there.
+  private func sync(accountId: UUID, kind: SyncKind) async throws {
+    let numberOnArrival = lastSyncNumber
+    while let running = inFlightSyncs[accountId] {
+      let coversThisCall =
+        switch kind {
+        case .full: running.kind == .full
+        case .afterPush: running.number > numberOnArrival
+        }
+      if coversThisCall {
+        return try await running.task.value
+      }
+      _ = await running.task.result
+      try Task.checkCancellation()
     }
 
+    lastSyncNumber += 1
+    let number = lastSyncNumber
     let task = Task<Void, Error> { [self] in
-      try await self.performSync(accountId: accountId)
+      // Removed before the task ends, so that a waiting call never finds a finished sync.
+      defer { removeInFlightSync(accountId: accountId, number: number) }
+      try await performSync(accountId: accountId, kind: kind)
     }
-    inFlightSyncs[accountId] = task
-    defer {
+    inFlightSyncs[accountId] = InFlightSync(number: number, kind: kind, task: task)
+    try await task.value
+  }
+
+  private func removeInFlightSync(accountId: UUID, number: UInt64) {
+    if inFlightSyncs[accountId]?.number == number {
       inFlightSyncs.removeValue(forKey: accountId)
     }
-    try await task.value
   }
 
   public func persistRemoteSearchMessages(
@@ -221,7 +302,7 @@ public actor SyncEngine {
     }
   }
 
-  private func performSync(accountId: UUID) async throws {
+  private func performSync(accountId: UUID, kind: SyncKind) async throws {
     guard !removedAccountIds.contains(accountId) else { return }
     let account = try await database.writer.read { db in
       try MailDatabase.fetchAccount(id: accountId, in: db)
@@ -258,7 +339,9 @@ public actor SyncEngine {
     })?.updatedAt
 
     do {
-      if deltaCursors.isEmpty {
+      if kind == .afterPush {
+        try await performPushSync(account: account, provider: provider, cursors: deltaCursors)
+      } else if deltaCursors.isEmpty {
         try await performInitialSync(account: account, provider: provider)
       } else {
         try await performDeltaSync(
@@ -275,6 +358,45 @@ public actor SyncEngine {
     }
 
     await onUnreadCountChanged?()
+  }
+
+  /// Skips everything that is slow or carries bodies: first syncs, expired cursors, drafts, aliases
+  /// and Graph's other folders. The next full sync does those.
+  private func performPushSync(
+    account: Account,
+    provider: any MailProvider,
+    cursors: [SyncCursor]
+  ) async throws {
+    if let pausedUntil = pushSyncsPausedUntil[account.id] {
+      let remaining = pausedUntil.timeIntervalSince(now())
+      guard remaining <= 0 else { throw MailError.rateLimited(retryAfter: remaining) }
+      pushSyncsPausedUntil.removeValue(forKey: account.id)
+    }
+
+    let graphInboxScope = GraphProvider.scopeName(forFolder: "inbox")
+    for cursor in cursors where account.provider == .gmail || cursor.scope == graphInboxScope {
+      var cursorValue = cursor.cursor
+      var hasMore = true
+      while hasMore {
+        try Task.checkCancellation()
+        let page: SyncDeltaPage
+        do {
+          page = try await provider.fetchDeltaPage(
+            account: account,
+            scope: cursor.scope,
+            cursor: cursorValue
+          )
+        } catch MailError.rateLimited(let retryAfter) {
+          let pause = min(max(retryAfter ?? Self.defaultPushPause, 1), Self.maxPushPause)
+          pushSyncsPausedUntil[account.id] = now().addingTimeInterval(pause)
+          throw MailError.rateLimited(retryAfter: retryAfter)
+        }
+        try Task.checkCancellation()
+        try await storeDeltaPage(page, accountId: account.id, scope: cursor.scope)
+        cursorValue = page.nextCursor
+        hasMore = page.hasMore
+      }
+    }
   }
 
   private func performInitialSync(
@@ -355,88 +477,7 @@ public actor SyncEngine {
             scope: cursor.scope,
             cursor: currentCursorValue
           )
-          let currentNow = now()
-
-          try await database.writer.write { db in
-            let overlayIds = try OutboxStore.activeOverlayMessageIds(
-              accountId: account.id,
-              now: currentNow,
-              tombstoneTTL: tombstoneTTL,
-              in: db
-            )
-
-            let mergedUpserts = try Self.applyOverlayGuard(
-              incoming: page.upsertedMessages,
-              accountId: account.id,
-              overlayIds: overlayIds,
-              in: db
-            )
-            if !mergedUpserts.isEmpty || !page.upsertedAttachments.isEmpty {
-              try ThreadMaterializer.upsertMessages(
-                mergedUpserts,
-                attachments: page.upsertedAttachments,
-                in: db
-              )
-            }
-
-            // Handle Graph folder-scoped @removed by clearing ONLY that folder's bit in one batch.
-            let candidateRemovalIds = Array(
-              Set(page.removedFromFolder.map(\.messageId)).subtracting(overlayIds)
-            )
-            if !candidateRemovalIds.isEmpty {
-              var existingById = try Self.fetchMessages(
-                accountId: account.id,
-                messageIds: candidateRemovalIds,
-                in: db
-              )
-              var updatedRemovals: [Message] = []
-              for removal in page.removedFromFolder
-              where !overlayIds.contains(removal.messageId) {
-                if var existing = existingById[removal.messageId] {
-                  existing.folderFlags.remove(removal.folder)
-                  existingById[removal.messageId] = existing
-                }
-              }
-              for id in candidateRemovalIds {
-                if let updated = existingById[id] {
-                  updatedRemovals.append(updated)
-                }
-              }
-              if !updatedRemovals.isEmpty {
-                try ThreadMaterializer.upsertMessages(updatedRemovals, in: db)
-              }
-            }
-
-            let deletableIds = page.removedMessageIds.filter { !overlayIds.contains($0) }
-            if !deletableIds.isEmpty {
-              try ThreadMaterializer.deleteMessages(
-                accountId: account.id,
-                messageIds: deletableIds,
-                in: db
-              )
-            }
-
-            try MailDatabase.upsertCursor(
-              SyncCursor(
-                accountId: account.id,
-                scope: cursor.scope,
-                cursor: page.nextCursor,
-                updatedAt: currentNow
-              ),
-              in: db
-            )
-
-            if let authoritativeUnread = page.authoritativeInboxUnreadCount,
-              overlayIds.isEmpty
-            {
-              try ThreadMaterializer.reconcileInboxUnreadCount(
-                accountId: account.id,
-                authoritativeCount: authoritativeUnread,
-                in: db
-              )
-            }
-          }
-
+          try await storeDeltaPage(page, accountId: account.id, scope: cursor.scope)
           currentCursorValue = page.nextCursor
           keepPaging = page.hasMore
         } catch MailError.cursorExpired(let expiredScope) {
@@ -514,6 +555,95 @@ public actor SyncEngine {
 
     if let remoteDrafts = try? await provider.fetchDrafts(account: account) {
       try? await mergeRemoteDrafts(remoteDrafts, accountId: account.id)
+    }
+  }
+
+  /// Stores a page and its cursor in one transaction, so an interrupted sync never skips mail.
+  private func storeDeltaPage(
+    _ page: SyncDeltaPage,
+    accountId: UUID,
+    scope: String
+  ) async throws {
+    let currentNow = now()
+
+    try await database.writer.write { db in
+      let overlayIds = try OutboxStore.activeOverlayMessageIds(
+        accountId: accountId,
+        now: currentNow,
+        tombstoneTTL: tombstoneTTL,
+        in: db
+      )
+
+      let mergedUpserts = try Self.applyOverlayGuard(
+        incoming: page.upsertedMessages,
+        accountId: accountId,
+        overlayIds: overlayIds,
+        in: db
+      )
+      if !mergedUpserts.isEmpty || !page.upsertedAttachments.isEmpty {
+        try ThreadMaterializer.upsertMessages(
+          mergedUpserts,
+          attachments: page.upsertedAttachments,
+          in: db
+        )
+      }
+
+      // Handle Graph folder-scoped @removed by clearing ONLY that folder's bit in one batch.
+      let candidateRemovalIds = Array(
+        Set(page.removedFromFolder.map(\.messageId)).subtracting(overlayIds)
+      )
+      if !candidateRemovalIds.isEmpty {
+        var existingById = try Self.fetchMessages(
+          accountId: accountId,
+          messageIds: candidateRemovalIds,
+          in: db
+        )
+        var updatedRemovals: [Message] = []
+        for removal in page.removedFromFolder
+        where !overlayIds.contains(removal.messageId) {
+          if var existing = existingById[removal.messageId] {
+            existing.folderFlags.remove(removal.folder)
+            existingById[removal.messageId] = existing
+          }
+        }
+        for id in candidateRemovalIds {
+          if let updated = existingById[id] {
+            updatedRemovals.append(updated)
+          }
+        }
+        if !updatedRemovals.isEmpty {
+          try ThreadMaterializer.upsertMessages(updatedRemovals, in: db)
+        }
+      }
+
+      let deletableIds = page.removedMessageIds.filter { !overlayIds.contains($0) }
+      if !deletableIds.isEmpty {
+        try ThreadMaterializer.deleteMessages(
+          accountId: accountId,
+          messageIds: deletableIds,
+          in: db
+        )
+      }
+
+      try MailDatabase.upsertCursor(
+        SyncCursor(
+          accountId: accountId,
+          scope: scope,
+          cursor: page.nextCursor,
+          updatedAt: currentNow
+        ),
+        in: db
+      )
+
+      if let authoritativeUnread = page.authoritativeInboxUnreadCount,
+        overlayIds.isEmpty
+      {
+        try ThreadMaterializer.reconcileInboxUnreadCount(
+          accountId: accountId,
+          authoritativeCount: authoritativeUnread,
+          in: db
+        )
+      }
     }
   }
 

@@ -9,6 +9,15 @@ public final class MailDatabase: Sendable {
     self.writer = writer
   }
 
+  private static func databaseURL(in directoryURL: URL) -> URL {
+    directoryURL.appendingPathComponent("rook.sqlite")
+  }
+
+  /// Works before the first unlock too, when the database itself cannot be read.
+  public static func databaseFileExists(at directoryURL: URL) -> Bool {
+    FileManager.default.fileExists(atPath: databaseURL(in: directoryURL).path)
+  }
+
   public static func openProductionPool(at directoryURL: URL) throws -> MailDatabase {
     let fileManager = FileManager.default
     try fileManager.createDirectory(
@@ -28,7 +37,7 @@ public final class MailDatabase: Sendable {
     resourceValues.isExcludedFromBackup = true
     try dirURL.setResourceValues(resourceValues)
 
-    let dbURL = directoryURL.appendingPathComponent("rook.sqlite")
+    let dbURL = databaseURL(in: directoryURL)
     var config = Configuration()
     config.observesSuspensionNotifications = true
     config.prepareDatabase { db in

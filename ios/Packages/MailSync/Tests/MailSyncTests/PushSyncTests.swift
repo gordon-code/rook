@@ -1,0 +1,481 @@
+import Foundation
+import GRDB
+import MailCore
+import MailProviders
+import MailStore
+import XCTest
+import os
+
+@testable import MailSync
+
+final class PushSyncTests: XCTestCase {
+  private struct Environment {
+    let database: MailDatabase
+    let provider: MockSyncMailProvider
+    let outbox: OutboxProcessor
+    let engine: SyncEngine
+    let account: Account
+    let directory: URL
+  }
+
+  /// Holds provider calls until the test releases them, and reports each arrival.
+  private final class Gate: Sendable {
+    private let arrivals: AsyncStream<Void>
+    private let arrived: AsyncStream<Void>.Continuation
+    private let releases: AsyncStream<Void>
+    private let released: AsyncStream<Void>.Continuation
+
+    init() {
+      (arrivals, arrived) = AsyncStream.makeStream(of: Void.self)
+      (releases, released) = AsyncStream.makeStream(of: Void.self)
+    }
+
+    func pass() async {
+      arrived.yield(())
+      for await _ in releases { return }
+    }
+
+    func waitForArrival() async {
+      for await _ in arrivals { return }
+    }
+
+    func release() { released.yield(()) }
+  }
+
+  private static let gmailScope = "gmail_history"
+
+  private func makeEnvironment(
+    kind: MailProviderKind = .gmail,
+    cursors: [String: String] = ["gmail_history": "100"],
+    now: @escaping @Sendable () -> Date = { Date() }
+  ) async throws -> Environment {
+    let database = try MailDatabase.openInMemoryQueue()
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("PushSyncTests-\(UUID().uuidString)", isDirectory: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+    let bodyStore = try BodyDiskStore(rootURL: directory)
+    let provider = MockSyncMailProvider(kind: kind)
+    let outbox = OutboxProcessor(
+      database: database,
+      bodyDiskStore: bodyStore,
+      providers: [kind: provider],
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    let engine = SyncEngine(
+      database: database,
+      bodyDiskStore: bodyStore,
+      providers: [kind: provider],
+      outboxProcessor: outbox,
+      now: now
+    )
+    let account = Account(
+      provider: kind,
+      providerSubject: "push",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await database.upsertAccount(account)
+    for (scope, cursor) in cursors {
+      try await database.upsertCursor(
+        SyncCursor(accountId: account.id, scope: scope, cursor: cursor)
+      )
+    }
+    return Environment(
+      database: database,
+      provider: provider,
+      outbox: outbox,
+      engine: engine,
+      account: account,
+      directory: directory
+    )
+  }
+
+  private static func message(_ id: String, accountId: UUID) -> Message {
+    Message(
+      accountId: accountId,
+      messageId: id,
+      threadId: "thread-\(id)",
+      fromAddress: "a@example.com",
+      fromName: "A",
+      toAddresses: ["user@example.com"],
+      date: Date(timeIntervalSince1970: 100),
+      isRead: false,
+      folderFlags: .inbox,
+      subject: "Subject \(id)",
+      snippet: "Snippet \(id)"
+    )
+  }
+
+  private static func page(
+    _ messages: [Message] = [],
+    cursor: String,
+    hasMore: Bool = false
+  ) -> SyncDeltaPage {
+    SyncDeltaPage(
+      upsertedMessages: messages,
+      upsertedAttachments: [],
+      removedMessageIds: [],
+      nextCursor: cursor,
+      hasMore: hasMore
+    )
+  }
+
+  private func messageIds(_ env: Environment) async throws -> [String] {
+    try await env.database.writer.read { db in
+      try String.fetchAll(db, sql: "SELECT messageId FROM messages ORDER BY messageId")
+    }
+  }
+
+  private func cursor(_ env: Environment, scope: String = gmailScope) async throws -> String? {
+    let accountId = env.account.id
+    return try await env.database.writer.read { db in
+      try MailDatabase.fetchCursor(accountId: accountId, scope: scope, in: db)?.cursor
+    }
+  }
+
+  // MARK: - What a push loads
+
+  func testPushStoresNewMailWithoutDraftsAliasesOrBodies() async throws {
+    let env = try await makeEnvironment()
+    env.provider.deltaHandler = { account, _, _ in
+      Self.page([Self.message("m1", accountId: account.id)], cursor: "101")
+    }
+    env.provider.draftsHandler = { _ in
+      XCTFail("Drafts carry full bodies")
+      return []
+    }
+    env.provider.aliasesHandler = { _ in
+      XCTFail("Aliases are not needed for the inbox")
+      return []
+    }
+
+    let synced = await env.engine.syncAfterPush(limit: .seconds(30))
+
+    XCTAssertTrue(synced)
+    let ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1"])
+    let stored = try await cursor(env)
+    XCTAssertEqual(stored, "101")
+    let files = try FileManager.default.subpathsOfDirectory(atPath: env.directory.path)
+    XCTAssertEqual(files, [])
+  }
+
+  func testPushSkipsFirstSyncAndExpiredCursorRecovery() async throws {
+    let fresh = try await makeEnvironment(cursors: [:])
+    fresh.provider.initialSyncHandler = { _ in
+      XCTFail("A push must not run the first sync")
+      throw MailError.networkUnavailable
+    }
+    _ = await fresh.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertEqual(fresh.provider.deltaCallCount, 0)
+
+    let expired = try await makeEnvironment()
+    expired.provider.initialSyncHandler = { _ in
+      XCTFail("A push must not rebuild an expired cursor")
+      throw MailError.networkUnavailable
+    }
+    expired.provider.deltaHandler = { _, scope, _ in throw MailError.cursorExpired(scope: scope) }
+    let synced = await expired.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertFalse(synced)
+    let stored = try await cursor(expired)
+    XCTAssertEqual(stored, "100", "The next foreground sync recovers it")
+  }
+
+  func testGraphPushSyncsOnlyTheInboxAndKeepsRowsWithoutAFolder() async throws {
+    let inbox = GraphProvider.scopeName(forFolder: "inbox")
+    let archive = GraphProvider.scopeName(forFolder: "archive")
+    let env = try await makeEnvironment(kind: .graph, cursors: [inbox: "i1", archive: "a1"])
+    let accountId = env.account.id
+    try await env.database.writer.write { db in
+      try ThreadMaterializer.upsertMessages([Self.message("moved", accountId: accountId)], in: db)
+    }
+    env.provider.backfillHandler = { _, _, _ in
+      XCTFail("A push must not verify the whole inbox")
+      throw MailError.networkUnavailable
+    }
+    env.provider.deltaHandler = { _, scope, _ in
+      XCTAssertEqual(scope, inbox)
+      return SyncDeltaPage(
+        upsertedMessages: [],
+        upsertedAttachments: [],
+        removedMessageIds: [],
+        removedFromFolder: [FolderRemoval(messageId: "moved", folder: .inbox)],
+        nextCursor: "i2",
+        hasMore: false
+      )
+    }
+
+    let synced = await env.engine.syncAfterPush(limit: .seconds(30))
+
+    XCTAssertTrue(synced)
+    XCTAssertEqual(env.provider.deltaCallCount, 1)
+    let ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["moved"], "Its new folder arrives with the next full sync")
+    let inboxThreads = try await env.database.writer.read { db in
+      try MailDatabase.fetchThreads(folder: .inbox, sortOrder: .newest, in: db)
+    }
+    XCTAssertEqual(inboxThreads.count, 0)
+    let archiveCursor = try await cursor(env, scope: archive)
+    XCTAssertEqual(archiveCursor, "a1")
+  }
+
+  func testPushSendsNothingFromTheOutbox() async throws {
+    let env = try await makeEnvironment()
+    let accountId = env.account.id
+    try await env.database.writer.write { db in
+      try ThreadMaterializer.upsertMessages([Self.message("m1", accountId: accountId)], in: db)
+    }
+    await env.outbox.start()
+    await env.outbox.quiesceForBackground()
+    try await env.outbox.enqueueThreadMutation(
+      accountId: accountId,
+      threadIds: ["thread-m1"],
+      op: .markRead
+    )
+    // A token refresh in the background can report a paused account as active again.
+    await env.outbox.resumeAfterReauth(accountId: accountId)
+    _ = await env.engine.syncAfterPush(limit: .seconds(30))
+    await env.outbox.flushAccount(accountId: accountId)
+    XCTAssertEqual(env.provider.recordedBatchRequests.count, 0)
+
+    await env.outbox.resumeFromForeground()
+    await env.outbox.flushAccount(accountId: accountId)
+    XCTAssertEqual(env.provider.recordedBatchRequests.count, 1)
+  }
+
+  // MARK: - Two at once
+
+  func testPushDuringAnOlderFullSyncAsksTheServerAgain() async throws {
+    let env = try await makeEnvironment()
+    let gate = Gate()
+    let calls = OSAllocatedUnfairLock(initialState: 0)
+    env.provider.deltaHandler = { account, _, _ in
+      let call = calls.withLock { count -> Int in
+        count += 1
+        return count
+      }
+      if call == 1 {
+        await gate.pass()
+        return Self.page(cursor: "101")
+      }
+      return Self.page([Self.message("new", accountId: account.id)], cursor: "102")
+    }
+
+    let accountId = env.account.id
+    let full = Task { try await env.engine.syncAccount(accountId: accountId) }
+    await gate.waitForArrival()
+    let push = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(calls.withLock { $0 }, 1, "One sync per account at a time")
+    gate.release()
+
+    try await full.value
+    let synced = await push.value
+    XCTAssertTrue(synced)
+    let ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["new"])
+  }
+
+  func testABurstOfPushesNeedsOnlyOneMoreSync() async throws {
+    let env = try await makeEnvironment()
+    let gate = Gate()
+    let calls = OSAllocatedUnfairLock(initialState: 0)
+    env.provider.deltaHandler = { _, _, _ in
+      let call = calls.withLock { count -> Int in
+        count += 1
+        return count
+      }
+      if call == 1 { await gate.pass() }
+      return Self.page(cursor: "10\(call)")
+    }
+
+    let first = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    await gate.waitForArrival()
+    let burst = (0..<20).map { _ in
+      Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    }
+    try await Task.sleep(for: .milliseconds(50))
+    gate.release()
+
+    _ = await first.value
+    for push in burst {
+      let synced = await push.value
+      XCTAssertTrue(synced)
+    }
+    XCTAssertEqual(calls.withLock { $0 }, 2)
+  }
+
+  func testAFullSyncWaitsForPushesAndThenRunsCompletely() async throws {
+    let env = try await makeEnvironment()
+    let gate = Gate()
+    let calls = OSAllocatedUnfairLock(initialState: 0)
+    let draftFetches = OSAllocatedUnfairLock(initialState: 0)
+    env.provider.deltaHandler = { _, _, _ in
+      let call = calls.withLock { count -> Int in
+        count += 1
+        return count
+      }
+      if call == 1 { await gate.pass() }
+      return Self.page(cursor: "10\(call)")
+    }
+    env.provider.draftsHandler = { _ in
+      draftFetches.withLock { $0 += 1 }
+      return []
+    }
+
+    let accountId = env.account.id
+    let push = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    await gate.waitForArrival()
+    let full = Task { try await env.engine.syncAccount(accountId: accountId) }
+    try await Task.sleep(for: .milliseconds(50))
+    let laterPush = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    try await Task.sleep(for: .milliseconds(50))
+    gate.release()
+
+    _ = await push.value
+    try await full.value
+    let laterSynced = await laterPush.value
+    XCTAssertTrue(laterSynced)
+    XCTAssertEqual(draftFetches.withLock { $0 }, 1, "The full sync did its own work")
+  }
+
+  // MARK: - Cut off half-way
+
+  func testTheTimeLimitReturnsOnTimeAndTheNextSyncContinues() async throws {
+    let env = try await makeEnvironment()
+    let reachedSecondPage = Gate()
+    let isStuck = OSAllocatedUnfairLock(initialState: true)
+    env.provider.deltaHandler = { account, _, cursor in
+      if cursor == "100" {
+        return Self.page([Self.message("m1", accountId: account.id)], cursor: "101", hasMore: true)
+      }
+      XCTAssertEqual(cursor, "101", "It continues from the last stored page")
+      if isStuck.withLock({ $0 }) {
+        // Ignores cancellation, like a token refresh that must finish.
+        await Task.detached { await reachedSecondPage.pass() }.value
+      }
+      return Self.page([Self.message("m2", accountId: account.id)], cursor: "102")
+    }
+
+    let started = ContinuousClock.now
+    let synced = await env.engine.syncAfterPush(limit: .milliseconds(300))
+    XCTAssertFalse(synced)
+    XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
+    var ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1"])
+    var stored = try await cursor(env)
+    XCTAssertEqual(stored, "101")
+
+    // The stuck call finishes late; its cancelled sync must not write.
+    isStuck.withLock { $0 = false }
+    reachedSecondPage.release()
+    try await Task.sleep(for: .milliseconds(100))
+    ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1"])
+
+    let resumed = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertTrue(resumed)
+    ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1", "m2"])
+    stored = try await cursor(env)
+    XCTAssertEqual(stored, "102")
+  }
+
+  func testOnePushLeavingDoesNotCutOffTheOther() async throws {
+    let env = try await makeEnvironment()
+    let gate = Gate()
+    let calls = OSAllocatedUnfairLock(initialState: 0)
+    env.provider.deltaHandler = { account, _, _ in
+      calls.withLock { $0 += 1 }
+      await gate.pass()
+      return Self.page([Self.message("m1", accountId: account.id)], cursor: "101")
+    }
+
+    let short = Task { await env.engine.syncAfterPush(limit: .milliseconds(300)) }
+    await gate.waitForArrival()
+    let long = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    let shortSynced = await short.value
+    XCTAssertFalse(shortSynced)
+
+    gate.release()
+    gate.release()
+    let longSynced = await long.value
+    XCTAssertTrue(longSynced)
+    XCTAssertEqual(calls.withLock { $0 }, 2)
+    let ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1"])
+  }
+
+  func testTheTimeLimitNeverCancelsAFullSync() async throws {
+    let env = try await makeEnvironment()
+    let gate = Gate()
+    env.provider.deltaHandler = { account, _, _ in
+      await gate.pass()
+      try Task.checkCancellation()
+      return Self.page([Self.message("m1", accountId: account.id)], cursor: "101")
+    }
+
+    let accountId = env.account.id
+    let full = Task { try await env.engine.syncAccount(accountId: accountId) }
+    await gate.waitForArrival()
+    let synced = await env.engine.syncAfterPush(limit: .milliseconds(100))
+    XCTAssertFalse(synced)
+    gate.release()
+    try await full.value
+    let ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1"])
+  }
+
+  // MARK: - Errors and rate limits
+
+  func testALockedKeychainLeavesTheAccountSignedIn() async throws {
+    let env = try await makeEnvironment()
+    env.provider.deltaHandler = { _, _, _ in
+      throw KeychainError.unexpectedStatus(errSecInteractionNotAllowed)
+    }
+    let synced = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertFalse(synced)
+    let accounts = try await env.database.fetchAccounts()
+    XCTAssertEqual(accounts.map(\.authState), [.active])
+  }
+
+  func testRateLimitPausesPushSyncsButNotTheForeground() async throws {
+    let clock = MutableTestClock()
+    let env = try await makeEnvironment(now: { clock.now })
+    let retryAfter = OSAllocatedUnfairLock<TimeInterval?>(initialState: 120)
+    let isLimited = OSAllocatedUnfairLock(initialState: true)
+    env.provider.deltaHandler = { _, _, cursor in
+      if isLimited.withLock({ $0 }) {
+        throw MailError.rateLimited(retryAfter: retryAfter.withLock { $0 })
+      }
+      return Self.page(cursor: cursor)
+    }
+
+    _ = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertEqual(env.provider.deltaCallCount, 1)
+    clock.advance(by: 119)
+    let paused = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertFalse(paused)
+    XCTAssertEqual(env.provider.deltaCallCount, 1)
+
+    _ = try? await env.engine.syncAccount(accountId: env.account.id)
+    XCTAssertEqual(env.provider.deltaCallCount, 2, "Opening the app always tries")
+
+    clock.advance(by: 2)
+    retryAfter.withLock { $0 = nil }
+    _ = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertEqual(env.provider.deltaCallCount, 3)
+    clock.advance(by: 59)
+    _ = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertEqual(env.provider.deltaCallCount, 3, "60 s without a Retry-After")
+
+    clock.advance(by: 2)
+    retryAfter.withLock { $0 = 86_400 }
+    _ = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertEqual(env.provider.deltaCallCount, 4)
+    clock.advance(by: 901)
+    isLimited.withLock { $0 = false }
+    let synced = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertTrue(synced, "Never paused for more than 15 minutes")
+  }
+}

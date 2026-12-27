@@ -33,6 +33,8 @@
       items[key(service, account)] = data
     }
 
+    public func updateAccessibility(service: String, account: String, accessible: String) throws {}
+
     public func delete(service: String, account: String) throws {
       lock.lock()
       defer { lock.unlock() }

@@ -423,7 +423,7 @@ In Rook, open Settings (the gear icon) and find the section **Bark Push**.
 
 ### iOS 27 or later: on Rook's own icon
 
-A Shortcuts automation reads Bark's notification and sets Rook's badge.
+A Shortcuts automation reads Bark's notification and sets Rook's badge. Rook then spends up to 15 seconds loading the new mail (sender, subject and preview), so it is already there when you open the app. This also works while the iPhone is locked. The full message still loads when you open it.
 
 **1. Rook's notification settings.** iOS **Settings** > **Notifications** > **Rook**: **Allow Notifications** on, **Badges** on.
 
@@ -520,6 +520,7 @@ This live output shows request addresses, **including your secret Bark address**
 | **Failed to register bundle identifier** (Xcode) | The bundle ID is taken | Change `bundleIdPrefix` (Path A, step 2), and use the same ID in the Google iOS client |
 | Rook no longer opens | The 7-day signature ended | Path A: press **Run** again. Path B: refresh in SideStore |
 | Badge does not change while locked (iOS 27+) | Automation or settings | Check **Allow Running When Locked**, **Notification Center** on, **Require Face ID** off, **Automation** on |
+| The badge changes, but the new mail appears only after opening Rook | Rook has not been opened since it was installed or updated, the iPhone has not been unlocked since a restart, or the network was slow | Unlock the iPhone and open Rook once. After that, new mail loads with the next push |
 | **"Open in Rook?"** appears after tapping a notification | iOS asks before one app opens another | Tap **Open** |
 | Badge is wrong or stuck | A missed update | Open Rook, or wait for the daily re-send |
 | **This iPhone was removed from the relay** | Usually 30 days without contact | Enter the enrollment secret, tap **Save Bark Settings**, open Bark once, turn on **Immediate Push Badges** and sign in to each account |
@@ -535,5 +536,6 @@ This live output shows request addresses, **including your secret Bark address**
   If it leaked, follow [Bark address or encryption key](setup.md#bark-address-or-encryption-key).
 - **A notification in Bark is never proof that Rook sent it.** Bark's push key is public and Bark also shows unencrypted pushes.
 - **Never type a password into a page opened from a Bark notification.**
+- **Rook's mail sign-ins can be used while the iPhone is locked**, from the first unlock after a restart. Loading mail after a push needs this. They stay on this iPhone and are never in a backup that another device can use. Rook's mail database (the list, previews and the searchable text of mails you opened) has the same protection. Downloaded message files and attachments, the Bark key and the relay key are readable only while the iPhone is unlocked.
 - Keep your `ENROLL_SECRET` and client IDs private. Sign-in returns through a custom link that iOS does not tie to one app, so a malicious app that knows your Microsoft app ID could start its own sign-in and, if you complete it, get your mail.
 - **Before you delete Rook for good, tap Unregister Device** (section **Bark Push**). Otherwise the relay keeps access to your mail metadata until it removes the phone after 30 days.

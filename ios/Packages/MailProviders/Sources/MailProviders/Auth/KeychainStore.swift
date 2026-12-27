@@ -91,6 +91,13 @@ public protocol KeychainBacking: Sendable {
     synchronizable: Bool
   ) throws
 
+  /// Changes when an item can be read, without touching its value. Does nothing if it is missing.
+  func updateAccessibility(
+    service: String,
+    account: String,
+    accessible: String
+  ) throws
+
   func delete(
     service: String,
     account: String
@@ -99,6 +106,18 @@ public protocol KeychainBacking: Sendable {
   func deleteAllGenericPasswords(service: String) throws
 
   func deleteKey(applicationTag: Data) throws
+}
+
+extension KeychainBacking {
+  /// Items never leave this device, so only two protection classes are allowed.
+  static func validate(accessible: String) throws {
+    guard
+      accessible == kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String
+        || accessible == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
+    else {
+      throw KeychainError.invalidAttribute
+    }
+  }
 }
 
 public final class SecurityKeychainBacking: KeychainBacking, Sendable {
@@ -137,11 +156,8 @@ public final class SecurityKeychainBacking: KeychainBacking, Sendable {
     accessible: String,
     synchronizable: Bool
   ) throws {
-    guard accessible == (kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String),
-      synchronizable == false
-    else {
-      throw KeychainError.invalidAttribute
-    }
+    try Self.validate(accessible: accessible)
+    guard !synchronizable else { throw KeychainError.invalidAttribute }
 
     let query: [CFString: Any] = [
       kSecClass: kSecClassGenericPassword,
@@ -152,7 +168,7 @@ public final class SecurityKeychainBacking: KeychainBacking, Sendable {
 
     let attributesToUpdate: [CFString: Any] = [
       kSecValueData: data,
-      kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+      kSecAttrAccessible: accessible,
       kSecAttrSynchronizable: kCFBooleanFalse as Any,
     ]
 
@@ -166,10 +182,31 @@ public final class SecurityKeychainBacking: KeychainBacking, Sendable {
 
     var addQuery = query
     addQuery[kSecValueData] = data
-    addQuery[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    addQuery[kSecAttrAccessible] = accessible
     let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
     guard addStatus == errSecSuccess else {
       throw KeychainError.unexpectedStatus(addStatus)
+    }
+  }
+
+  public func updateAccessibility(
+    service: String,
+    account: String,
+    accessible: String
+  ) throws {
+    try Self.validate(accessible: accessible)
+    let query: [CFString: Any] = [
+      kSecClass: kSecClassGenericPassword,
+      kSecAttrService: service,
+      kSecAttrAccount: account,
+      kSecAttrSynchronizable: kCFBooleanFalse as Any,
+    ]
+    let status = SecItemUpdate(
+      query as CFDictionary,
+      [kSecAttrAccessible: accessible] as CFDictionary
+    )
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      throw KeychainError.unexpectedStatus(status)
     }
   }
 
@@ -227,18 +264,34 @@ public final class InMemoryKeychainBacking: KeychainBacking, Sendable {
   private struct State: Sendable {
     var items: [StorageKey: StoredItem] = [:]
     var keys: [Data: Data] = [:]
+    var isLocked = false
+
+    func readableItem(_ key: StorageKey) throws -> StoredItem? {
+      guard let item = items[key] else { return nil }
+      if isLocked,
+        item.attributes.accessible == kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String
+      {
+        throw KeychainError.unexpectedStatus(errSecInteractionNotAllowed)
+      }
+      return item
+    }
   }
 
   private let lock = OSAllocatedUnfairLock(initialState: State())
 
   public init() {}
 
+  /// Acts like an iPhone locked after its first unlock.
+  public func setLocked(_ isLocked: Bool) {
+    lock.withLock { $0.isLocked = isLocked }
+  }
+
   public func read(
     service: String,
     account: String
   ) throws -> Data? {
     let key = StorageKey(service: service, account: account)
-    return lock.withLock { $0.items[key]?.data }
+    return try lock.withLock { try $0.readableItem(key)?.data }
   }
 
   public func write(
@@ -248,6 +301,8 @@ public final class InMemoryKeychainBacking: KeychainBacking, Sendable {
     accessible: String,
     synchronizable: Bool
   ) throws {
+    try Self.validate(accessible: accessible)
+    guard !synchronizable else { throw KeychainError.invalidAttribute }
     let key = StorageKey(service: service, account: account)
     let attrs = KeychainItemAttributes(
       service: service,
@@ -255,8 +310,30 @@ public final class InMemoryKeychainBacking: KeychainBacking, Sendable {
       accessible: accessible,
       synchronizable: synchronizable
     )
-    lock.withLock {
+    try lock.withLock {
+      _ = try $0.readableItem(key)
       $0.items[key] = StoredItem(data: data, attributes: attrs)
+    }
+  }
+
+  public func updateAccessibility(
+    service: String,
+    account: String,
+    accessible: String
+  ) throws {
+    try Self.validate(accessible: accessible)
+    let key = StorageKey(service: service, account: account)
+    try lock.withLock {
+      guard let item = try $0.readableItem(key) else { return }
+      $0.items[key] = StoredItem(
+        data: item.data,
+        attributes: KeychainItemAttributes(
+          service: service,
+          account: account,
+          accessible: accessible,
+          synchronizable: item.attributes.synchronizable
+        )
+      )
     }
   }
 
@@ -339,6 +416,11 @@ public final class KeychainStore: Sendable {
     "\(provider.rawValue):\(providerSubject)"
   }
 
+  /// Readable while the iPhone is locked, once it was unlocked after a restart, so that a push can
+  /// load new mail. Every other Rook item is readable only while the iPhone is unlocked.
+  private static let tokenAccessibility =
+    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
+
   public func saveTokenBundle(
     _ bundle: OAuthTokenBundle,
     provider: MailProviderKind
@@ -352,9 +434,33 @@ public final class KeychainStore: Sendable {
       data,
       service: service,
       account: account,
-      accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+      accessible: Self.tokenAccessibility,
       synchronizable: false
     )
+  }
+
+  /// Makes tokens stored by earlier builds readable after the first unlock. Needs an unlocked
+  /// iPhone. A token that cannot be changed stays as it was, so this is safe to repeat.
+  /// Returns `false` if any token was left unchanged by an error.
+  @discardableResult
+  public func migrateTokenAccessibility(for accounts: [Account]) -> Bool {
+    var succeeded = true
+    for account in accounts {
+      do {
+        try backing.updateAccessibility(
+          service: service,
+          account: Self.accountKey(
+            provider: account.provider,
+            providerSubject: account.providerSubject
+          ),
+          accessible: Self.tokenAccessibility
+        )
+      } catch {
+        succeeded = false
+        logger.error("Could not change the protection of a sign-in token: \(error)")
+      }
+    }
+    return succeeded
   }
 
   public func loadTokenBundle(
@@ -451,17 +557,20 @@ public final class KeychainStore: Sendable {
   /// Synchronous launch-time reinstall orphan cleanup.
   /// Guarded strictly by `isProtectedDataAvailable == true` to prevent false-positive Keychain wipes
   /// during locked iOS prewarming when UserDefaults/Keychain may be unavailable.
+  /// A reinstall always removes the database, so an existing one also prevents a wipe: UserDefaults
+  /// can read as empty in a process that started before the first unlock.
   @discardableResult
   public func cleanupOrphansIfReinstalled(
     keyApplicationTags: [Data],
-    isProtectedDataAvailable: Bool
+    isProtectedDataAvailable: Bool,
+    hasExistingDatabase: Bool
   ) throws -> Bool {
     guard isProtectedDataAvailable else {
       logger.debug("Skipping Keychain reinstall cleanup while protected data is unavailable")
       return false
     }
 
-    if userDefaults.bool(forKey: Self.reinstallSentinelKey) {
+    if hasExistingDatabase || userDefaults.bool(forKey: Self.reinstallSentinelKey) {
       return false
     }
 

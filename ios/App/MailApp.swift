@@ -9,8 +9,15 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
+/// One per process, shared by the app's window and `UpdateBadgeIntent`. A push can launch the app
+/// without a window.
 @MainActor
-private final class AppRuntime: ObservableObject {
+final class AppRuntime: ObservableObject {
+  static let shared = AppRuntime()
+
+  /// iOS gives an intent about 30 seconds. This leaves time to launch and to finish cleanly.
+  private static let pushSyncLimit: Duration = .seconds(15)
+
   private(set) var database: MailDatabase?
   let keychainStore: KeychainStore
   let selectionStore = SelectionStore()
@@ -26,15 +33,17 @@ private final class AppRuntime: ObservableObject {
 
   @Published private(set) var isProtectedDataReady = false
   @Published private(set) var startupError: String?
-  private var isSceneActive = false
   private var didStartSetup = false
+  private var didStartEngine = false
   private var protectedDataObserver: NSObjectProtocol?
   private var willTerminateObserver: NSObjectProtocol?
   private var badgeObservationCancellable: AnyDatabaseCancellable?
   private var foregroundTimerTask: Task<Void, Never>?
   private var customBodiesDir: URL?
+  private let logger = MailLogger(category: "AppRuntime")
+  private lazy var databaseAccess: BackgroundDatabaseAccess = makeDatabaseAccess()
 
-  init() {
+  private init() {
     // Unconditionally sweep orphaned temp attachment previews on every launch (SEC-03/SEC-05).
     AttachmentPreviewCoordinator.sweepTemporaryAttachments()
     willTerminateObserver = NotificationCenter.default.addObserver(
@@ -86,8 +95,8 @@ private final class AppRuntime: ObservableObject {
     }
   }
 
-  /// Opens the database and builds the services. Nothing here runs before protected data is
-  /// available, because a launch while the iPhone is locked cannot read the database or Keychain.
+  /// Completes the launch once the iPhone is unlocked. Only here may Rook clean up after a reinstall
+  /// or use what is readable only while unlocked: mail bodies, Bark credentials and the relay key.
   private func completeProtectedDataSetup() {
     guard !isProtectedDataReady, !didStartSetup else { return }
     #if DEBUG
@@ -102,24 +111,61 @@ private final class AppRuntime: ObservableObject {
     didStartSetup = true
     startupError = nil
 
-    if !isUITesting {
-      _ = try? keychainStore.cleanupOrphansIfReinstalled(
-        keyApplicationTags: [DeviceSigner.keyApplicationTag],
-        isProtectedDataAvailable: true
-      )
-    }
-
-    let database: MailDatabase
-    let bodyDiskStore: BodyDiskStore
     do {
-      database = try self.database ?? Self.openDatabase()
-      bodyDiskStore = try BodyDiskStore(rootURL: customBodiesDir)
+      if !isUITesting {
+        let directory = try Self.databaseDirectory()
+        _ = try? keychainStore.cleanupOrphansIfReinstalled(
+          keyApplicationTags: [DeviceSigner.keyApplicationTag],
+          isProtectedDataAvailable: true,
+          hasExistingDatabase: MailDatabase.databaseFileExists(at: directory)
+        )
+      }
+      try buildServicesIfNeeded()
+      try bodyDiskStore?.prepareDirectory()
     } catch {
       self.startupError = error.localizedDescription
       didStartSetup = false
       return
     }
-    self.database = database
+
+    #if DEBUG
+      if isUITesting, let database, let bodyDiskStore, let tokenManager {
+        Task {
+          try? await UITestHarness.seedFixtures(
+            database: database,
+            bodyDiskStore: bodyDiskStore,
+            tokenManager: tokenManager
+          )
+          await self.startEngineAndOutbox()
+          self.isProtectedDataReady = true
+          self.startForegroundSyncLoop()
+        }
+        return
+      }
+    #endif
+
+    if let accounts = try? database?.writer.read({ try MailDatabase.fetchAccounts(in: $0) }) {
+      keychainStore.migrateTokenAccessibility(for: accounts)
+    }
+    self.isProtectedDataReady = true
+
+    if databaseAccess.isSceneActive {
+      databaseAccess.sceneBecameActive()
+      startForegroundSyncLoop()
+    }
+  }
+
+  /// Opens the database and builds the services without reading anything that needs an unlocked
+  /// iPhone.
+  private func buildServicesIfNeeded() throws {
+    guard syncEngine == nil else { return }
+    #if DEBUG
+      let isUITesting = UITestHarness.isActive
+    #endif
+
+    let database =
+      try self.database ?? MailDatabase.openProductionPool(at: Self.databaseDirectory())
+    let bodyDiskStore = try BodyDiskStore(rootURL: customBodiesDir, preparesDirectory: false)
 
     let oauthConfig = try? OAuthConfig.fromMainBundle()
     let clientConfig = OAuthClientConfiguration(
@@ -194,6 +240,7 @@ private final class AppRuntime: ObservableObject {
       urlSession: session
     )
 
+    self.database = database
     self.bodyDiskStore = bodyDiskStore
     self.tokenManager = tokenManager
     self.pkceAuthSession = pkceAuthSession
@@ -202,37 +249,74 @@ private final class AppRuntime: ObservableObject {
     self.syncEngine = syncEngine
     self.relayClient = relayClient
     self.relayBaseURL = relayURL
+  }
 
-    #if DEBUG
-      if isUITesting {
-        Task {
-          try? await UITestHarness.seedFixtures(
-            database: database,
-            bodyDiskStore: bodyDiskStore,
-            tokenManager: tokenManager
-          )
-          await syncEngine.start()
-          self.isProtectedDataReady = true
-          if self.isSceneActive {
-            self.startForegroundSyncLoop()
-          }
-        }
-        return
-      }
-    #endif
+  private func makeDatabaseAccess() -> BackgroundDatabaseAccess {
+    BackgroundDatabaseAccess(
+      quiesceOutbox: { [weak self] in await self?.outboxProcessor?.quiesceForBackground() },
+      resumeOutbox: { [weak self] in await self?.startEngineAndOutbox() }
+    )
+  }
 
-    self.isProtectedDataReady = true
-
-    Task {
+  /// Runs only while the app is on screen, so nothing is sent from a locked iPhone.
+  private func startEngineAndOutbox() async {
+    guard didStartSetup, let syncEngine else { return }
+    if didStartEngine {
+      await outboxProcessor?.resumeFromForeground()
+    } else {
+      didStartEngine = true
       await syncEngine.start()
-    }
-
-    if isSceneActive {
-      startForegroundSyncLoop()
     }
   }
 
-  private static func openDatabase() throws -> MailDatabase {
+  // MARK: - Push
+
+  /// Loads new mail after a push, also while the iPhone is locked. Returns within a fixed time and
+  /// reports no error, because opening Rook syncs again anyway.
+  func syncAfterPush() async {
+    #if DEBUG
+      if UITestHarness.isActive { return }
+    #endif
+    guard prepareForPushSync(), let syncEngine else { return }
+
+    // Covers the short time after the intent returns, until the database is suspended.
+    var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    let endBackgroundTask = {
+      if backgroundTask != .invalid {
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+      }
+    }
+    backgroundTask = UIApplication.shared.beginBackgroundTask { [databaseAccess] in
+      databaseAccess.expire()
+      endBackgroundTask()
+    }
+    let limit = Self.pushSyncLimit
+    await databaseAccess.withWindow {
+      await syncEngine.syncAfterPush(limit: limit)
+    }
+    endBackgroundTask()
+  }
+
+  private func prepareForPushSync() -> Bool {
+    if UIApplication.shared.isProtectedDataAvailable {
+      completeProtectedDataSetup()
+      return isProtectedDataReady
+    }
+    do {
+      // Without a database there is no account: Rook was just installed, and an earlier
+      // installation may have left tokens that only an unlocked launch can remove.
+      guard MailDatabase.databaseFileExists(at: try Self.databaseDirectory()) else { return false }
+      try buildServicesIfNeeded()
+      return true
+    } catch {
+      // Expected after a restart until the first unlock. The unlocked launch tries again.
+      logger.notice("No sync for this push: \(error)")
+      return false
+    }
+  }
+
+  private static func databaseDirectory() throws -> URL {
     guard
       let appSupport = FileManager.default.urls(
         for: .applicationSupportDirectory,
@@ -244,9 +328,7 @@ private final class AppRuntime: ObservableObject {
         userInfo: [NSLocalizedDescriptionKey: "Application Support directory unavailable."]
       )
     }
-    return try MailDatabase.openProductionPool(
-      at: appSupport.appendingPathComponent("RookDatabase", isDirectory: true)
-    )
+    return appSupport.appendingPathComponent("RookDatabase", isDirectory: true)
   }
 
   // MARK: - Deep Links
@@ -675,7 +757,8 @@ private final class AppRuntime: ObservableObject {
 
   /// Mirrors the local unread count onto the app icon while the app is on screen.
   private func startBadgeObservation() {
-    guard isSceneActive, isProtectedDataReady, badgeObservationCancellable == nil, let database
+    guard databaseAccess.isSceneActive, isProtectedDataReady, badgeObservationCancellable == nil,
+      let database
     else {
       return
     }
@@ -699,30 +782,16 @@ private final class AppRuntime: ObservableObject {
   func handleScenePhaseChange(_ phase: ScenePhase) {
     switch phase {
     case .active:
-      isSceneActive = true
-      NotificationCenter.default.post(name: Database.resumeNotification, object: nil)
-      let processor = outboxProcessor
-      Task {
-        await processor?.resumeFromForeground()
-      }
       // A launch while locked may not have seen the unlock notification yet.
-      if !didStartSetup, UIApplication.shared.isProtectedDataAvailable {
-        completeProtectedDataSetup()
-      } else {
-        startForegroundSyncLoop()
-      }
+      completeProtectedDataSetup()
+      databaseAccess.sceneBecameActive()
+      startForegroundSyncLoop()
     case .background:
-      isSceneActive = false
       stopForegroundSyncLoop()
       // A background wake must not replace a pushed badge with a stale local count.
       badgeObservationCancellable = nil
       AttachmentPreviewCoordinator.sweepTemporaryAttachments()
-      let processor = outboxProcessor
-      Task { [weak self] in
-        await processor?.quiesceForBackground()
-        guard let self, !self.isSceneActive else { return }
-        NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
-      }
+      databaseAccess.sceneEnteredBackground()
     case .inactive:
       break
     @unknown default:
@@ -731,7 +800,10 @@ private final class AppRuntime: ObservableObject {
   }
 
   private func startForegroundSyncLoop() {
-    guard isProtectedDataReady, let syncEngine, let relayClient else { return }
+    guard databaseAccess.isSceneActive, isProtectedDataReady, let syncEngine, let relayClient
+    else {
+      return
+    }
     #if DEBUG
       if UITestHarness.isActive {
         startBadgeObservation()
@@ -792,7 +864,7 @@ private final class AppRuntime: ObservableObject {
 @main
 struct MailApp: App {
   @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-  @StateObject private var runtime = AppRuntime()
+  @StateObject private var runtime = AppRuntime.shared
   @Environment(\.scenePhase) private var scenePhase
 
   var body: some Scene {
