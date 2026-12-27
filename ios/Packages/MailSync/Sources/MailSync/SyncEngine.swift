@@ -116,7 +116,6 @@ public actor SyncEngine {
     removedAccountIds.insert(accountId)
     removedAccountsLock.withLock { _ = $0.insert(accountId) }
     inFlightSyncs.removeValue(forKey: accountId)?.task.cancel()
-    pushSyncsPausedUntil.removeValue(forKey: accountId)
     backfillTasks[accountId]?.cancel()
     backfillTasks.removeValue(forKey: accountId)
     if let loads = threadLoadTasks.removeValue(forKey: accountId) {
@@ -181,28 +180,23 @@ public actor SyncEngine {
   @discardableResult
   public func syncAfterPush(limit: Duration) async -> Bool {
     waitingPushes += 1
-    let (results, continuation) = AsyncStream.makeStream(of: Bool.self)
-    // Not a task group: that would wait for a token refresh, which ignores cancellation.
-    let work = Task {
-      continuation.yield(await self.syncAllAccounts(kind: .afterPush))
-    }
-    let sleep = self.sleep
-    let timer = Task {
-      try await sleep(limit)
-      continuation.yield(false)
-    }
     defer {
-      work.cancel()
-      timer.cancel()
       waitingPushes -= 1
       if waitingPushes == 0 {
         cancelPushSyncs()
       }
     }
-    for await syncedInTime in results {
+    let sleep = self.sleep
+    return await withTaskGroup(of: Bool.self) { group in
+      group.addTask { await self.syncAllAccounts(kind: .afterPush) }
+      group.addTask {
+        try? await sleep(limit)
+        return false
+      }
+      let syncedInTime = await group.next() ?? false
+      group.cancelAll()
       return syncedInTime
     }
-    return false
   }
 
   private func cancelPushSyncs() {
@@ -257,9 +251,10 @@ public actor SyncEngine {
         case .afterPush: running.number > numberOnArrival
         }
       if coversThisCall {
-        return try await running.task.value
+        return try await Self.waitForSync(running.task)
       }
-      _ = await running.task.result
+      try? await Self.waitForSync(running.task)
+      try Task.checkCancellation()
     }
     try Task.checkCancellation()
 
@@ -271,7 +266,18 @@ public actor SyncEngine {
       try await performSync(accountId: accountId, kind: kind)
     }
     inFlightSyncs[accountId] = InFlightSync(number: number, kind: kind, task: task)
-    try await task.value
+    try await Self.waitForSync(task)
+  }
+
+  /// Stops waiting at once when the caller is cancelled. The sync itself goes on, because others may
+  /// share it and a token refresh inside it must finish.
+  private static func waitForSync(_ task: Task<Void, Error>) async throws {
+    let (results, continuation) = AsyncStream.makeStream(of: Result<Void, any Error>.self)
+    Task { continuation.yield(await task.result) }
+    for await result in results {
+      return try result.get()
+    }
+    throw CancellationError()
   }
 
   private func removeInFlightSync(accountId: UUID, number: UInt64) {
@@ -1394,6 +1400,13 @@ public actor SyncEngine {
       accountId: draft.accountId,
       task: task
     )
+  }
+
+  /// Lets the last edits reach the server when the app leaves the screen.
+  public func finishPendingDraftSaves() async {
+    for save in Array(debouncedDraftSaves.values) {
+      await save.task.value
+    }
   }
 
   private func flushDebouncedDraftSave(localDraftId: UUID, token: UUID) async {

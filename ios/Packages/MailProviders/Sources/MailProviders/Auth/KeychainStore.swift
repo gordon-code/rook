@@ -305,6 +305,7 @@ public final class InMemoryKeychainBacking: KeychainBacking, Sendable {
       synchronizable: synchronizable
     )
     try lock.withLock {
+      // A locked iPhone cannot replace an item that needs it unlocked.
       _ = try $0.readableItem(key)
       $0.items[key] = StoredItem(data: data, attributes: attrs)
     }

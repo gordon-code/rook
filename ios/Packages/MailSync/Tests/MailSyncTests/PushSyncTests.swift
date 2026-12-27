@@ -263,6 +263,77 @@ final class PushSyncTests: XCTestCase {
     XCTAssertEqual(env.provider.deltaCallCount, 0)
   }
 
+  // MARK: - Leaving and reopening the app
+
+  func testLeavingDoesNotWaitForAFullSyncThatTheOutboxJoined() async throws {
+    let env = try await makeEnvironment()
+    let accountId = env.account.id
+    try await env.database.writer.write { db in
+      try ThreadMaterializer.upsertMessages([Self.message("m1", accountId: accountId)], in: db)
+    }
+    let gate = Gate()
+    env.provider.deltaHandler = { _, _, cursor in
+      await gate.pass()
+      return Self.page(cursor: cursor)
+    }
+    await env.engine.start()
+    let full = Task { try await env.engine.syncAccount(accountId: accountId) }
+    await gate.waitForArrival()
+    try await env.outbox.enqueueThreadMutation(
+      accountId: accountId,
+      threadIds: ["thread-m1"],
+      op: .markRead
+    )
+    while env.provider.recordedBatchRequests.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    // Long enough for the outbox to join the full sync.
+    try await Task.sleep(for: .milliseconds(100))
+
+    let started = ContinuousClock.now
+    await env.outbox.quiesceForBackground()
+    XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
+
+    await env.outbox.resumeFromForeground()
+    try await env.outbox.enqueueThreadMutation(
+      accountId: accountId,
+      threadIds: ["thread-m1"],
+      op: .archive
+    )
+    let deadline = ContinuousClock.now + .seconds(5)
+    while env.provider.recordedBatchRequests.count < 2, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(env.provider.recordedBatchRequests.count, 2, "Sent while the sync still runs")
+
+    // One for the held sync, and more for the syncs that follow each sent change.
+    for _ in 0..<4 { gate.release() }
+    try await full.value
+    await env.outbox.quiesceForBackground()
+  }
+
+  func testLeavingFinishesADraftSaveThatIsStillWaiting() async throws {
+    let env = try await makeEnvironment()
+    let draft = Draft(
+      accountId: env.account.id,
+      composeAction: .new,
+      fromAddress: "user@example.com",
+      to: ["b@example.com"],
+      subject: "Last edit",
+      htmlBody: "<p>Hi</p>"
+    )
+    try await env.engine.saveDraftDebounced(draft, delay: .milliseconds(200))
+    XCTAssertEqual(env.provider.recordedSaveDrafts.count, 0)
+
+    await env.engine.finishPendingDraftSaves()
+
+    XCTAssertEqual(env.provider.recordedSaveDrafts.count, 1)
+    let stored = try await env.database.writer.read { db in
+      try MailDatabase.fetchDraft(localDraftId: draft.localDraftId, in: db)
+    }
+    XCTAssertEqual(stored?.serverDraftId, "srv-draft-1")
+  }
+
   // MARK: - Two at once
 
   func testPushDuringAnOlderFullSyncAsksTheServerAgain() async throws {
@@ -565,6 +636,18 @@ final class PushSyncTests: XCTestCase {
     XCTAssertEqual(ids, ["m1"])
     let stored = try await cursor(env)
     XCTAssertEqual(stored, "101")
+  }
+
+  func testARevokedSignInIsReportedOnce() async throws {
+    let env = try await makeEnvironment()
+    env.provider.deltaHandler = { _, _, _ in throw MailError.invalidGrant }
+    let synced = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertFalse(synced)
+    let accounts = try await env.database.fetchAccounts()
+    XCTAssertEqual(accounts.map(\.authState), [.needsReauth])
+
+    _ = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertEqual(env.provider.deltaCallCount, 1)
   }
 
   func testALockedKeychainLeavesTheAccountSignedIn() async throws {

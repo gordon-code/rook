@@ -145,8 +145,11 @@ final class AppRuntime: ObservableObject {
       }
     #endif
 
-    if let accounts = try? database?.writer.read({ try MailDatabase.fetchAccounts(in: $0) }) {
-      keychainStore.migrateTokenAccessibility(for: accounts)
+    do {
+      let accounts = try database?.writer.read { try MailDatabase.fetchAccounts(in: $0) }
+      keychainStore.migrateTokenAccessibility(for: accounts ?? [])
+    } catch {
+      logger.error("Could not list accounts to update their sign-in tokens: \(error)")
     }
     self.isProtectedDataReady = true
 
@@ -809,7 +812,10 @@ final class AppRuntime: ObservableObject {
       AttachmentPreviewCoordinator.sweepTemporaryAttachments()
       let endBackgroundTask = beginBackgroundTask()
       let suspension = databaseAccess.sceneEnteredBackground()
+      let syncEngine = self.syncEngine
       Task {
+        // Drafts are saved now, so that no save is left to run during a later push.
+        await databaseAccess.withWindow { await syncEngine?.finishPendingDraftSaves() }?.value
         await suspension.value
         endBackgroundTask()
       }
