@@ -36,7 +36,7 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          paths=(worker .github/workflows/worker-ci.yml)
+          paths=(worker scripts/smoke-relay.mjs scripts/smoke-relay.test.mjs .github/workflows/worker-ci.yml)
           status=0
           git diff --quiet --no-renames "$BASE_SHA...$HEAD_SHA" -- "${paths[@]}" || status=$?
           case "$status" in
@@ -70,6 +70,8 @@ jobs:
         run: npm --prefix worker run lint
       - name: Test
         run: npm --prefix worker test
+      - name: Test the relay smoke script
+        run: node --test scripts/smoke-relay.test.mjs
 
   # Branch protection requires this job. It passes when the Worker checks passed, or when they
   # were skipped because the pull request touches nothing they cover.

@@ -38,6 +38,7 @@ npm --prefix worker install
 npm --prefix worker run typecheck
 npm --prefix worker run lint
 npm --prefix worker test
+node --test scripts/smoke-relay.test.mjs
 ```
 
 ### Pre-commit Hooks
@@ -57,7 +58,7 @@ Every workflow runs on pushes to `main`, on pull requests to `main`, and on dema
 GitHub cancels a macOS job that gets no runner within about 15 minutes, which fails the `ios` gate. If a macOS job was cancelled before any step ran, use **Re-run failed jobs**.
 
 - **`.github/workflows/security-ci.yml`** (gate `security`): Runs on every PR; repeats the secret, placeholder and WebKit store checks from `prek.toml` over all tracked files and the PR's commits.
-- **`.github/workflows/worker-ci.yml`** (gate `worker`): A `changes` job skips the checks on a pull request that touches nothing under `worker/` or this workflow; otherwise `worker-checks` runs `npm ci`, `typecheck`, `lint`, and `test` on `ubuntu-latest`.
+- **`.github/workflows/worker-ci.yml`** (gate `worker`): A `changes` job skips the checks on a pull request that touches nothing under `worker/`, `scripts/smoke-relay*.mjs`, or this workflow; otherwise `worker-checks` runs `npm ci`, `typecheck`, `lint`, `test`, and the tests of `scripts/smoke-relay.mjs` on `ubuntu-latest`.
 - **`.github/workflows/ios-ci.yml`** (gate `ios`): A `changes` job skips the iOS jobs on a pull request that touches nothing under `ios/`, `scripts/test-ios.sh`, `.swift-format`, or this workflow. Otherwise `swift-format` lints in a Swift container on Linux while `ios-unit-tests` and `ios-ui-tests` run in parallel on `macos-26`, each through `./scripts/test-ios.sh`.
 
 ## Documentation
