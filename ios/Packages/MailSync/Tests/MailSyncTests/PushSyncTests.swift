@@ -578,6 +578,25 @@ final class PushSyncTests: XCTestCase {
     XCTAssertEqual(accounts.map(\.authState), [.active])
   }
 
+  func testASuccessfulForegroundSyncEndsThePause() async throws {
+    let env = try await makeEnvironment()
+    let isLimited = OSAllocatedUnfairLock(initialState: true)
+    env.provider.deltaHandler = { _, _, cursor in
+      if isLimited.withLock({ $0 }) { throw MailError.rateLimited(retryAfter: 600) }
+      return Self.page(cursor: cursor)
+    }
+    _ = await env.engine.syncAfterPush(limit: .seconds(30))
+    let paused = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertFalse(paused)
+    XCTAssertEqual(env.provider.deltaCallCount, 1)
+
+    isLimited.withLock { $0 = false }
+    try await env.engine.syncAccount(accountId: env.account.id)
+    let synced = await env.engine.syncAfterPush(limit: .seconds(30))
+    XCTAssertTrue(synced)
+    XCTAssertEqual(env.provider.deltaCallCount, 3)
+  }
+
   func testRateLimitPausesPushSyncsButNotTheForeground() async throws {
     let clock = MutableTestClock()
     let env = try await makeEnvironment(now: { clock.now })

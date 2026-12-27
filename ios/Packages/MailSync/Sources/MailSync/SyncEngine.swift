@@ -359,6 +359,8 @@ public actor SyncEngine {
       throw MailError.invalidGrant
     }
 
+    // The server answered, so an earlier rate limit is over.
+    pushSyncsPausedUntil.removeValue(forKey: accountId)
     await onUnreadCountChanged?()
   }
 
@@ -372,7 +374,6 @@ public actor SyncEngine {
     if let pausedUntil = pushSyncsPausedUntil[account.id] {
       let remaining = pausedUntil.timeIntervalSince(now())
       guard remaining <= 0 else { throw MailError.rateLimited(retryAfter: remaining) }
-      pushSyncsPausedUntil.removeValue(forKey: account.id)
     }
 
     let graphInboxScope = GraphProvider.scopeName(forFolder: "inbox")
