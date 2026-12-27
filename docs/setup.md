@@ -101,6 +101,22 @@ Variables, set per environment in `worker/wrangler.local.toml` (`[vars]`, `[env.
 
 A variable change takes effect at the next `wrangler deploy`.
 
+### API level
+
+The relay and the app share one number line. The relay reports its own level. The app's level is the relay level it was written for.
+
+| Request | Who may ask | Answer |
+| --- | --- | --- |
+| `GET /health` | anyone | `status` and `api`, the relay's level |
+| `GET /v1/relay` | enrolled devices, signed | `api`; `min_api`, the lowest app level the relay serves; `google_client_id` and `microsoft_client_id`, the relay's own sign-in IDs. An ID is `null` while it is empty or still a placeholder, or while its client secret is not uploaded |
+
+The relay's two constants are in `worker/src/relayInfo.ts`:
+
+- **`RELAY_API_LEVEL`** is the relay's own level. It goes up by one when the relay offers something new to the app: a route, a field, or a changed text in the badge push that `UpdateBadgeIntent` reads (`Rook unread: 3`).
+- **`MIN_APP_API_LEVEL`** is what `min_api` reports. It goes up only when older apps must stop. It is never higher than `RELAY_API_LEVEL`, so a change that stops older apps raises both, even if it only removes something. The relay only reports it and does not refuse older apps.
+
+Relay changes are additive: the relay keeps serving older apps. Routes, fields and texts that an app at `MIN_APP_API_LEVEL` or above uses keep working and keep their meaning. This matters most for the badge text: every phone gets the same one, and an app that can't read it leaves its badge unchanged without an error. If a new text can't be read by older apps, `MIN_APP_API_LEVEL` has to go up too.
+
 ## 4. iOS Build Settings
 
 `WORKER_HOST` differs per configuration (`Debug`, `Release`). Xcode's **Run** builds `Debug`; an archive or a `-configuration Release` build uses `Release`. The app needs no paid Apple capability, so a free Apple ID can sign it.

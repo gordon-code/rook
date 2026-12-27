@@ -21,6 +21,7 @@ import {
   handleGraphValidationHandshake,
   parseAndVerifyGraphWebhook,
 } from "./providers/graph";
+import { RELAY_API_LEVEL, relayInfoResponse } from "./relayInfo";
 import type { Env } from "./types";
 
 export { ApnsAuthDO, UserRelayDO };
@@ -228,7 +229,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
-      return Response.json({ status: "ok" }, { status: 200 });
+      return Response.json({ status: "ok", api: RELAY_API_LEVEL }, { status: 200 });
     }
 
     if (url.pathname.startsWith("/bark/")) {
@@ -259,6 +260,14 @@ export default {
         return limited;
       }
       return handleRegister(request, env);
+    }
+
+    if (request.method === "GET" && url.pathname === "/v1/relay") {
+      const auth = await verifySignedDeviceRequest(request, env);
+      if (!auth.ok) {
+        return auth.response;
+      }
+      return relayInfoResponse(env);
     }
 
     if (request.method === "PUT" && url.pathname === "/v1/devices/me/bark") {
