@@ -9,7 +9,6 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT = fileURLToPath(new URL("smoke-relay.mjs", import.meta.url));
@@ -36,8 +35,10 @@ function verifies(jwk, message, signature) {
 async function startRelay(t, answers = {}) {
   const challenge = "c".repeat(43);
   const relay = { calls: [], deviceId: randomUUID(), enrolled: false };
+  const nonces = new Set();
   let jwk;
   let addressKey;
+  let pushToken;
 
   function answer(request, url, body) {
     const { method, headers } = request;
@@ -59,19 +60,33 @@ async function startRelay(t, answers = {}) {
       relay.enrolled = true;
       return [201, { device_id: relay.deviceId }];
     }
-    if (path === `/bark/${addressKey}/register`) {
-      return /^[0-9a-f]{64}$/.test(url.searchParams.get("devicetoken"))
-        ? [200, { code: 200, message: "success" }]
-        : [400, { code: 400, message: "bad request" }];
+    if (path.startsWith("/bark/")) {
+      if (path !== `/bark/${addressKey}/register`) return [404, { code: 404, message: "not found" }];
+      const token = url.searchParams.get("devicetoken");
+      if (!/^[0-9a-f]{64}$/.test(token) || url.searchParams.get("device_type") !== "ios") {
+        return [400, { code: 400, message: "bad request" }];
+      }
+      pushToken = token;
+      return [200, { code: 200, message: "success" }];
     }
+
+    if (url.search !== "") return [400, { error: "unexpected_query_string" }];
+    const timestamp = headers["x-timestamp"];
+    if (!/^\d+$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > 60) {
+      return [401, { error: "timestamp_out_of_window" }];
+    }
+    const nonce = headers["x-nonce"];
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(nonce)) return [401, { error: "invalid_nonce_format" }];
+    if (nonces.has(nonce)) return [401, { error: "nonce_replayed" }];
+    nonces.add(nonce);
 
     const signed = [
       method,
-      request.url,
+      path,
       relay.deviceId,
       createHash("sha256").update(body).digest("hex"),
-      headers["x-timestamp"],
-      headers["x-nonce"],
+      timestamp,
+      nonce,
     ].join("\n");
     if (headers["x-device-id"] !== relay.deviceId || !verifies(jwk, signed, headers["x-signature"])) {
       return [401, { error: "invalid_signature" }];
@@ -79,10 +94,21 @@ async function startRelay(t, answers = {}) {
     switch (`${method} ${path}`) {
       case "GET /v1/relay":
         return [200, RELAY_INFO];
-      case "PUT /v1/devices/me/bark":
-        addressKey = JSON.parse(body).address_key;
+      case "PUT /v1/devices/me/bark": {
+        const setup = JSON.parse(body);
+        if (
+          !/^[A-Za-z0-9_-]{43}$/.test(setup.address_key) ||
+          !/^[\x21-\x7e]{32}$/.test(setup.e2ee_key) ||
+          !["passive", "active"].includes(setup.delivery_mode)
+        ) {
+          return [400, { error: "invalid_bark_config" }];
+        }
+        addressKey = setup.address_key;
         return [200, { ok: true }];
+      }
       case "POST /v1/devices/me/bark/test":
+        if (!addressKey) return [400, { error: "not_configured" }];
+        if (!pushToken) return [400, { error: "not_connected" }];
         return [422, { error: "invalid_device_token" }];
       case "DELETE /v1/devices/me":
         relay.enrolled = false;
@@ -115,7 +141,10 @@ async function startRelay(t, answers = {}) {
 }
 
 function start(args) {
-  const child = spawn(process.execPath, [SCRIPT, ...args]);
+  const child = spawn(process.execPath, [SCRIPT, ...args], {
+    timeout: 60_000,
+    killSignal: "SIGKILL",
+  });
   let output = "";
   for (const stream of [child.stdout, child.stderr]) {
     stream.on("data", (chunk) => (output += chunk));
@@ -207,8 +236,7 @@ test("finishes the registration when interrupted, so that the device can be remo
   const relay = await startRelay(t, {
     "POST /v1/devices/register": async () => {
       child.kill("SIGINT");
-      // Long enough for the signal to reach the script before the answer does.
-      await setTimeout(300);
+      await once(child.stderr, "data");
     },
   });
   const started = start([relay.url, "--secret-file", secretFile]);
@@ -274,6 +302,7 @@ test("a wrong secret fails before anything is enrolled", async (t) => {
   const { code, output } = await run(relay.url, "--secret-file", wrong);
   assert.equal(code, 1, output);
   assert.match(output, /invalid_enroll_proof/);
+  assert.ok(!output.includes("xxxx"), "the secret was printed");
   assert.doesNotMatch(output, /may be left/);
 });
 

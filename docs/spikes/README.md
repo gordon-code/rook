@@ -72,7 +72,7 @@ node scripts/smoke-relay.mjs https://<WORKER_HOST> --expect-closed
 2. Connect Bark through **Add to Bark** (an address with a path).
 3. Tap **Send Test Push** and confirm the notification arrives decrypted.
 
-This shows that Workers can reach Apple's push service, that Bark's published key works, and that the payload matches `bark-server`'s. If Apple rejects the key and you then replace it, wait up to 45 minutes before testing again: the relay caches its Apple sign-in token.
+This shows that Workers can reach Apple's push service, that Bark's published key works, and that the payload matches `bark-server`'s. If you change the push key first, mind the 45 minutes described in check 1.
 
 ### 3. Real Rook build and real mail
 

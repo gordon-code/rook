@@ -41,7 +41,10 @@ class StepError extends Error {}
 
 const interrupt = new AbortController();
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-  process.on(signal, () => interrupt.abort());
+  process.on(signal, () => {
+    console.error("Stopping. If a test device was enrolled, it is removed first.");
+    interrupt.abort();
+  });
 }
 
 // A closed terminal or pipe must not end the run before the test device is removed.
@@ -93,8 +96,11 @@ function parseOptions() {
     throw new UsageError("Unknown or incomplete option.");
   }
   const { positionals, values } = parsed;
-  const { "secret-file": secretFile, "expect-key-rejected": expectKeyRejected } = values;
-  const expectClosed = values["expect-closed"];
+  const {
+    "secret-file": secretFile,
+    "expect-key-rejected": expectKeyRejected,
+    "expect-closed": expectClosed,
+  } = values;
   if (positionals.length !== 1) {
     throw new UsageError("Give exactly one relay URL.");
   }
