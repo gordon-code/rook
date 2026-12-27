@@ -45,14 +45,14 @@ final class BackgroundDatabaseAccessTests: XCTestCase {
 
   func testWindowInBackgroundResumesAndSuspendsAroundTheWork() async {
     let access = makeAccess()
-    await access.withWindow { @MainActor in self.events.append("work") }
+    await access.withWindow { @MainActor in self.events.append("work") }?.value
     XCTAssertEqual(events, ["resume", "work", "quiesce", "suspend"])
   }
 
   func testWindowWhileActiveNeverSuspends() async {
     let access = makeAccess()
     await access.sceneBecameActive().value
-    await access.withWindow { @MainActor in self.events.append("work") }
+    await access.withWindow { @MainActor in self.events.append("work") }?.value
     XCTAssertFalse(events.contains("suspend"))
     XCTAssertFalse(events.contains("quiesce"))
   }
@@ -63,7 +63,7 @@ final class BackgroundDatabaseAccessTests: XCTestCase {
     let first = Task { @MainActor in
       await access.withWindow {
         for await _ in stream { break }
-      }
+      }?.value
     }
     while events.isEmpty { await Task.yield() }
 
@@ -83,7 +83,7 @@ final class BackgroundDatabaseAccessTests: XCTestCase {
       await access.sceneEnteredBackground().value
       XCTAssertEqual(self.events.last, "quiesce")
       XCTAssertFalse(self.events.contains("suspend"))
-    }
+    }?.value
     XCTAssertEqual(events.last, "suspend")
   }
 
@@ -121,7 +121,24 @@ final class BackgroundDatabaseAccessTests: XCTestCase {
       self.quiesceGate?.resume()
       await leaving.value
       XCTAssertFalse(self.events.contains("suspend"))
-    }
+    }?.value
+    XCTAssertEqual(events.last, "suspend")
+  }
+
+  func testAWindowDoesNotWaitForAnOutboxThatIsSlowToStop() async {
+    let access = makeAccess()
+    await access.sceneBecameActive().value
+    holdsQuiesce = true
+    let leaving = access.sceneEnteredBackground()
+    await waitForQuiesceToHold()
+
+    let suspension = await access.withWindow { @MainActor in self.events.append("work") }
+    XCTAssertEqual(events.last, "work", "The window ended while the outbox was still stopping")
+
+    holdsQuiesce = false
+    quiesceGate?.resume()
+    await leaving.value
+    await suspension?.value
     XCTAssertEqual(events.last, "suspend")
   }
 
@@ -159,7 +176,7 @@ final class BackgroundDatabaseAccessTests: XCTestCase {
       } catch {
         XCTFail("A write inside the window failed: \(error)")
       }
-    }
+    }?.value
     do {
       try await database.updateAuthState(accountId: account.id, authState: .needsReauth)
       XCTFail("A suspended database accepted a write")

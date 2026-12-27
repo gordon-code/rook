@@ -61,6 +61,8 @@ final class MockSyncMailProvider: MailProvider, @unchecked Sendable {
   var recordedSentDrafts: [Draft] = []
   var recordedDeletedDraftIds: [String] = []
   var deltaCallCount = 0
+  /// Calls that asked for a single page. They also count in `deltaCallCount`.
+  var deltaPageCallCount = 0
 
   init(kind: MailProviderKind = .gmail) {
     self.kind = kind
@@ -89,6 +91,15 @@ final class MockSyncMailProvider: MailProvider, @unchecked Sendable {
       nextCursor: cursor,
       hasMore: false
     )
+  }
+
+  func fetchDeltaPage(
+    account: Account,
+    scope: String,
+    cursor: String
+  ) async throws -> SyncDeltaPage {
+    lock.withLock { deltaPageCallCount += 1 }
+    return try await fetchDelta(account: account, scope: scope, cursor: cursor)
   }
 
   func fetchFolderBackfill(

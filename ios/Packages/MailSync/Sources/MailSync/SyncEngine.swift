@@ -32,7 +32,7 @@ public actor SyncEngine {
 
   private enum SyncKind {
     case full
-    /// New inbox metadata only, for the short time a push gives the app in the background.
+    /// Message metadata only, for the short time a push gives the app in the background.
     case afterPush
   }
 
@@ -175,8 +175,9 @@ public actor SyncEngine {
     await syncAllAccounts(kind: .full)
   }
 
-  /// Loads new inbox mail for every active account and returns within `limit`. Whatever was stored
-  /// by then stays, and the next sync continues from there. Returns `true` if all accounts synced.
+  /// Loads what changed for every active account (for Graph only in the inbox) and returns within
+  /// `limit`. Whatever was stored by then stays, and the next sync continues from there. Returns
+  /// `true` if all accounts synced.
   @discardableResult
   public func syncAfterPush(limit: Duration) async -> Bool {
     waitingPushes += 1
@@ -258,8 +259,8 @@ public actor SyncEngine {
         return try await running.task.value
       }
       _ = await running.task.result
-      try Task.checkCancellation()
     }
+    try Task.checkCancellation()
 
     lastSyncNumber += 1
     let number = lastSyncNumber

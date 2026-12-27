@@ -114,7 +114,8 @@ final class AppRuntime: ObservableObject {
     do {
       if !isUITesting {
         let directory = try Self.databaseDirectory()
-        _ = try? keychainStore.cleanupOrphansIfReinstalled(
+        // A failure stops the launch before a database exists, so the next one cleans up again.
+        try keychainStore.cleanupOrphansIfReinstalled(
           keyApplicationTags: [DeviceSigner.keyApplicationTag],
           isProtectedDataAvailable: true,
           hasExistingDatabase: MailDatabase.databaseFileExists(at: directory)
@@ -258,7 +259,7 @@ final class AppRuntime: ObservableObject {
     )
   }
 
-  /// Runs only while the app is on screen, so nothing is sent from a locked iPhone.
+  /// Runs only while the app is on screen, so the outbox sends nothing from a locked iPhone.
   private func startEngineAndOutbox() async {
     guard didStartSetup, let syncEngine else { return }
     if didStartEngine {
@@ -279,7 +280,7 @@ final class AppRuntime: ObservableObject {
     #endif
     guard prepareForPushSync(), let syncEngine else { return }
 
-    // Covers the short time after the intent returns, until the database is suspended.
+    // Lasts until the database is suspended, which can be after the intent has returned.
     var backgroundTask = UIBackgroundTaskIdentifier.invalid
     let endBackgroundTask = {
       if backgroundTask != .invalid {
@@ -292,10 +293,13 @@ final class AppRuntime: ObservableObject {
       endBackgroundTask()
     }
     let limit = Self.pushSyncLimit
-    await databaseAccess.withWindow {
+    let suspension = await databaseAccess.withWindow {
       await syncEngine.syncAfterPush(limit: limit)
     }
-    endBackgroundTask()
+    Task {
+      await suspension?.value
+      endBackgroundTask()
+    }
   }
 
   private func prepareForPushSync() -> Bool {

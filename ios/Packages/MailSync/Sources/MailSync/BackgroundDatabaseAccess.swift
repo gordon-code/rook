@@ -59,15 +59,16 @@ public final class BackgroundDatabaseAccess {
     return suspendWhenIdle()
   }
 
-  /// Keeps the database usable while `work` runs, also when the app is off screen.
-  public func withWindow(_ work: @Sendable () async -> Void) async {
+  /// Keeps the database usable while `work` runs, also when the app is off screen. Returns the
+  /// suspension that follows, if any. It can take longer than `work`, because it waits for the outbox.
+  @discardableResult
+  public func withWindow(_ work: @Sendable () async -> Void) async -> Task<Void, Never>? {
     openWindows += 1
     resumeDatabase()
     await work()
     openWindows -= 1
-    if !isSceneActive, openWindows == 0 {
-      await suspendWhenIdle().value
-    }
+    guard !isSceneActive, openWindows == 0 else { return nil }
+    return suspendWhenIdle()
   }
 
   /// Call when iOS takes the background time back. Unfinished writes are rolled back.

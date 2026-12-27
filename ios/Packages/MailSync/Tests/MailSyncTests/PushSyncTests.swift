@@ -152,12 +152,20 @@ final class PushSyncTests: XCTestCase {
     let synced = await env.engine.syncAfterPush(limit: .seconds(30))
 
     XCTAssertTrue(synced)
+    XCTAssertEqual(env.provider.deltaPageCallCount, 1, "Page by page, so a backlog progresses")
     let ids = try await messageIds(env)
     XCTAssertEqual(ids, ["m1"])
     let stored = try await cursor(env)
     XCTAssertEqual(stored, "101")
     let files = try FileManager.default.subpathsOfDirectory(atPath: env.directory.path)
     XCTAssertEqual(files, [])
+  }
+
+  func testAFullSyncStillReadsTheWholeDelta() async throws {
+    let env = try await makeEnvironment()
+    try await env.engine.syncAccount(accountId: env.account.id)
+    XCTAssertEqual(env.provider.deltaCallCount, 1)
+    XCTAssertEqual(env.provider.deltaPageCallCount, 0)
   }
 
   func testPushSkipsFirstSyncAndExpiredCursorRecovery() async throws {
@@ -383,27 +391,57 @@ final class PushSyncTests: XCTestCase {
 
   func testOnePushLeavingDoesNotCutOffTheOther() async throws {
     let env = try await makeEnvironment()
-    let gate = Gate()
+    let older = Gate()
+    let shared = Gate()
     let calls = OSAllocatedUnfairLock(initialState: 0)
+    let sharedWasCancelled = OSAllocatedUnfairLock(initialState: false)
     env.provider.deltaHandler = { account, _, _ in
-      calls.withLock { $0 += 1 }
-      await gate.pass()
-      return Self.page([Self.message("m1", accountId: account.id)], cursor: "101")
+      let call = calls.withLock { count -> Int in
+        count += 1
+        return count
+      }
+      if call == 1 {
+        await older.pass()
+        return Self.page(cursor: "101")
+      }
+      // Detached, so that a wrong cancellation shows up below instead of ending the wait.
+      await Task.detached { await shared.pass() }.value
+      sharedWasCancelled.withLock { $0 = Task.isCancelled }
+      return Self.page([Self.message("m1", accountId: account.id)], cursor: "102")
     }
 
-    let short = Task { await env.engine.syncAfterPush(limit: .milliseconds(300)) }
-    await gate.waitForArrival()
+    // Both pushes arrive during an older sync, so they share the one that follows it.
+    let accountId = env.account.id
+    let full = Task { try await env.engine.syncAccount(accountId: accountId) }
+    await older.waitForArrival()
+    let short = Task { await env.engine.syncAfterPush(limit: .milliseconds(500)) }
     let long = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    try await Task.sleep(for: .milliseconds(100))
+    older.release()
+    try await full.value
+    await shared.waitForArrival()
+
     let shortSynced = await short.value
     XCTAssertFalse(shortSynced)
-
-    gate.release()
-    gate.release()
+    shared.release()
     let longSynced = await long.value
     XCTAssertTrue(longSynced)
+    XCTAssertFalse(sharedWasCancelled.withLock { $0 })
     XCTAssertEqual(calls.withLock { $0 }, 2)
     let ids = try await messageIds(env)
     XCTAssertEqual(ids, ["m1"])
+  }
+
+  func testACancelledCallStartsNoSync() async throws {
+    let env = try await makeEnvironment()
+    let accountId = env.account.id
+    let cancelled = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      try await env.engine.syncAccount(accountId: accountId)
+    }
+    let result = await cancelled.result
+    XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+    XCTAssertEqual(env.provider.deltaCallCount, 0)
   }
 
   func testTheTimeLimitNeverCancelsAFullSync() async throws {

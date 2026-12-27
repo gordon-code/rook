@@ -24,6 +24,7 @@ final class TokenAccessibilityTests: XCTestCase {
   private final class FlakyBacking: KeychainBacking, Sendable {
     let inner = InMemoryKeychainBacking()
     let failingAccounts: Set<String>
+    let failsDeletes = OSAllocatedUnfairLock(initialState: false)
     let writesAndDeletes = OSAllocatedUnfairLock(initialState: 0)
 
     init(failingAccounts: Set<String>) { self.failingAccounts = failingAccounts }
@@ -63,6 +64,9 @@ final class TokenAccessibilityTests: XCTestCase {
 
     func deleteAllGenericPasswords(service: String) throws {
       writesAndDeletes.withLock { $0 += 1 }
+      if failsDeletes.withLock({ $0 }) {
+        throw KeychainError.unexpectedStatus(errSecInternalError)
+      }
       try inner.deleteAllGenericPasswords(service: service)
     }
 
@@ -255,6 +259,14 @@ final class TokenAccessibilityTests: XCTestCase {
     backing.setLocked(true)
     let token = try await manager.validAccessToken(for: account)
     XCTAssertEqual(token, "old-at")
+
+    // The first event ever sent is this sign-in, so the locked read reported nothing.
+    let bundle = try XCTUnwrap(store.loadTokenBundle(provider: .gmail, providerSubject: "locked"))
+    try await manager.storeTokens(bundle, for: account)
+    for await (_, state) in manager.authStateUpdates {
+      XCTAssertEqual(state, .active)
+      break
+    }
   }
 
   func testARefreshOnALockedPhoneStoresTheRotatedToken() async throws {
@@ -288,6 +300,35 @@ final class TokenAccessibilityTests: XCTestCase {
   }
 
   // MARK: - Reinstall cleanup
+
+  func testAFailedCleanupRunsAgain() throws {
+    let suiteName = "com.rookmail.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let backing = FlakyBacking(failingAccounts: [])
+    let store = KeychainStore(backing: backing, service: Self.service, userDefaults: defaults)
+    _ = try storeOldToken(for: makeAccount("orphan"), in: backing)
+
+    backing.failsDeletes.withLock { $0 = true }
+    XCTAssertThrowsError(
+      try store.cleanupOrphansIfReinstalled(
+        keyApplicationTags: [],
+        isProtectedDataAvailable: true,
+        hasExistingDatabase: false
+      )
+    )
+    XCTAssertFalse(defaults.bool(forKey: KeychainStore.reinstallSentinelKey))
+
+    backing.failsDeletes.withLock { $0 = false }
+    XCTAssertTrue(
+      try store.cleanupOrphansIfReinstalled(
+        keyApplicationTags: [],
+        isProtectedDataAvailable: true,
+        hasExistingDatabase: false
+      )
+    )
+    XCTAssertNil(try store.loadTokenBundle(provider: .gmail, providerSubject: "orphan"))
+  }
 
   func testAnExistingDatabaseIsNeverAReinstall() throws {
     let suiteName = "com.rookmail.tests.\(UUID().uuidString)"
