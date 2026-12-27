@@ -145,7 +145,8 @@ function errorName({ json }) {
   if (error === undefined) {
     return "no error name";
   }
-  return PRINTABLE_ERROR_REGEX.test(error) ? error : "an unreadable error name";
+  const isPrintable = typeof error === "string" && PRINTABLE_ERROR_REGEX.test(error);
+  return isPrintable ? error : "an unreadable error name";
 }
 
 function unexpected(step, answer) {
@@ -309,7 +310,7 @@ function judgePush(answer, expectKeyRejected) {
         ? [0, "The push key was rejected, as expected. Now run the normal test with the right key."]
         : [
             3,
-            "The push key was rejected. Check APNS_KEY_ID, APNS_TEAM_ID and APNS_AUTH_KEY. The relay log shows bark_push_failed: status 403 is Apple's answer, 502 means the relay could not read APNS_AUTH_KEY.",
+            "The push key was rejected. Check APNS_KEY_ID, APNS_TEAM_ID and APNS_AUTH_KEY. The relay log shows bark_push_failed: status 403 is Apple's answer, 502 means the relay could not read APNS_AUTH_KEY. If you changed the key or the team ID but not the key ID, the relay may use its old Apple sign-in for up to 45 minutes.",
           ];
     case "502 network_error":
     case "504 timeout":

@@ -46,13 +46,15 @@ Then, and after every later deploy, run the normal test:
 node scripts/smoke-relay.mjs https://<WORKER_HOST> --secret-file <path>
 ```
 
+If you closed enrollment, open it for this test and close it again. The relay keeps its Apple sign-in token for 45 minutes per Key ID. After you change `APNS_AUTH_KEY` or `APNS_TEAM_ID` without a new Key ID, wait that long, or the result can still be about the old values.
+
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Passed. Apple accepted the push key and refused only the made-up token |
+| 0 | Passed. Apple accepted the push key and refused only the made-up token. Whether real pushes arrive, with the right `APNS_HOST` and `APNS_BUNDLE_ID`, only check 2 shows |
 | 1 | A step failed, or the test device could not be removed. For the second case the script prints the command that revokes it |
 | 2 | Wrong usage |
 | 3 | The push key was rejected. The relay also answers this when it can't read `APNS_AUTH_KEY` and never asked Apple, so step 2 alone proves nothing: the normal test has to pass too |
-| 4 | The relay can't reach Apple. A local relay always ends here |
+| 4 | The relay can't reach Apple. A local relay with a readable `APNS_AUTH_KEY` always ends here |
 | 5 | Apple gave another answer. Look for `bark_push_failed` in the relay log |
 | 6 | The push key was accepted, but `--expect-key-rejected` was given |
 

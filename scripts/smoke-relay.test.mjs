@@ -9,6 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT = fileURLToPath(new URL("smoke-relay.mjs", import.meta.url));
@@ -183,12 +184,31 @@ test("removes the device after a failed step", async (t) => {
   assert.ok(!relay.calls.includes(PUSH));
 });
 
-test("removes the device when interrupted", async (t) => {
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  test(`removes the device when stopped by ${signal}`, async (t) => {
+    let child;
+    const relay = await startRelay(t, {
+      [PUSH]: () => {
+        child.kill(signal);
+        return new Promise(() => {});
+      },
+    });
+    const started = start([relay.url, "--secret-file", secretFile]);
+    child = started.child;
+    const { code, output } = await started.result;
+    assert.equal(code, 1, output);
+    assert.match(output, /interrupted/);
+    assert.equal(relay.enrolled, false);
+  });
+}
+
+test("finishes the registration when interrupted, so that the device can be removed", async (t) => {
   let child;
   const relay = await startRelay(t, {
-    [PUSH]: () => {
+    "POST /v1/devices/register": async () => {
       child.kill("SIGINT");
-      return new Promise(() => {});
+      // Long enough for the signal to reach the script before the answer does.
+      await setTimeout(300);
     },
   });
   const started = start([relay.url, "--secret-file", secretFile]);
@@ -196,7 +216,18 @@ test("removes the device when interrupted", async (t) => {
   const { code, output } = await started.result;
   assert.equal(code, 1, output);
   assert.match(output, /interrupted/);
+  assert.equal(relay.calls.at(-1), "DELETE /v1/devices/me");
   assert.equal(relay.enrolled, false);
+});
+
+test("does not print an error name that could be anything", async (t) => {
+  for (const error of ["\u001b[2Jcleared", { toString: 1 }]) {
+    const relay = await startRelay(t, { "GET /health": [500, { error }] });
+    const { code, output } = await run(relay.url, "--secret-file", secretFile);
+    assert.equal(code, 1, output);
+    assert.match(output, /an unreadable error name/);
+    assert.ok(!output.includes("cleared"));
+  }
 });
 
 test("removes the device when nobody reads the output any more", async (t) => {
@@ -265,10 +296,13 @@ test("--expect-closed passes only when enrollment is off", async (t) => {
   const open = await startRelay(t);
   assert.equal((await run(open.url, "--expect-closed")).code, 1);
 
-  const unconfigured = await startRelay(t, {
-    "GET /v1/devices/challenge": [503, { error: "enrollment_not_configured" }],
-  });
-  assert.equal((await run(unconfigured.url, "--expect-closed")).code, 1);
+  for (const answer of [
+    [503, { error: "enrollment_not_configured" }],
+    [403, { error: "blocked_by_a_proxy" }],
+  ]) {
+    const relay = await startRelay(t, { "GET /v1/devices/challenge": answer });
+    assert.equal((await run(relay.url, "--expect-closed")).code, 1);
+  }
 });
 
 test("refuses wrong usage before any request", async (t) => {
