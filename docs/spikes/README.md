@@ -31,16 +31,16 @@ Local `workerd` / `wrangler dev` lacks an HTTP/2 client (`cloudflare/workerd#484
 
 `scripts/smoke-relay.mjs` plays a phone (Node 22 or later, no packages). It enrolls a test device, has the relay push to a made-up token, judges Apple's answer and removes the device again. Put only the relay's `ENROLL_SECRET` in a private file outside the repository, and delete the file afterwards. The relay needs a free device place.
 
-Set up the relay with [Part 3 of the install guide](../bark-install-guide.md#part-3-deploy-the-relay). On the first deploy, prove once that a pass really means Apple accepted the push key:
+Set up the relay with [Part 0](../bark-install-guide.md#part-0-choose-your-worker-address-and-bundle-id) and [Part 3](../bark-install-guide.md#part-3-deploy-the-relay) of the install guide. This check needs no Google or Microsoft account: leave the Pub/Sub, Google and Microsoft values as they are and skip the two client secrets. On the first deploy, prove once that a pass really means Apple accepted the push key:
 
 1. Before you deploy, put a wrong `APNS_KEY_ID` (10 other letters and digits) in `[env.prod.vars]` in `worker/wrangler.local.toml`. This is the one time to change an `APNS_*` value on purpose. Then deploy.
 2. This must pass:
    ```bash
    node scripts/smoke-relay.mjs https://<WORKER_HOST> --secret-file <path> --expect-key-rejected
    ```
-3. Put the right `APNS_KEY_ID` back and deploy.
+3. Put the right `APNS_KEY_ID` back, deploy, and wait 5 minutes.
 
-Then run the normal test. Repeat it after later deploys:
+Then run the normal test. Repeat it after later deploys, again after 5 minutes:
 
 ```bash
 node scripts/smoke-relay.mjs https://<WORKER_HOST> --secret-file <path>
@@ -54,7 +54,7 @@ The relay can go on using old values for a while, and the result is then about t
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Passed. In the normal test: Apple accepted the push key and refused only the made-up token. Whether real pushes arrive, with the right `APNS_HOST` and `APNS_BUNDLE_ID`, only check 2 shows |
-| 1 | A step failed, or the test device may be left on the relay. The script then says how to revoke it |
+| 1 | A step failed, or the test device may be left on the relay. The message says which, and what to do |
 | 2 | Wrong usage |
 | 3 | The push key was rejected. The relay also answers this when it can't read `APNS_AUTH_KEY` and never asked Apple, so step 2 alone proves nothing: the normal test has to pass too |
 | 4 | The relay can't reach Apple. A local relay with a readable `APNS_AUTH_KEY` always ends here |
@@ -71,7 +71,7 @@ node scripts/smoke-relay.mjs https://<WORKER_HOST> --expect-closed
 
 ### 2. Deployed relay → Bark
 
-1. Use the relay from check 1 and follow the [install guide](../bark-install-guide.md) from Part 4.
+1. Follow the [install guide](../bark-install-guide.md) for everything check 1 left out: Part 1, Part 2 for Outlook.com, their values and secrets in Part 3, a new deploy, then Part 4.
 2. Connect Bark through **Add to Bark** (an address with a path).
 3. Tap **Send Test Push** and confirm the notification arrives decrypted.
 

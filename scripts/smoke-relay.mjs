@@ -30,6 +30,8 @@ const MAX_CLOCK_DIFFERENCE_MS = 50_000;
 const UUID_REGEX = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const PRINTABLE_ERROR_REGEX = /^[A-Za-z0-9_ ]{1,64}$/;
 
+const SERVER_ERROR_HINT =
+  "See the relay log. On a new relay, check the database migration and the uploaded secrets.";
 const HINTS = {
   device_limit_reached: "Every device place is taken. Revoke one: docs/setup.md, section 7.",
   enrollment_disabled: 'ENROLLMENT_ENABLED is "false".',
@@ -158,8 +160,9 @@ function errorName({ json }) {
 
 function unexpected(step, answer) {
   const error = errorName(answer);
-  const hint = Object.hasOwn(HINTS, error) ? `. ${HINTS[error]}` : "";
-  return new StepError(`${step}: the relay answered ${answer.status} (${error})${hint}`);
+  const fallback = answer.status >= 500 ? SERVER_ERROR_HINT : "";
+  const hint = Object.hasOwn(HINTS, error) ? HINTS[error] : fallback;
+  return new StepError(`${step}: the relay answered ${answer.status} (${error}). ${hint}`.trim());
 }
 
 function expect(step, answer, status, isValid = () => true) {

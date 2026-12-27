@@ -205,6 +205,16 @@ for (const [status, error, normal, expectingRejection] of [
   });
 }
 
+test("points to the relay log and its setup when the relay fails", async (t) => {
+  const relay = await startRelay(t, {
+    "PUT /v1/devices/me/bark": [503, { error: "service_unavailable" }],
+  });
+  const { code, output } = await run(relay.url, "--secret-file", secretFile);
+  assert.equal(code, 1, output);
+  assert.match(output, /503 \(service_unavailable\)\. See the relay log\./);
+  assert.equal(relay.enrolled, false);
+});
+
 test("removes the device after a failed step", async (t) => {
   const relay = await startRelay(t, { "GET /v1/relay": [200, { ...RELAY_INFO, api: "7" }] });
   const { code, output } = await run(relay.url, "--secret-file", secretFile);
