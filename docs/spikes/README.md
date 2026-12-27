@@ -54,7 +54,7 @@ The relay can go on using old values for a while, and the result is then about t
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Passed. In the normal test: Apple accepted the push key and refused only the made-up token. Whether real pushes arrive, with the right `APNS_HOST` and `APNS_BUNDLE_ID`, only check 2 shows |
-| 1 | A step failed, or the test device may be left on the relay. The message says which, and what to do |
+| 1 | A step failed, or the test device may be left on the relay. The message says which. If a device may be left, it also says how to revoke it |
 | 2 | Wrong usage |
 | 3 | The push key was rejected. The relay also answers this when it can't read `APNS_AUTH_KEY` and never asked Apple, so step 2 alone proves nothing: the normal test has to pass too |
 | 4 | The relay can't reach Apple. A local relay with a readable `APNS_AUTH_KEY` always ends here |
