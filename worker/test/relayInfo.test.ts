@@ -175,8 +175,24 @@ describe("GET /v1/relay", () => {
     });
   });
 
+  it("keeps IDs that only resemble a placeholder", async () => {
+    const googleId = "test-PLACEHOLDER_client.apps.googleusercontent.com";
+    const microsoftId = "00000000-0000-0000-0000-000000000010";
+    const response = await worker.fetch(await signedRequest(await createDevice()), {
+      ...typedEnv,
+      GOOGLE_WORKER_CLIENT_ID: googleId,
+      MICROSOFT_WORKER_CLIENT_ID: microsoftId,
+    });
+    expect(await response.json()).toMatchObject({
+      google_client_id: googleId,
+      microsoft_client_id: microsoftId,
+    });
+  });
+
   it("answers only GET", async () => {
     const request = await signedRequest(await createDevice(), { method: "POST" });
-    expect((await worker.fetch(request, configuredEnv)).status).toBe(404);
+    const response = await worker.fetch(request, configuredEnv);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "not_found" });
   });
 });
