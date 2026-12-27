@@ -7,9 +7,10 @@ export const MIN_APP_API_LEVEL = 1;
 // The values wrangler.toml ships with, which stand for "not set up".
 const PLACEHOLDER_ID_REGEX = /^(?:PLACEHOLDER_.*|0{8}-0{4}-0{4}-0{4}-0{11}[0-9])$/;
 
-function configuredId(value: string | undefined): string | null {
-  const id = value?.trim() ?? "";
-  return id === "" || PLACEHOLDER_ID_REGEX.test(id) ? null : id;
+// Null unless both are set: without the secret, a sign-in fails after the user has consented.
+function usableClientId(clientId: string | undefined, secret: string | undefined): string | null {
+  const id = clientId?.trim() ?? "";
+  return id === "" || PLACEHOLDER_ID_REGEX.test(id) || !secret?.trim() ? null : id;
 }
 
 export function relayInfoResponse(env: Env): Response {
@@ -17,8 +18,14 @@ export function relayInfoResponse(env: Env): Response {
     {
       api: RELAY_API_LEVEL,
       min_api: MIN_APP_API_LEVEL,
-      google_client_id: configuredId(env.GOOGLE_WORKER_CLIENT_ID),
-      microsoft_client_id: configuredId(env.MICROSOFT_WORKER_CLIENT_ID),
+      google_client_id: usableClientId(
+        env.GOOGLE_WORKER_CLIENT_ID,
+        env.GOOGLE_WORKER_CLIENT_SECRET,
+      ),
+      microsoft_client_id: usableClientId(
+        env.MICROSOFT_WORKER_CLIENT_ID,
+        env.MICROSOFT_WORKER_CLIENT_SECRET,
+      ),
     },
     { status: 200, headers: { "Cache-Control": "no-store" } },
   );

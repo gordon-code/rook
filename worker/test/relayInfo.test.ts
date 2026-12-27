@@ -198,6 +198,30 @@ describe("GET /v1/relay", () => {
     });
   });
 
+  it.each([
+    ["missing", undefined],
+    ["blank", " \t"],
+  ])("answers null for a provider whose client secret is %s", async (_case, secret) => {
+    const device = await createDevice();
+    const withoutGoogle = await worker.fetch(await signedRequest(device), {
+      ...configuredEnv,
+      GOOGLE_WORKER_CLIENT_SECRET: secret,
+    });
+    expect(await withoutGoogle.json()).toMatchObject({
+      google_client_id: null,
+      microsoft_client_id: MICROSOFT_ID,
+    });
+
+    const withoutMicrosoft = await worker.fetch(await signedRequest(device), {
+      ...configuredEnv,
+      MICROSOFT_WORKER_CLIENT_SECRET: secret,
+    });
+    expect(await withoutMicrosoft.json()).toMatchObject({
+      google_client_id: GOOGLE_ID,
+      microsoft_client_id: null,
+    });
+  });
+
   it("keeps IDs that only resemble a placeholder", async () => {
     const googleId = "test-PLACEHOLDER_client.apps.googleusercontent.com";
     const microsoftId = "00000000-0000-0000-0000-000000000010";

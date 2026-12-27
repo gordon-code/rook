@@ -108,7 +108,7 @@ The relay and the app share one number line. The relay reports its own level. Th
 | Request | Who may ask | Answer |
 | --- | --- | --- |
 | `GET /health` | anyone | `status` and `api`, the relay's level |
-| `GET /v1/relay` | enrolled devices, signed | `api`; `min_api`, the lowest app level the relay serves; `google_client_id` and `microsoft_client_id`, the relay's own sign-in IDs, or `null` while an ID is empty or still a placeholder |
+| `GET /v1/relay` | enrolled devices, signed | `api`; `min_api`, the lowest app level the relay serves; `google_client_id` and `microsoft_client_id`, the relay's own sign-in IDs. An ID is `null` while it is empty or still a placeholder, or while its client secret is not uploaded |
 
 The relay's two constants are in `worker/src/relayInfo.ts`:
 
