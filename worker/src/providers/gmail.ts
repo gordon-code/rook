@@ -9,7 +9,15 @@ import {
   splitJwtSegments,
 } from "../crypto";
 import type { Env } from "../types";
-import { allowlistedFetch } from "./allowlist";
+import {
+  failedResponse,
+  logCleanupFailure,
+  type OAuthErrorCode,
+  type ProviderFailure,
+  ProviderRequestError,
+  providerFetch,
+  readJsonObject,
+} from "./failure";
 
 const MAX_GMAIL_WEBHOOK_BYTES = 16_384;
 const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
@@ -52,10 +60,19 @@ export class ScopeViolationError extends Error {
 
 export class OAuthValidationError extends Error {
   readonly statusCode: 400 | 403 | 502;
-  constructor(message: string, statusCode: 400 | 403 | 502 = 400) {
-    super(message);
+  readonly code: OAuthErrorCode;
+  /** What is known about the provider's answer, when that caused the error. */
+  readonly provider: Partial<ProviderFailure>;
+  constructor(
+    code: OAuthErrorCode,
+    statusCode: 400 | 403 | 502 = 400,
+    provider: Partial<ProviderFailure> = {},
+  ) {
+    super(code);
     this.name = "OAuthValidationError";
     this.statusCode = statusCode;
+    this.code = code;
+    this.provider = provider;
   }
 }
 
@@ -119,7 +136,7 @@ async function fetchAndCacheGoogleJwks(
     jwksCache.lastUnknownKidFetchMs = nowMs;
   }
 
-  const response = await allowlistedFetch(
+  const response = await providerFetch(
     GOOGLE_JWKS_URL,
     { method: "GET" },
     env.APNS_HOST,
@@ -409,7 +426,7 @@ export async function exchangeGoogleAuthCode(
     grant_type: "authorization_code",
   });
 
-  const tokenRes = await allowlistedFetch(
+  const tokenRes = await providerFetch(
     GOOGLE_TOKEN_URL,
     {
       method: "POST",
@@ -419,7 +436,11 @@ export async function exchangeGoogleAuthCode(
     env.APNS_HOST,
   );
 
-  const tokenData = (await tokenRes.json().catch(() => ({}))) as {
+  const tokenData = (
+    tokenRes.ok
+      ? await readJsonObject("Google token exchange", tokenRes)
+      : await tokenRes.json().catch(() => ({}))
+  ) as {
     error?: unknown;
     access_token?: unknown;
     refresh_token?: unknown;
@@ -431,7 +452,9 @@ export async function exchangeGoogleAuthCode(
     if (tokenRes.status === 400 && tokenData.error === "invalid_grant") {
       throw new InvalidGrantError();
     }
-    throw new OAuthValidationError("google_token_exchange_failed", 400);
+    throw new OAuthValidationError("google_token_exchange_failed", 400, {
+      providerStatus: tokenRes.status,
+    });
   }
 
   try {
@@ -445,11 +468,7 @@ export async function exchangeGoogleAuthCode(
             ? tokenData.access_token
             : "";
       if (tokenToRevoke) {
-        try {
-          await revokeGoogleToken(env, tokenToRevoke);
-        } catch {
-          // Best-effort revocation; always rethrow original ScopeViolationError
-        }
+        await revokeGoogleToken(env, tokenToRevoke);
       }
     }
     throw err;
@@ -492,7 +511,7 @@ export async function exchangeGoogleAuthCode(
     throw new OAuthValidationError("invalid_id_token_claims", 400);
   }
 
-  const profileRes = await allowlistedFetch(
+  const profileRes = await providerFetch(
     GMAIL_PROFILE_URL,
     {
       method: "GET",
@@ -501,7 +520,9 @@ export async function exchangeGoogleAuthCode(
     env.APNS_HOST,
   );
   if (!profileRes.ok) {
-    throw new OAuthValidationError("gmail_profile_fetch_failed", 502);
+    // The first Gmail call of a setup, so a switched-off Gmail API shows here.
+    const { reason, providerStatus } = await failedResponse("Gmail profile fetch", profileRes);
+    throw new OAuthValidationError("gmail_profile_fetch_failed", 502, { reason, providerStatus });
   }
 
   const profile = (await profileRes.json().catch(() => ({}))) as { emailAddress?: unknown };
@@ -547,7 +568,7 @@ export async function refreshGoogleAccessToken(
     grant_type: "refresh_token",
   });
 
-  const res = await allowlistedFetch(
+  const res = await providerFetch(
     GOOGLE_TOKEN_URL,
     {
       method: "POST",
@@ -587,7 +608,7 @@ export async function refreshGoogleAccessToken(
 }
 
 export async function fetchGmailUnreadCount(env: Env, accessToken: string): Promise<number> {
-  const res = await allowlistedFetch(
+  const res = await providerFetch(
     GMAIL_INBOX_LABEL_URL,
     {
       method: "GET",
@@ -595,14 +616,16 @@ export async function fetchGmailUnreadCount(env: Env, accessToken: string): Prom
     },
     env.APNS_HOST,
   );
-  if (!res.ok) {
-    throw new Error(`Gmail INBOX label fetch failed with HTTP ${String(res.status)}`);
+  const data = await readJsonObject("Gmail INBOX label fetch", res);
+  const unread = data["messagesUnread"];
+  if (typeof unread !== "number" || !Number.isFinite(unread)) {
+    throw new ProviderRequestError(
+      "Gmail INBOX label missing messagesUnread",
+      "invalid_response",
+      res.status,
+    );
   }
-  const data: { messagesUnread?: unknown } = await res.json();
-  if (typeof data.messagesUnread !== "number" || !Number.isFinite(data.messagesUnread)) {
-    throw new Error("Gmail INBOX label missing messagesUnread");
-  }
-  return Math.max(0, Math.floor(data.messagesUnread));
+  return Math.max(0, Math.floor(unread));
 }
 
 export async function startGmailWatch(
@@ -612,10 +635,10 @@ export async function startGmailWatch(
 ): Promise<{ historyId: string; watchExpiresAt: number }> {
   const topicName = env.GMAIL_PUBSUB_TOPIC?.trim() ?? "";
   if (!topicName) {
-    throw new Error("GMAIL_PUBSUB_TOPIC not configured");
+    throw new ProviderRequestError("GMAIL_PUBSUB_TOPIC not configured", "not_configured");
   }
 
-  const res = await allowlistedFetch(
+  const res = await providerFetch(
     GMAIL_WATCH_URL,
     {
       method: "POST",
@@ -631,11 +654,10 @@ export async function startGmailWatch(
     },
     env.APNS_HOST,
   );
-  if (!res.ok) {
-    throw new Error(`Gmail watch failed with HTTP ${String(res.status)}`);
-  }
-
-  const data: { historyId?: unknown; expiration?: unknown } = await res.json();
+  const data: { historyId?: unknown; expiration?: unknown } = await readJsonObject(
+    "Gmail watch",
+    res,
+  );
   const historyId =
     typeof data.historyId === "number"
       ? String(data.historyId)
@@ -654,7 +676,7 @@ export async function startGmailWatch(
 }
 
 export async function stopGmailWatch(env: Env, accessToken: string): Promise<void> {
-  const res = await allowlistedFetch(
+  const res = await providerFetch(
     GMAIL_STOP_URL,
     {
       method: "POST",
@@ -663,17 +685,18 @@ export async function stopGmailWatch(env: Env, accessToken: string): Promise<voi
     env.APNS_HOST,
   );
   if (!res.ok && res.status !== 404) {
-    throw new Error(`Gmail stop failed with HTTP ${String(res.status)}`);
+    throw await failedResponse("Gmail stop", res);
   }
 }
 
+/** Best effort: never throws. */
 export async function revokeGoogleToken(env: Env, token: string): Promise<void> {
   if (!token.trim()) {
     return;
   }
   try {
     const form = new URLSearchParams({ token });
-    await allowlistedFetch(
+    const res = await providerFetch(
       GOOGLE_REVOKE_URL,
       {
         method: "POST",
@@ -682,7 +705,11 @@ export async function revokeGoogleToken(env: Env, token: string): Promise<void> 
       },
       env.APNS_HOST,
     );
-  } catch {
-    // Best-effort revocation
+    // Google answers 400 for a token that is already dead.
+    if (!res.ok && res.status !== 400) {
+      throw await failedResponse("Google token revoke", res);
+    }
+  } catch (err) {
+    logCleanupFailure("gmail", "token_revoke", err);
   }
 }

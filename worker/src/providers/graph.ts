@@ -10,7 +10,12 @@ import {
   timingSafeEqualHex,
 } from "../crypto";
 import type { Env, GraphLifecycleEvent } from "../types";
-import { allowlistedFetch } from "./allowlist";
+import {
+  failedResponse,
+  ProviderRequestError,
+  providerFetch,
+  readJsonObject,
+} from "./failure";
 import { InvalidGrantError, OAuthValidationError, ScopeViolationError } from "./gmail";
 
 const MAX_GRAPH_WEBHOOK_BYTES = 65_536;
@@ -380,7 +385,7 @@ export async function exchangeMicrosoftAuthCode(
     grant_type: "authorization_code",
   });
 
-  const tokenRes = await allowlistedFetch(
+  const tokenRes = await providerFetch(
     MICROSOFT_TOKEN_URL,
     {
       method: "POST",
@@ -390,7 +395,11 @@ export async function exchangeMicrosoftAuthCode(
     env.APNS_HOST,
   );
 
-  const tokenData = (await tokenRes.json().catch(() => ({}))) as {
+  const tokenData = (
+    tokenRes.ok
+      ? await readJsonObject("Microsoft token exchange", tokenRes)
+      : await tokenRes.json().catch(() => ({}))
+  ) as {
     error?: unknown;
     access_token?: unknown;
     refresh_token?: unknown;
@@ -402,7 +411,9 @@ export async function exchangeMicrosoftAuthCode(
     if (tokenRes.status === 400 && tokenData.error === "invalid_grant") {
       throw new InvalidGrantError();
     }
-    throw new OAuthValidationError("microsoft_token_exchange_failed", 400);
+    throw new OAuthValidationError("microsoft_token_exchange_failed", 400, {
+      providerStatus: tokenRes.status,
+    });
   }
 
   assertGraphMetadataScopes(tokenData.scope);
@@ -480,7 +491,7 @@ export async function refreshMicrosoftAccessToken(
     grant_type: "refresh_token",
   });
 
-  const res = await allowlistedFetch(
+  const res = await providerFetch(
     MICROSOFT_TOKEN_URL,
     {
       method: "POST",
@@ -520,7 +531,7 @@ export async function refreshMicrosoftAccessToken(
 }
 
 export async function fetchGraphUnreadCount(env: Env, accessToken: string): Promise<number> {
-  const res = await allowlistedFetch(
+  const res = await providerFetch(
     GRAPH_INBOX_URL,
     {
       method: "GET",
@@ -528,14 +539,16 @@ export async function fetchGraphUnreadCount(env: Env, accessToken: string): Prom
     },
     env.APNS_HOST,
   );
-  if (!res.ok) {
-    throw new Error(`Graph inbox unread fetch failed with HTTP ${String(res.status)}`);
+  const data = await readJsonObject("Graph inbox unread fetch", res);
+  const unread = data["unreadItemCount"];
+  if (typeof unread !== "number" || !Number.isFinite(unread)) {
+    throw new ProviderRequestError(
+      "Graph inbox response missing unreadItemCount",
+      "invalid_response",
+      res.status,
+    );
   }
-  const data: { unreadItemCount?: unknown } = await res.json();
-  if (typeof data.unreadItemCount !== "number" || !Number.isFinite(data.unreadItemCount)) {
-    throw new Error("Graph inbox response missing unreadItemCount");
-  }
-  return Math.max(0, Math.floor(data.unreadItemCount));
+  return Math.max(0, Math.floor(unread));
 }
 
 export async function createGraphSubscription(
@@ -549,7 +562,7 @@ export async function createGraphSubscription(
 }> {
   const baseUrl = env.WORKER_BASE_URL?.trim().replace(/\/+$/, "") ?? "";
   if (!baseUrl) {
-    throw new Error("WORKER_BASE_URL not configured");
+    throw new ProviderRequestError("WORKER_BASE_URL not configured", "not_configured");
   }
 
   const clientState = base64UrlEncode(crypto.getRandomValues(new Uint8Array(32)));
@@ -557,7 +570,7 @@ export async function createGraphSubscription(
   const watchExpiresAt = nowSec + GRAPH_SUBSCRIPTION_TTL_SECONDS;
   const expirationDateTime = new Date(watchExpiresAt * 1000).toISOString();
 
-  const res = await allowlistedFetch(
+  const res = await providerFetch(
     GRAPH_SUBSCRIPTIONS_URL,
     {
       method: "POST",
@@ -578,13 +591,13 @@ export async function createGraphSubscription(
     env.APNS_HOST,
   );
 
-  if (!res.ok) {
-    throw new Error(`Graph subscription creation failed with HTTP ${String(res.status)}`);
-  }
-
-  const data: { id?: unknown } = await res.json();
+  const data: { id?: unknown } = await readJsonObject("Graph subscription creation", res);
   if (typeof data.id !== "string" || !SUBSCRIPTION_ID_REGEX.test(data.id)) {
-    throw new Error("Graph subscription response contained invalid id");
+    throw new ProviderRequestError(
+      "Graph subscription response contained invalid id",
+      "invalid_response",
+      res.status,
+    );
   }
 
   return {
@@ -613,7 +626,7 @@ export async function renewGraphSubscription(
   const watchExpiresAt = nowSec + GRAPH_SUBSCRIPTION_TTL_SECONDS;
   const expirationDateTime = new Date(watchExpiresAt * 1000).toISOString();
 
-  const res = await allowlistedFetch(
+  const res = await providerFetch(
     `${GRAPH_SUBSCRIPTIONS_URL}/${subscriptionId}`,
     {
       method: "PATCH",
@@ -643,7 +656,7 @@ export async function deleteGraphSubscription(
   if (!SUBSCRIPTION_ID_REGEX.test(subscriptionId)) {
     throw new Error("Invalid Graph subscriptionId");
   }
-  const res = await allowlistedFetch(
+  const res = await providerFetch(
     `${GRAPH_SUBSCRIPTIONS_URL}/${subscriptionId}`,
     {
       method: "DELETE",
@@ -652,6 +665,6 @@ export async function deleteGraphSubscription(
     env.APNS_HOST,
   );
   if (!res.ok && res.status !== 404) {
-    throw new Error(`Graph subscription delete failed with HTTP ${String(res.status)}`);
+    throw await failedResponse("Graph subscription delete", res);
   }
 }

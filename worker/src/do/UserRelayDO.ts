@@ -13,6 +13,13 @@ import {
   logSecurityEvent,
 } from "../crypto";
 import {
+  describeFailure,
+  type FailureReason,
+  logCleanupFailure,
+  logSetupFailure,
+  type SetupStep,
+} from "../providers/failure";
+import {
   exchangeGoogleAuthCode,
   fetchGmailUnreadCount,
   InvalidGrantError,
@@ -55,6 +62,22 @@ const BARK_CLEAR_DELAY_MS = 5_000;
 const BARK_REJECTIONS_BEFORE_CLEAR = 3;
 const BARK_REJECTION_SPAN_SECONDS = 86_400;
 const ACCOUNT_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * Like Promise.all, but waits for both, so that both failures are logged before the answer.
+ * `undoFirst` runs when only the second one failed.
+ */
+async function allSettledOrThrow<A, B>(
+  first: Promise<A>,
+  second: Promise<B>,
+  undoFirst?: (value: A) => Promise<void>,
+): Promise<[A, B]> {
+  const [a, b] = await Promise.allSettled([first, second]);
+  if (a.status === "fulfilled" && b.status === "rejected") {
+    await undoFirst?.(a.value);
+  }
+  return Promise.all([first, second]);
+}
 
 export type AccountRow = {
   account_id: string;
@@ -802,6 +825,18 @@ export class UserRelayDO extends DurableObject<Env> {
     );
   }
 
+  /** Best effort: Microsoft drops a subscription that is left over within days. */
+  private async discardGraphSubscription(
+    accessToken: string,
+    subscriptionId: string,
+  ): Promise<void> {
+    try {
+      await deleteGraphSubscription(this.env, accessToken, subscriptionId);
+    } catch (err) {
+      logCleanupFailure("graph", "subscription_delete", err);
+    }
+  }
+
   async registerAccount(input: RegisterAccountInput): Promise<RegisterAccountResult> {
     this.persistDeviceId(input.deviceId);
     const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
@@ -858,12 +893,31 @@ export class UserRelayDO extends DurableObject<Env> {
           return { ok: false, status: 403, error: "scope_violation" };
         }
         if (err instanceof OAuthValidationError) {
-          return { ok: false, status: err.statusCode, error: err.message };
+          const { reason, providerStatus } = err.provider;
+          logSetupFailure(input.provider, "sign_in", {
+            reason: reason ?? err.code,
+            providerStatus,
+          });
+          return {
+            ok: false,
+            status: err.statusCode,
+            error: err.message,
+            ...(reason && { step: "sign_in", reason }),
+          };
         }
         if (err instanceof InvalidGrantError) {
+          logSetupFailure(input.provider, "sign_in", { reason: "invalid_grant", providerStatus: 400 });
           return { ok: false, status: 400, error: "invalid_grant" };
         }
-        return { ok: false, status: 502, error: "oauth_exchange_error" };
+        const failure = describeFailure(err);
+        logSetupFailure(input.provider, "sign_in", failure);
+        return {
+          ok: false,
+          status: 502,
+          error: "oauth_exchange_error",
+          step: "sign_in",
+          reason: failure.reason,
+        };
       }
 
       const expectedSubject =
@@ -900,11 +954,7 @@ export class UserRelayDO extends DurableObject<Env> {
 
       // Re-enrollment cleanup of prior Graph subscription if any
       if (existingById?.subscription_id) {
-        try {
-          await deleteGraphSubscription(this.env, accessToken, existingById.subscription_id);
-        } catch {
-          // Best-effort cleanup of prior subscription
-        }
+        await this.discardGraphSubscription(accessToken, existingById.subscription_id);
       }
 
       const encrypted = await encryptRefreshToken(
@@ -925,24 +975,38 @@ export class UserRelayDO extends DurableObject<Env> {
       let clientStateHash: string | null = null;
       let unreadCount: number;
 
+      const failures: { step: SetupStep; reason: FailureReason }[] = [];
+      const runStep = async <T>(step: SetupStep, work: Promise<T>): Promise<T> => {
+        try {
+          return await work;
+        } catch (err) {
+          const failure = describeFailure(err);
+          logSetupFailure(input.provider, step, failure);
+          failures.push({ step, reason: failure.reason });
+          throw err;
+        }
+      };
+
       try {
         if (input.provider === "gmail") {
-          lookupKey = await computeWebhookLookupKey(
-            this.env.WEBHOOK_LOOKUP_HMAC_KEY,
-            normalizedEmail,
+          lookupKey = await runStep(
+            "lookup_key",
+            computeWebhookLookupKey(this.env.WEBHOOK_LOOKUP_HMAC_KEY, normalizedEmail),
           );
-          const [watch, unread] = await Promise.all([
-            startGmailWatch(this.env, accessToken, nowSec),
-            fetchGmailUnreadCount(this.env, accessToken),
-          ]);
+          const [watch, unread] = await allSettledOrThrow(
+            runStep("watch", startGmailWatch(this.env, accessToken, nowSec)),
+            runStep("unread_count", fetchGmailUnreadCount(this.env, accessToken)),
+          );
           watchExpiresAt = watch.watchExpiresAt;
           lastHistoryId = watch.historyId || null;
           unreadCount = unread;
         } else {
-          const [sub, unread] = await Promise.all([
-            createGraphSubscription(this.env, accessToken, nowSec),
-            fetchGraphUnreadCount(this.env, accessToken),
-          ]);
+          const [sub, unread] = await allSettledOrThrow(
+            runStep("subscription", createGraphSubscription(this.env, accessToken, nowSec)),
+            runStep("unread_count", fetchGraphUnreadCount(this.env, accessToken)),
+            // Left alone, it would make Microsoft refuse the next attempt.
+            (created) => this.discardGraphSubscription(accessToken, created.subscriptionId),
+          );
           lookupKey = sub.subscriptionId;
           subscriptionId = sub.subscriptionId;
           clientStateHash = sub.clientStateHash;
@@ -950,7 +1014,9 @@ export class UserRelayDO extends DurableObject<Env> {
           unreadCount = unread;
         }
       } catch {
-        return { ok: false, status: 502, error: "provider_setup_failed" };
+        // Already logged by runStep. The app hears about the watch before the unread count.
+        const failure = failures.find((f) => f.step !== "unread_count") ?? failures[0];
+        return { ok: false, status: 502, error: "provider_setup_failed", ...failure };
       }
 
       // Re-check UNIQUE(provider, provider_subject) synchronously right before INSERT
@@ -964,9 +1030,7 @@ export class UserRelayDO extends DurableObject<Env> {
         .toArray()[0];
       if (concurrentBySubject && concurrentBySubject.account_id !== input.accountId) {
         if (subscriptionId) {
-          await deleteGraphSubscription(this.env, accessToken, subscriptionId).catch(
-            () => undefined,
-          );
+          await this.discardGraphSubscription(accessToken, subscriptionId);
         }
         return { ok: false, status: 409, error: "provider_subject_already_enrolled" };
       }
@@ -975,11 +1039,11 @@ export class UserRelayDO extends DurableObject<Env> {
       // this check from the INSERT.
       if (this.isRetired()) {
         if (subscriptionId) {
-          await deleteGraphSubscription(this.env, accessToken, subscriptionId).catch(
-            () => undefined,
-          );
+          await this.discardGraphSubscription(accessToken, subscriptionId);
         } else if (!(await this.hasOtherActiveGmailRoutes(lookupKey, deviceId))) {
-          await stopGmailWatch(this.env, accessToken).catch(() => undefined);
+          await stopGmailWatch(this.env, accessToken).catch((err: unknown) => {
+            logCleanupFailure("gmail", "watch_stop", err);
+          });
           await revokeGoogleToken(this.env, refreshToken);
         }
         return { ok: false, status: 401, error: "unknown_device" };
@@ -1023,9 +1087,7 @@ export class UserRelayDO extends DurableObject<Env> {
         const message = err instanceof Error ? err.message : "";
         if (message.includes("UNIQUE constraint failed")) {
           if (subscriptionId) {
-            await deleteGraphSubscription(this.env, accessToken, subscriptionId).catch(
-              () => undefined,
-            );
+            await this.discardGraphSubscription(accessToken, subscriptionId);
           }
           return { ok: false, status: 409, error: "provider_subject_already_enrolled" };
         }
