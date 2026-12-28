@@ -6,7 +6,7 @@
 // published release. Reads GITHUB_TOKEN if it is set. Any doubt about a release is an error, and then
 // nothing is written.
 import { createHash } from "node:crypto";
-import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -201,6 +201,7 @@ async function main() {
     options: { out: { type: "string" }, "allow-empty": { type: "boolean", default: false } },
   });
   if (!values.out) throw new Error("Usage: build-source.mjs --out <new folder> [--allow-empty]");
+  if (existsSync(values.out)) throw new Error(`${values.out} already exists`);
 
   const releases = await listAll("releases");
   const tags = (await listAll("tags")).map(({ name }) => name);
@@ -214,8 +215,6 @@ async function main() {
 
   cpSync(SOURCE_FOLDER, values.out, {
     recursive: true,
-    force: false,
-    errorOnExist: true,
     filter: (path) => basename(path) !== LISTING_NAME,
   });
   writeFileSync(join(values.out, "source.json"), `${JSON.stringify(source, null, 2)}\n`);

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -317,7 +317,10 @@ async function runScript(t, { releases = [], tags = [], failOn, existingOut = fa
   });
 
   const out = join(folder, "site");
-  if (existingOut) mkdirSync(out);
+  if (existingOut) {
+    mkdirSync(out);
+    writeFileSync(join(out, "source.json"), "old");
+  }
   const child = spawn(process.execPath, [SCRIPT, "--out", out, ...args], {
     env: {
       GITHUB_API_URL: apiURL ?? `http://127.0.0.1:${server.address().port}`,
@@ -358,7 +361,9 @@ test("a repository without releases gives a site with an empty app list", async 
 test("a folder that already exists is left alone", async (t) => {
   const result = await runScript(t, { existingOut: true });
   assert.equal(result.code, 1, result.output);
-  assert.deepEqual(readdirSync(result.out), []);
+  assert.match(result.output, /site already exists/);
+  assert.deepEqual(readdirSync(result.out), ["source.json"]);
+  assert.equal(readFileSync(join(result.out, "source.json"), "utf8"), "old");
 });
 
 test("a version tag on a later page still counts", async (t) => {
