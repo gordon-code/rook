@@ -1,0 +1,164 @@
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --text: #1c2322;
+  --muted: #55615f;
+  --line: #d5dddc;
+  --panel: #eef6f5;
+  --link: #0b7a76;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #101615;
+    --text: #e6eceb;
+    --muted: #a3b0ae;
+    --line: #2f3a38;
+    --panel: #18211f;
+    --link: #5fd0c8;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0 auto;
+  max-width: 42rem;
+  padding: 1rem 1.25rem 3rem;
+  background: var(--background);
+  color: var(--text);
+  font: 1.0625rem/1.6 system-ui, sans-serif;
+  overflow-wrap: break-word;
+}
+
+a {
+  color: var(--link);
+  text-underline-offset: 0.15em;
+}
+
+a:focus-visible {
+  outline: 3px solid var(--link);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+main:focus {
+  outline: none;
+}
+
+.skip {
+  position: absolute;
+  left: -999rem;
+}
+
+.skip:focus {
+  position: static;
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 1.5rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid var(--line);
+}
+
+header a {
+  display: inline-block;
+  padding: 0.5rem 0;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  color: var(--text);
+  font-size: 1.25rem;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.brand img {
+  display: block;
+  border-radius: 22%;
+}
+
+nav ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+h1 {
+  margin: 1.75rem 0 0.5rem;
+  font-size: 1.9rem;
+  line-height: 1.2;
+}
+
+h2 {
+  margin: 2.25rem 0 0.5rem;
+  font-size: 1.35rem;
+  line-height: 1.3;
+}
+
+h3 {
+  margin: 1.5rem 0 0.25rem;
+  font-size: 1.1rem;
+  line-height: 1.4;
+}
+
+p,
+ul,
+ol {
+  margin: 0.6rem 0;
+}
+
+main ul,
+main ol {
+  padding-left: 1.4rem;
+}
+
+li {
+  margin: 0.4rem 0;
+}
+
+.panel {
+  margin: 1.25rem 0;
+  padding: 0.5rem 1.1rem;
+  border-radius: 0.75rem;
+  background: var(--panel);
+}
+
+.panel h2 {
+  margin-top: 0.6rem;
+}
+
+blockquote {
+  margin: 1rem 0;
+  padding: 0.1rem 0 0.1rem 1rem;
+  border-left: 4px solid var(--link);
+}
+
+.muted,
+footer {
+  color: var(--muted);
+}
+
+footer {
+  margin-top: 3rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+  font-size: 0.95rem;
+}
