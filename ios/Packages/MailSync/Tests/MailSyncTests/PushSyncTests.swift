@@ -8,6 +8,9 @@ import os
 
 @testable import MailSync
 
+/// The time limit that a test ends itself, through the `limit` gate of its environment.
+private let shortLimit: Duration = .milliseconds(1)
+
 final class PushSyncTests: XCTestCase {
   private struct Environment {
     let database: MailDatabase
@@ -43,7 +46,6 @@ final class PushSyncTests: XCTestCase {
   }
 
   private static let gmailScope = "gmail_history"
-  private static let shortLimit: Duration = .milliseconds(1)
 
   /// Waits until exactly `count` calls wait for a sync.
   private func waitForCallers(_ count: Int, in env: Environment) async throws {
@@ -84,7 +86,7 @@ final class PushSyncTests: XCTestCase {
       now: now,
       sleep: { duration in
         // A short time limit ends when the test says so, not after a real delay.
-        if let limit, duration == Self.shortLimit {
+        if let limit, duration == shortLimit {
           await limit.pass()
         } else {
           try await Task.sleep(for: duration)
@@ -474,7 +476,7 @@ final class PushSyncTests: XCTestCase {
       return Self.page([Self.message("m2", accountId: account.id)], cursor: "102")
     }
 
-    let push = Task { await env.engine.syncAfterPush(limit: Self.shortLimit) }
+    let push = Task { await env.engine.syncAfterPush(limit: shortLimit) }
     await reachedSecondPage.waitForArrival()
     let started = ContinuousClock.now
     limit.release()
@@ -527,7 +529,7 @@ final class PushSyncTests: XCTestCase {
     let accountId = env.account.id
     let full = Task { try await env.engine.syncAccount(accountId: accountId) }
     await older.waitForArrival()
-    let short = Task { await env.engine.syncAfterPush(limit: Self.shortLimit) }
+    let short = Task { await env.engine.syncAfterPush(limit: shortLimit) }
     let long = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
     try await waitForCallers(3, in: env)
     older.release()
@@ -603,7 +605,7 @@ final class PushSyncTests: XCTestCase {
     let accountId = env.account.id
     let full = Task { try await env.engine.syncAccount(accountId: accountId) }
     await gate.waitForArrival()
-    let push = Task { await env.engine.syncAfterPush(limit: Self.shortLimit) }
+    let push = Task { await env.engine.syncAfterPush(limit: shortLimit) }
     try await waitForCallers(2, in: env)
     limit.release()
     let synced = await push.value
@@ -667,7 +669,7 @@ final class PushSyncTests: XCTestCase {
       return Self.page([Self.message("m1", accountId: account.id)], cursor: "101")
     }
 
-    let push = Task { await env.engine.syncAfterPush(limit: Self.shortLimit) }
+    let push = Task { await env.engine.syncAfterPush(limit: shortLimit) }
     let deadline = ContinuousClock.now + .seconds(20)
     while try await cursor(env) != "101", ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(2))
