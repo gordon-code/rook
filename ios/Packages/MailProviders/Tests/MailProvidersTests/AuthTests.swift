@@ -1365,6 +1365,34 @@ final class AuthTests: XCTestCase {
     )
   }
 
+  func testALateRefusalLeavesANewSignInAlone() async throws {
+    for code in ["invalid_grant", "invalid_client"] {
+      let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+      let account = try makeLogin("late", clientID: TestSignInID.google, in: keychain)
+      let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+      let (requests, continuation) = AsyncStream.makeStream(of: Void.self)
+      let isSignedIn = DispatchSemaphore(value: 0)
+      MockURLProtocol.setHandler { _ in
+        continuation.finish()
+        _ = isSignedIn.wait(timeout: .now() + 5)
+        return (400, [:], Data(#"{"error":"\#(code)"}"#.utf8))
+      }
+      let refresh = Task { try await manager.validAccessToken(for: account) }
+      for await _ in requests {}
+      let newLogin = makeBundle(
+        for: account,
+        clientID: TestSignInID.otherGoogle,
+        expiresAt: Date(timeIntervalSince1970: 4_000_000_000)
+      )
+
+      try await manager.storeTokens(newLogin, for: account)
+      isSignedIn.signal()
+      _ = await refresh.result
+
+      XCTAssertEqual(try record(of: account, in: keychain), newLogin, code)
+    }
+  }
+
   func testALoginWithoutAnIDAsksForSignInWithoutARequestOrADeletion() async throws {
     for clientID in [nil, ""] {
       let backing = InMemoryKeychainBacking()
@@ -1495,12 +1523,49 @@ final class AuthTests: XCTestCase {
     XCTAssertEqual(bodies.withLock { $0 }, [])
   }
 
+  func testARefreshStartedWhileAnAccountIsRemovedLeavesNoRecordBehind() async throws {
+    let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+    let account = try makeLogin("removed", clientID: TestSignInID.google, in: keychain)
+    let refreshBegan = DispatchSemaphore(value: 0)
+    let recordIsDeleted = DispatchSemaphore(value: 0)
+    let manager = TokenManager(
+      keychainStore: keychain,
+      urlSession: makeMockURLSession(),
+      now: {
+        refreshBegan.signal()
+        return Date()
+      }
+    )
+    let refresh = OSAllocatedUnfairLock<Task<String, any Error>?>(initialState: nil)
+    MockURLProtocol.setHandler { request in
+      if request.url?.path == "/revoke" {
+        refresh.withLock { $0 = Task { try await manager.validAccessToken(for: account) } }
+        _ = refreshBegan.wait(timeout: .now() + 5)
+        return (200, [:], Data())
+      }
+      _ = recordIsDeleted.wait(timeout: .now() + 5)
+      return (400, [:], Data(#"{"error":"invalid_grant"}"#.utf8))
+    }
+
+    try await manager.revokeAndClear(account: account)
+    recordIsDeleted.signal()
+    let running = try XCTUnwrap(refresh.withLock { $0 })
+    _ = await running.result
+
+    XCTAssertNil(try keychain.loadTokenBundle(provider: .gmail, providerSubject: "removed"))
+  }
+
   func testSigningInAgainUsesTheStoredIDBeforeTheChosenOne() async throws {
     let backing = InMemoryKeychainBacking()
     let keychain = KeychainStore(backing: backing)
     let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
     let known = try makeLogin("known", clientID: TestSignInID.google, in: keychain)
     let unknown = try makeLogin("unknown", clientID: nil, in: keychain)
+    let refused = try makeLogin("refused", clientID: TestSignInID.google, in: keychain)
+    try keychain.saveTokenBundle(
+      record(of: refused, in: keychain).withRefusedClientID(),
+      provider: .gmail
+    )
     let unreadable = try makeLogin("unreadable", clientID: TestSignInID.google, in: keychain)
     let key = KeychainStore.accountKey(provider: .gmail, providerSubject: "unreadable")
     try backing.write(
@@ -1516,6 +1581,8 @@ final class AuthTests: XCTestCase {
     }
     let forKnown = try await clientID(for: known)
     XCTAssertEqual(forKnown, TestSignInID.google)
+    let forRefused = try await clientID(for: refused)
+    XCTAssertEqual(forRefused, TestSignInID.google)
     let forUnknown = try await clientID(for: unknown)
     XCTAssertEqual(forUnknown, TestSignInID.otherGoogle)
     let forUnreadable = try await clientID(for: unreadable)

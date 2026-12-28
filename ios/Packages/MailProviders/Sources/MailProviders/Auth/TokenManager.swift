@@ -48,10 +48,7 @@ public actor TokenManager {
     _ bundle: OAuthTokenBundle,
     for account: Account
   ) throws {
-    accountGenerations[account.id, default: 0] &+= 1
-    if let existing = inFlightRefreshes.removeValue(forKey: account.id) {
-      existing.task.cancel()
-    }
+    discardRunningRefresh(for: account)
     try keychainStore.saveTokenBundle(bundle, provider: account.provider)
     authStateContinuation.yield((account.id, .active))
   }
@@ -113,11 +110,7 @@ public actor TokenManager {
   }
 
   public func revokeAndClear(account: Account) async throws {
-    accountGenerations[account.id, default: 0] &+= 1
-    // Cancel any in-flight refresh for this account
-    if let existing = inFlightRefreshes.removeValue(forKey: account.id) {
-      existing.task.cancel()
-    }
+    discardRunningRefresh(for: account)
 
     let existingBundle = try loadBundle(for: account)
 
@@ -134,6 +127,8 @@ public actor TokenManager {
       }
     }
 
+    // A refresh that started during the revocation would write the record back.
+    discardRunningRefresh(for: account)
     try keychainStore.deleteTokenBundle(
       provider: account.provider,
       providerSubject: account.providerSubject
@@ -142,6 +137,12 @@ public actor TokenManager {
   }
 
   // MARK: - Private
+
+  /// Whatever a running refresh still receives no longer changes the stored record.
+  private func discardRunningRefresh(for account: Account) {
+    accountGenerations[account.id, default: 0] &+= 1
+    inFlightRefreshes.removeValue(forKey: account.id)?.task.cancel()
+  }
 
   private func loadBundle(for account: Account) throws -> OAuthTokenBundle? {
     try keychainStore.loadTokenBundle(
