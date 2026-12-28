@@ -1,12 +1,18 @@
 import Foundation
 import MailCore
 
+/// The client ID an account's login was made with.
+public struct LoginClientID: Sendable, Equatable {
+  public let id: String
+  /// The provider refused this ID during a refresh. Only a new sign-in clears this.
+  public let isRefused: Bool
+}
+
 public actor TokenManager {
   public nonisolated let authStateUpdates: AsyncStream<(UUID, AuthState)>
 
   private let authStateContinuation: AsyncStream<(UUID, AuthState)>.Continuation
   private let keychainStore: KeychainStore
-  private let configuration: OAuthClientConfiguration
   private let urlSession: URLSession
   private let now: @Sendable () -> Date
   private let refreshLeeway: TimeInterval
@@ -17,7 +23,6 @@ public actor TokenManager {
 
   public init(
     keychainStore: KeychainStore,
-    configuration: OAuthClientConfiguration,
     urlSession: URLSession = URLSession(
       configuration: .ephemeral,
       delegate: RedirectBlockingSessionDelegate(),
@@ -27,7 +32,6 @@ public actor TokenManager {
     now: @escaping @Sendable () -> Date = { Date() }
   ) {
     self.keychainStore = keychainStore
-    self.configuration = configuration
     self.urlSession = urlSession
     self.refreshLeeway = refreshLeeway
     self.now = now
@@ -52,22 +56,35 @@ public actor TokenManager {
     authStateContinuation.yield((account.id, .active))
   }
 
+  /// The stored client ID, also after the login has ended, or `nil` if there is none.
+  public func loginClientID(for account: Account) throws -> LoginClientID? {
+    let bundle: OAuthTokenBundle?
+    do {
+      bundle = try loadBundle(for: account)
+    } catch is DecodingError {
+      // An unreadable record must not block the sign-in that replaces it.
+      return nil
+    }
+    guard let bundle, let id = bundle.clientID, !id.isEmpty else { return nil }
+    return LoginClientID(id: id, isRefused: bundle.isClientIDRefused == true)
+  }
+
+  /// The client ID for signing in to an existing account again: always the one its login was made
+  /// with. `chosen` counts only if none is stored.
+  public func clientIDForSigningInAgain(
+    to account: Account,
+    chosen: String
+  ) throws -> String {
+    try loginClientID(for: account)?.id ?? chosen
+  }
+
   public func validAccessToken(for account: Account) async throws -> String {
     if let existing = inFlightRefreshes[account.id] {
       let bundle = try await existing.task.value
       return bundle.accessToken
     }
 
-    guard
-      let bundle = try keychainStore.loadTokenBundle(
-        provider: account.provider,
-        providerSubject: account.providerSubject
-      )
-    else {
-      authStateContinuation.yield((account.id, .needsReauth))
-      throw MailError.invalidGrant
-    }
-
+    let (bundle, _) = try loadUsableLogin(for: account)
     if bundle.expiresAt > now().addingTimeInterval(refreshLeeway) {
       return bundle.accessToken
     }
@@ -102,10 +119,7 @@ public actor TokenManager {
       existing.task.cancel()
     }
 
-    let existingBundle = try keychainStore.loadTokenBundle(
-      provider: account.provider,
-      providerSubject: account.providerSubject
-    )
+    let existingBundle = try loadBundle(for: account)
 
     if account.provider == .gmail, let bundle = existingBundle {
       let tokenToRevoke = bundle.refreshToken.isEmpty ? bundle.accessToken : bundle.refreshToken
@@ -129,6 +143,41 @@ public actor TokenManager {
 
   // MARK: - Private
 
+  private func loadBundle(for account: Account) throws -> OAuthTokenBundle? {
+    try keychainStore.loadTokenBundle(
+      provider: account.provider,
+      providerSubject: account.providerSubject
+    )
+  }
+
+  /// Asks for a new sign-in if the stored record can't be refreshed. A failed read, as on a locked
+  /// iPhone, says nothing about the login and is only passed on.
+  private func loadUsableLogin(
+    for account: Account
+  ) throws -> (bundle: OAuthTokenBundle, clientID: String) {
+    guard let bundle = try loadBundle(for: account), let clientID = bundle.usableClientID else {
+      throw endLogin(of: account)
+    }
+    return (bundle, clientID)
+  }
+
+  /// Always `.invalidGrant`: only that error pauses the outbox and brings queued work back after
+  /// the next sign-in. `remains` replaces the stored record.
+  private func endLogin(
+    of account: Account,
+    remains: OAuthTokenBundle? = nil
+  ) -> MailError {
+    if let remains {
+      do {
+        try keychainStore.saveTokenBundle(remains, provider: account.provider)
+      } catch {
+        logger.error("Could not update an ended login: \(error)")
+      }
+    }
+    authStateContinuation.yield((account.id, .needsReauth))
+    return .invalidGrant
+  }
+
   private func performRefresh(
     for account: Account,
     expectedGeneration: UInt64
@@ -138,25 +187,14 @@ public actor TokenManager {
       throw CancellationError()
     }
 
-    guard
-      let currentBundle = try keychainStore.loadTokenBundle(
-        provider: account.provider,
-        providerSubject: account.providerSubject
-      )
-    else {
-      authStateContinuation.yield((account.id, .needsReauth))
-      throw MailError.invalidGrant
-    }
+    let (currentBundle, clientID) = try loadUsableLogin(for: account)
 
     let endpoint: URL
-    let clientID: String
     switch account.provider {
     case .gmail:
       endpoint = URL(string: "https://oauth2.googleapis.com/token")!
-      clientID = configuration.googleIOSClientID
     case .graph:
       endpoint = URL(string: "https://login.microsoftonline.com/consumers/oauth2/v2.0/token")!
-      clientID = configuration.microsoftIOSClientID
     }
 
     var request = URLRequest(url: endpoint)
@@ -181,18 +219,22 @@ public actor TokenManager {
     if httpResponse.statusCode != 200 {
       let mappedError = PKCEAuthSession.mapOAuthTokenError(
         statusCode: httpResponse.statusCode,
-        data: data
+        data: data,
+        provider: account.provider
       )
-      if case MailError.invalidGrant = mappedError {
+      switch mappedError {
+      case MailError.invalidGrant:
         logger.notice(
-          "Terminal invalid_grant during token refresh for account \(account.id.uuidString); purging dead token"
+          "Terminal invalid_grant during token refresh for account \(account.id.uuidString); erasing dead tokens"
         )
-        try? keychainStore.deleteTokenBundle(
-          provider: account.provider,
-          providerSubject: account.providerSubject
+        throw endLogin(of: account, remains: currentBundle.withoutTokens())
+      case MailError.signInIDRefused:
+        logger.notice(
+          "Client ID refused during token refresh for account \(account.id.uuidString); keeping tokens"
         )
-        authStateContinuation.yield((account.id, .needsReauth))
-        throw MailError.invalidGrant
+        throw endLogin(of: account, remains: currentBundle.withRefusedClientID())
+      default:
+        break
       }
       if httpResponse.statusCode == 429 {
         let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After")
@@ -216,7 +258,8 @@ public actor TokenManager {
       refreshToken: newRefreshToken,
       expiresAt: now().addingTimeInterval(expiresIn),
       providerSubject: currentBundle.providerSubject,
-      scope: tokenResponse.scope ?? currentBundle.scope
+      scope: tokenResponse.scope ?? currentBundle.scope,
+      clientID: clientID
     )
 
     // Atomically persist rotated refresh token before discarding the previous token.

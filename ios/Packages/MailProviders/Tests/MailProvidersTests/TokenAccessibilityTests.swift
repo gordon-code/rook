@@ -11,15 +11,6 @@ final class TokenAccessibilityTests: XCTestCase {
   private static let whenUnlocked = kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String
   private static let afterFirstUnlock = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
 
-  private let testConfig = OAuthClientConfiguration(
-    googleIOSClientID: "google-ios-client-id",
-    googleIOSRedirectScheme: "com.googleusercontent.apps.google-ios-client-id",
-    googleWorkerClientID: "google-worker-client-id",
-    microsoftIOSClientID: "00000000-0000-0000-0000-000000000001",
-    microsoftWorkerClientID: "00000000-0000-0000-0000-000000000002",
-    workerHost: "relay.example.com"
-  )
-
   /// Fails the protection change for chosen items, and counts every write and delete.
   private final class FlakyBacking: KeychainBacking, Sendable {
     let inner = InMemoryKeychainBacking()
@@ -118,7 +109,8 @@ final class TokenAccessibilityTests: XCTestCase {
         refreshToken: "old-rt",
         expiresAt: expiresAt,
         providerSubject: subject,
-        scope: "openid"
+        scope: "openid",
+        clientID: account.provider == .gmail ? TestSignInID.google : TestSignInID.microsoft
       )
     )
     try backing.write(
@@ -237,7 +229,6 @@ final class TokenAccessibilityTests: XCTestCase {
     let bytes = try storeOldToken(for: account, in: backing)
     let manager = TokenManager(
       keychainStore: store,
-      configuration: testConfig,
       urlSession: makeMockURLSession()
     )
 
@@ -289,7 +280,6 @@ final class TokenAccessibilityTests: XCTestCase {
     }
     let manager = TokenManager(
       keychainStore: store,
-      configuration: testConfig,
       urlSession: makeMockURLSession()
     )
 

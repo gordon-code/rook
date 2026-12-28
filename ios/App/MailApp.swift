@@ -30,6 +30,8 @@ final class AppRuntime: ObservableObject {
   private(set) var syncEngine: SyncEngine?
   private(set) var relayClient: RelayClient?
   private var relayBaseURL: URL?
+  /// Only for new sign-ins. Each existing login refreshes with the ID stored in it.
+  private var builtInClientIDs: [MailProviderKind: String] = [:]
 
   @Published private(set) var isProtectedDataReady = false
   @Published private(set) var startupError: String?
@@ -173,10 +175,7 @@ final class AppRuntime: ObservableObject {
 
     let oauthConfig = try? OAuthConfig.fromMainBundle()
     let clientConfig = OAuthClientConfiguration(
-      googleIOSClientID: oauthConfig?.googleIOSClientID ?? "",
-      googleIOSRedirectScheme: oauthConfig?.googleIOSRedirectScheme ?? "",
       googleWorkerClientID: oauthConfig?.googleWorkerClientID ?? "",
-      microsoftIOSClientID: oauthConfig?.microsoftIOSClientID ?? "",
       microsoftWorkerClientID: oauthConfig?.microsoftWorkerClientID ?? "",
       workerHost: oauthConfig?.workerHost ?? "dev-relay.example.com",
       oauthCallbackScheme: oauthConfig?.oauthCallbackScheme ?? OAuthConfig.oauthCallbackScheme
@@ -203,7 +202,6 @@ final class AppRuntime: ObservableObject {
 
     let tokenManager = TokenManager(
       keychainStore: keychainStore,
-      configuration: clientConfig,
       urlSession: session
     )
     let pkceAuthSession = PKCEAuthSession(configuration: clientConfig)
@@ -253,6 +251,10 @@ final class AppRuntime: ObservableObject {
     self.syncEngine = syncEngine
     self.relayClient = relayClient
     self.relayBaseURL = relayURL
+    self.builtInClientIDs = [
+      .gmail: oauthConfig?.googleIOSClientID ?? "",
+      .graph: oauthConfig?.microsoftIOSClientID ?? "",
+    ]
   }
 
   private func makeDatabaseAccess() -> BackgroundDatabaseAccess {
@@ -373,6 +375,7 @@ final class AppRuntime: ObservableObject {
   func makeInboxActions(database: MailDatabase) -> InboxActions {
     let pkceAuthSession = self.pkceAuthSession
     let tokenManager = self.tokenManager
+    let builtInClientIDs = self.builtInClientIDs
     let outboxProcessor = self.outboxProcessor
     let syncEngine = self.syncEngine
     let relayClient = self.relayClient
@@ -396,6 +399,7 @@ final class AppRuntime: ObservableObject {
       onAddAccount: { providerKind in
         try await Self.performAddAccount(
           providerKind: providerKind,
+          clientID: builtInClientIDs[providerKind, default: ""],
           database: database,
           pkceAuthSession: pkceAuthSession,
           tokenManager: tokenManager,
@@ -407,6 +411,10 @@ final class AppRuntime: ObservableObject {
         guard let pkceAuthSession, let tokenManager, let syncEngine else { return }
         let result = try await pkceAuthSession.signIn(
           provider: account.provider,
+          clientID: try await tokenManager.clientIDForSigningInAgain(
+            to: account,
+            chosen: builtInClientIDs[account.provider, default: ""]
+          ),
           intent: .reauth(loginHint: account.email)
         )
         guard result.claims.subject == account.providerSubject else {
@@ -518,6 +526,7 @@ final class AppRuntime: ObservableObject {
   func makeSettingsActions(database: MailDatabase) -> SettingsActions {
     let pkceAuthSession = self.pkceAuthSession
     let tokenManager = self.tokenManager
+    let builtInClientIDs = self.builtInClientIDs
     let outboxProcessor = self.outboxProcessor
     let syncEngine = self.syncEngine
     let relayClient = self.relayClient
@@ -536,6 +545,7 @@ final class AppRuntime: ObservableObject {
       onAddAccount: { providerKind in
         try await Self.performAddAccount(
           providerKind: providerKind,
+          clientID: builtInClientIDs[providerKind, default: ""],
           database: database,
           pkceAuthSession: pkceAuthSession,
           tokenManager: tokenManager,
@@ -680,6 +690,7 @@ final class AppRuntime: ObservableObject {
 
   private static func performAddAccount(
     providerKind: MailProviderKind,
+    clientID: String,
     database: MailDatabase,
     pkceAuthSession: PKCEAuthSession?,
     tokenManager: TokenManager?,
@@ -689,6 +700,7 @@ final class AppRuntime: ObservableObject {
     guard let pkceAuthSession, let tokenManager, let syncEngine else { return }
     let result = try await pkceAuthSession.signIn(
       provider: providerKind,
+      clientID: clientID,
       intent: .addAccount
     )
     let existingAccounts = try await database.fetchAccounts()

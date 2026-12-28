@@ -118,14 +118,16 @@
         refreshToken: "uitest-refresh-token",
         expiresAt: Date().addingTimeInterval(3600),
         providerSubject: gmailAccount.providerSubject,
-        scope: "openid email"
+        scope: "openid email",
+        clientID: ["123456", "uitest.apps.googleusercontent.com"].joined(separator: "-")
       )
       let graphBundle = OAuthTokenBundle(
         accessToken: "uitest-access-token",
         refreshToken: "uitest-refresh-token",
         expiresAt: Date().addingTimeInterval(3600),
         providerSubject: graphAccount.providerSubject,
-        scope: "openid email"
+        scope: "openid email",
+        clientID: UUID().uuidString.lowercased()
       )
       try await tokenManager.storeTokens(gmailBundle, for: gmailAccount)
       try await tokenManager.storeTokens(graphBundle, for: graphAccount)
