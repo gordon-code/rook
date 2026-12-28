@@ -41,6 +41,19 @@ npm --prefix worker test
 node --test scripts/smoke-relay.test.mjs
 ```
 
+### SideStore Source
+
+`scripts/build-source.mjs` builds the file that SideStore reads to install and update Rook. It combines the store text in `release/source/listing.json` with every published GitHub release tagged `vX.Y.Z`; drafts and pre-releases are left out. If anything about a release does not add up, it writes nothing.
+
+```bash
+node --test scripts/build-source.test.mjs
+
+# Build the site from the current releases into a new folder
+node scripts/build-source.mjs --out .build/source
+```
+
+The source's address is `https://rook.gordoncode.dev/source.json`. SideStore recognizes a source only by its address, so it must never change.
+
 ### Pre-commit Hooks
 
 Install [prek](https://github.com/j178/prek), [uv](https://docs.astral.sh/uv/) and betterleaks (`brew install betterleaks`), then run `prek install`. `prek.toml` runs `swift format` first, then these read-only checks:
@@ -53,13 +66,14 @@ Install [prek](https://github.com/j178/prek), [uv](https://docs.astral.sh/uv/) a
 
 ## CI Workflows
 
-Every workflow runs on pushes to `main`, on pull requests to `main`, and on demand; Security CI also covers pull requests to other branches. A pull request can merge into `main` only when it is up to date and three gate jobs pass: `security`, `ios`, and `worker`. Each gate reports a result even when its checks are skipped. After retargeting a pull request to `main`, push to it or close and reopen it so the gates run.
+The three CI workflows run on pushes to `main`, on pull requests to `main`, and on demand; Security CI also covers pull requests to other branches. A pull request can merge into `main` only when it is up to date and three gate jobs pass: `security`, `ios`, and `worker`. Each gate reports a result even when its checks are skipped. After retargeting a pull request to `main`, push to it or close and reopen it so the gates run.
 
 GitHub cancels a macOS job that gets no runner within about 15 minutes, which fails the `ios` gate. If a macOS job was cancelled before any step ran, use **Re-run failed jobs**.
 
 - **`.github/workflows/security-ci.yml`** (gate `security`): Runs on every PR; repeats the secret, placeholder and WebKit store checks from `prek.toml` over all tracked files and the PR's commits.
 - **`.github/workflows/worker-ci.yml`** (gate `worker`): A `changes` job skips the checks on a pull request that touches nothing under `worker/`, `scripts/smoke-relay*.mjs`, or this workflow; otherwise `worker-checks` runs `npm ci`, `typecheck`, `lint`, `test`, and the tests of `scripts/smoke-relay.mjs` on `ubuntu-latest`.
 - **`.github/workflows/ios-ci.yml`** (gate `ios`): A `changes` job skips the iOS jobs on a pull request that touches nothing under `ios/`, `scripts/test-ios.sh`, `.swift-format`, or this workflow. Otherwise `swift-format` lints in a Swift container on Linux while `ios-unit-tests` and `ios-ui-tests` run in parallel on `macos-26`, each through `./scripts/test-ios.sh`.
+- **`.github/workflows/source.yml`** (no gate): Tests `scripts/build-source.mjs` and builds the SideStore source. On `main` it then publishes the result to GitHub Pages. It runs when the store text, the script or the workflow changes, and on demand. After a release was withdrawn or deleted and none is left, it refuses to publish an empty app list unless you start it with `allow_empty`: phones with Rook would lose their update source. A failed run leaves the published site as it was.
 
 ## Documentation
 

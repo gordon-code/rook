@@ -1,0 +1,221 @@
+// Builds the SideStore source from Rook's published GitHub releases.
+//
+//   node scripts/build-source.mjs --out <new folder> [--allow-empty]
+//
+// Copies release/source/ into the folder and writes source.json: the listing plus one entry per
+// published release. Reads GITHUB_TOKEN if it is set. Any doubt about a release is an error, and then
+// nothing is written.
+import { createHash } from "node:crypto";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+export const REPOSITORY = "gordon-code/rook";
+
+// SideStore recognises a source only by the address it was added with, so this can never change.
+export const SOURCE_URL = "https://rook.gordoncode.dev/source.json";
+
+const BUNDLE_ID = "com.rookmail.Rook";
+const SOURCE_FOLDER = fileURLToPath(new URL("../release/source", import.meta.url));
+const LISTING_NAME = "listing.json";
+const MANIFEST_NAME = "rook-release.json";
+const VERSION_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+// SideStore rejects a source with a marketplaceID, prefers releaseChannels over versions, and reads
+// the other fields only from sources without a version list.
+const FORBIDDEN_APP_FIELDS = [
+  "marketplaceID",
+  "releaseChannels",
+  "versions",
+  "version",
+  "versionDate",
+  "versionDescription",
+  "downloadURL",
+  "size",
+];
+
+function checkListing(listing) {
+  const expect = (field, actual, expected) => {
+    if (actual !== expected) {
+      throw new Error(`${LISTING_NAME}: ${field} must be ${expected}, not ${actual}`);
+    }
+  };
+  expect("sourceURL", listing.sourceURL, SOURCE_URL);
+  // Without version 2, SideStore skips its permission check.
+  expect("version", listing.version, 2);
+  if (listing.apps?.length !== 1) throw new Error(`${LISTING_NAME}: must list exactly one app`);
+  const [app] = listing.apps;
+  expect("bundleIdentifier", app.bundleIdentifier, BUNDLE_ID);
+  expect("iconURL", app.iconURL, new URL("icon.png", SOURCE_URL).href);
+  for (const field of FORBIDDEN_APP_FIELDS) {
+    if (field in app) throw new Error(`${LISTING_NAME}: the app must not have ${field}`);
+  }
+}
+
+function findAsset(release, name) {
+  const asset = release.assets.find((candidate) => candidate.name === name);
+  if (!asset) throw new Error(`has no ${name}`);
+  if (asset.state !== "uploaded") throw new Error(`${name} is not fully uploaded`);
+  if (!Number.isSafeInteger(asset.size) || asset.size <= 0) throw new Error(`${name} has no size`);
+  const sha256 = asset.digest?.match(/^sha256:([0-9a-f]{64})$/)?.[1];
+  if (!sha256) throw new Error(`GitHub reports no SHA-256 for ${name}`);
+  return { ...asset, sha256 };
+}
+
+async function readManifest(release, readAsset) {
+  const asset = findAsset(release, MANIFEST_NAME);
+  const content = await readAsset(asset.id);
+  if (createHash("sha256").update(content).digest("hex") !== asset.sha256) {
+    throw new Error(`${MANIFEST_NAME} does not match its checksum on GitHub`);
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(content);
+  } catch {
+    // Reported below together with other values that are not an object.
+  }
+  if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) {
+    throw new Error(`${MANIFEST_NAME} is not a JSON object`);
+  }
+  return manifest;
+}
+
+async function versionEntry(release, readAsset) {
+  const tag = release.tag_name;
+  const version = tag.slice(1);
+  if (release.assets.filter(({ name }) => /\.ipa$/i.test(name)).length !== 1) {
+    throw new Error("must have exactly one .ipa file");
+  }
+  const ipa = findAsset(release, `Rook-${version}.ipa`);
+  const downloadURL = `https://github.com/${REPOSITORY}/releases/download/${tag}/${ipa.name}`;
+  if (ipa.browser_download_url !== downloadURL) {
+    throw new Error(`${ipa.name} has an unexpected download address`);
+  }
+
+  const manifest = await readManifest(release, readAsset);
+  // The build script gives an IPA the same version and build number.
+  const expected = { version, buildVersion: version, size: ipa.size, sha256: ipa.sha256 };
+  for (const [field, value] of Object.entries(expected)) {
+    if (manifest[field] !== value) {
+      throw new Error(`${MANIFEST_NAME} says ${field} ${manifest[field]}, expected ${value}`);
+    }
+  }
+  if (!/^\d+\.\d+(\.\d+)?$/.test(manifest.minOSVersion)) {
+    throw new Error(`${MANIFEST_NAME} has no usable minOSVersion`);
+  }
+  // SideStore refuses the whole source if one date has fractions of a second.
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(release.published_at)) {
+    throw new Error(`has an unexpected published_at: ${release.published_at}`);
+  }
+
+  return {
+    version,
+    buildVersion: manifest.buildVersion,
+    date: release.published_at,
+    localizedDescription: (release.body ?? "").replaceAll("\r\n", "\n").trim(),
+    downloadURL,
+    size: ipa.size,
+    sha256: ipa.sha256,
+    minOSVersion: manifest.minOSVersion,
+  };
+}
+
+function compareVersions(a, b) {
+  const [left, right] = [a, b].map((tag) => tag.match(VERSION_TAG).slice(1).map(Number));
+  return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
+}
+
+export async function buildSource({ listing, releases, tags, readAsset, allowEmpty = false }) {
+  checkListing(listing);
+
+  // SideStore offers the first entry the phone supports, so the highest version goes first.
+  const published = releases
+    .filter(({ draft, prerelease, tag_name }) => !draft && !prerelease && VERSION_TAG.test(tag_name))
+    .sort((a, b) => compareVersions(b.tag_name, a.tag_name));
+
+  if (published.length === 0) {
+    // A version tag outlives its release, so it shows that a release was withdrawn or deleted.
+    const versionTags = tags.filter((tag) => VERSION_TAG.test(tag));
+    if (versionTags.length > 0 && !allowEmpty) {
+      throw new Error(
+        `No published release is left for ${versionTags.join(", ")}. An empty app list makes ` +
+          "SideStore forget where Rook came from, so phones would never see an update again. " +
+          "If a release is still being published, run this again afterwards. " +
+          "To publish an empty list on purpose, use --allow-empty.",
+      );
+    }
+    // SideStore accepts an empty app list, but not an app without versions.
+    return { ...listing, apps: [] };
+  }
+
+  const versions = [];
+  for (const [index, release] of published.entries()) {
+    const tag = release.tag_name;
+    if (tag === published[index - 1]?.tag_name) throw new Error(`Release ${tag} is listed twice`);
+    try {
+      versions.push(await versionEntry(release, readAsset));
+    } catch (error) {
+      throw new Error(`Release ${tag}: ${error.message}`, { cause: error });
+    }
+  }
+  return { ...listing, apps: [{ ...listing.apps[0], versions }] };
+}
+
+async function callGitHub(path, accept = "application/vnd.github+json") {
+  const headers = { Accept: accept, "X-GitHub-Api-Version": "2022-11-28" };
+  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  const base = process.env.GITHUB_API_URL ?? "https://api.github.com";
+  const response = await fetch(`${base}/repos/${REPOSITORY}/${path}`, {
+    headers,
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) throw new Error(`GitHub answered ${response.status} for ${path}`);
+  return response;
+}
+
+async function listAll(path) {
+  const items = [];
+  for (let page = 1; ; page++) {
+    const response = await callGitHub(`${path}?per_page=100&page=${page}`);
+    items.push(...(await response.json()));
+    if (!response.headers.get("Link")?.includes('rel="next"')) return items;
+  }
+}
+
+async function readAsset(id) {
+  const response = await callGitHub(`releases/assets/${id}`, "application/octet-stream");
+  return Buffer.from(await response.arrayBuffer());
+}
+
+async function main() {
+  const { values } = parseArgs({
+    options: { out: { type: "string" }, "allow-empty": { type: "boolean", default: false } },
+  });
+  if (!values.out) throw new Error("Usage: build-source.mjs --out <new folder> [--allow-empty]");
+
+  const source = await buildSource({
+    listing: JSON.parse(readFileSync(join(SOURCE_FOLDER, LISTING_NAME), "utf8")),
+    releases: await listAll("releases"),
+    tags: (await listAll("tags")).map(({ name }) => name),
+    readAsset,
+    allowEmpty: values["allow-empty"],
+  });
+
+  cpSync(SOURCE_FOLDER, values.out, {
+    recursive: true,
+    force: false,
+    errorOnExist: true,
+    filter: (path) => basename(path) !== LISTING_NAME,
+  });
+  writeFileSync(join(values.out, "source.json"), `${JSON.stringify(source, null, 2)}\n`);
+  const versions = source.apps[0]?.versions.map(({ version }) => version) ?? [];
+  console.log(`Versions in source.json: ${versions.join(", ") || "none, the app list is empty"}`);
+}
+
+if (import.meta.main) {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

@@ -1,0 +1,27 @@
+{
+  "version": 2,
+  "name": "Rook",
+  "identifier": "com.rookmail.source",
+  "sourceURL": "https://rook.gordoncode.dev/source.json",
+  "subtitle": "A mail app for Gmail and Outlook.com",
+  "description": "Releases of Rook, a mail app for iPhone.",
+  "iconURL": "https://rook.gordoncode.dev/icon.png",
+  "website": "https://github.com/gordon-code/rook",
+  "tintColor": "#0B7A76",
+  "apps": [
+    {
+      "name": "Rook",
+      "bundleIdentifier": "com.rookmail.Rook",
+      "developerName": "Gordon Code LLC",
+      "subtitle": "Gmail and Outlook.com mail",
+      "localizedDescription": "Rook reads and sends mail with Gmail, Google Workspace and personal Outlook.com accounts. It talks directly to Google and Microsoft. It has no ads and no tracking.\n\nBefore you install:\n• Google accounts need a sign-in ID of your own. You create it for free in your Google account and enter it in Rook. The built-in Google IDs work only for the person who publishes this app.\n• Push badges are optional. They need a relay of your own, which runs on a Cloudflare account, and the free app Bark.\n\nThe install guide shows every step: https://github.com/gordon-code/rook/blob/main/docs/bark-install-guide.md\n\nRook is not made or endorsed by Google, Microsoft, Apple or Bark.",
+      "iconURL": "https://rook.gordoncode.dev/icon.png",
+      "tintColor": "#0B7A76",
+      "category": "utilities",
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ]
+}
