@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       allow_empty:
-        description: "Publish an empty app list although releases existed. Phones with Rook then lose their update source."
+        description: "Publish an empty app list although version tags exist. Phones with Rook then lose their update source."
         type: boolean
         default: false
 

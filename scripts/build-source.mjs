@@ -22,11 +22,13 @@ const LISTING_NAME = "listing.json";
 const MANIFEST_NAME = "rook-release.json";
 const VERSION_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
-// SideStore rejects a source with a marketplaceID, prefers releaseChannels over versions, and reads
-// the other fields only from sources without a version list.
-const FORBIDDEN_APP_FIELDS = [
+// SideStore rejects a source with a marketplaceID, and prefers releaseChannels over versions and an
+// app's own platformURLs or downloadURL over the newest version's. The rest are fields of the old
+// format without a version list.
+export const FORBIDDEN_APP_FIELDS = [
   "marketplaceID",
   "releaseChannels",
+  "platformURLs",
   "versions",
   "version",
   "versionDate",
@@ -57,7 +59,7 @@ function findAsset(release, name) {
   const asset = release.assets.find((candidate) => candidate.name === name);
   if (!asset) throw new Error(`has no ${name}`);
   if (asset.state !== "uploaded") throw new Error(`${name} is not fully uploaded`);
-  if (!Number.isSafeInteger(asset.size) || asset.size <= 0) throw new Error(`${name} has no size`);
+  if (!(asset.size > 0)) throw new Error(`${name} has no size`);
   const sha256 = asset.digest?.match(/^sha256:([0-9a-f]{64})$/)?.[1];
   if (!sha256) throw new Error(`GitHub reports no SHA-256 for ${name}`);
   return { ...asset, sha256 };
@@ -101,23 +103,25 @@ async function versionEntry(release, readAsset) {
       throw new Error(`${MANIFEST_NAME} says ${field} ${manifest[field]}, expected ${value}`);
     }
   }
-  if (!/^\d+\.\d+(\.\d+)?$/.test(manifest.minOSVersion)) {
+  // SideStore refuses the whole source if this is not a string.
+  const { minOSVersion } = manifest;
+  if (typeof minOSVersion !== "string" || !/^\d+\.\d+(\.\d+)?$/.test(minOSVersion)) {
     throw new Error(`${MANIFEST_NAME} has no usable minOSVersion`);
   }
-  // SideStore refuses the whole source if one date has fractions of a second.
+  // SideStore drops the time of a date with fractions of a second.
   if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(release.published_at)) {
     throw new Error(`has an unexpected published_at: ${release.published_at}`);
   }
 
   return {
     version,
-    buildVersion: manifest.buildVersion,
+    buildVersion: version,
     date: release.published_at,
     localizedDescription: (release.body ?? "").replaceAll("\r\n", "\n").trim(),
     downloadURL,
     size: ipa.size,
     sha256: ipa.sha256,
-    minOSVersion: manifest.minOSVersion,
+    minOSVersion,
   };
 }
 
@@ -169,6 +173,8 @@ async function callGitHub(path, accept = "application/vnd.github+json") {
   const response = await fetch(`${base}/repos/${REPOSITORY}/${path}`, {
     headers,
     signal: AbortSignal.timeout(30_000),
+  }).catch((error) => {
+    throw new Error(`No answer from GitHub for ${path}: ${error.cause?.message ?? error.message}`);
   });
   if (!response.ok) throw new Error(`GitHub answered ${response.status} for ${path}`);
   return response;
@@ -194,9 +200,10 @@ async function main() {
   });
   if (!values.out) throw new Error("Usage: build-source.mjs --out <new folder> [--allow-empty]");
 
+  const releases = await listAll("releases");
   const source = await buildSource({
     listing: JSON.parse(readFileSync(join(SOURCE_FOLDER, LISTING_NAME), "utf8")),
-    releases: await listAll("releases"),
+    releases,
     tags: (await listAll("tags")).map(({ name }) => name),
     readAsset,
     allowEmpty: values["allow-empty"],
@@ -211,6 +218,8 @@ async function main() {
   writeFileSync(join(values.out, "source.json"), `${JSON.stringify(source, null, 2)}\n`);
   const versions = source.apps[0]?.versions.map(({ version }) => version) ?? [];
   console.log(`Versions in source.json: ${versions.join(", ") || "none, the app list is empty"}`);
+  const leftOut = releases.map(({ tag_name }) => tag_name).filter((tag) => !versions.includes(tag.slice(1)));
+  if (leftOut.length > 0) console.log(`Left out: ${leftOut.join(", ")}`);
 }
 
 if (import.meta.main) {

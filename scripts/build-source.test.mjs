@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { buildSource, REPOSITORY, SOURCE_URL } from "./build-source.mjs";
+import { buildSource, FORBIDDEN_APP_FIELDS, REPOSITORY, SOURCE_URL } from "./build-source.mjs";
 
 const SCRIPT = fileURLToPath(new URL("build-source.mjs", import.meta.url));
 const LISTING = new URL("../release/source/listing.json", import.meta.url);
@@ -97,8 +97,18 @@ test("a release becomes a version entry with every field SideStore checks", asyn
   ]);
 });
 
+test("a release without notes and with another minimum iOS version is accepted", async () => {
+  const entry = release("0.1.0", { body: null, details: { minOSVersion: "17.4.1" } });
+  const [version] = (await build([entry])).apps[0].versions;
+  assert.equal(version.localizedDescription, "");
+  assert.equal(version.minOSVersion, "17.4.1");
+});
+
 test("the store entry has the fields SideStore requires", async () => {
-  const [app] = (await build([release("0.1.0")])).apps;
+  const source = await build([release("0.1.0")]);
+  const [app] = source.apps;
+  assert.equal(source.name, "Rook");
+  assert.match(source.tintColor, /^#[0-9A-F]{6}$/);
   for (const key of ["name", "bundleIdentifier", "developerName", "localizedDescription", "iconURL"]) {
     assert.equal(typeof app[key], "string", key);
     assert.notEqual(app[key].trim(), "", key);
@@ -189,15 +199,18 @@ for (const [name, [damage, message]] of Object.entries(broken)) {
   });
 }
 
-const wrongDetails = {
-  version: "0.1.0",
-  buildVersion: 7,
-  minOSVersion: "18",
-  size: 1,
-  sha256: "0".repeat(64),
-};
-for (const [field, value] of Object.entries(wrongDetails)) {
-  test(`a wrong ${field} in rook-release.json stops the build`, async () => {
+const wrongDetails = [
+  ["version", "0.1.0"],
+  ["buildVersion", 7],
+  ["minOSVersion", "18"],
+  ["minOSVersion", "18.0.1.2"],
+  ["minOSVersion", 18.5],
+  ["minOSVersion", ["18.0"]],
+  ["size", 1],
+  ["sha256", "0".repeat(64)],
+];
+for (const [field, value] of wrongDetails) {
+  test(`${field} ${JSON.stringify(value)} in rook-release.json stops the build`, async () => {
     const entry = release("0.2.0", { details: { [field]: value } });
     await assert.rejects(build([entry]), new RegExp(`v0\\.2\\.0.*${field}`));
   });
@@ -226,10 +239,6 @@ const wrongListings = {
   "another bundle ID": [(listing) => (listing.apps[0].bundleIdentifier = "com.example.app"), /bundleIdentifier/],
   "a second app": [(listing) => listing.apps.push(listing.apps[0]), /one app/],
   "an icon elsewhere": [(listing) => (listing.apps[0].iconURL = "https://example.com/icon.png"), /iconURL/],
-  "a marketplace ID": [(listing) => (listing.apps[0].marketplaceID = "1"), /marketplaceID/],
-  "release channels": [(listing) => (listing.apps[0].releaseChannels = []), /releaseChannels/],
-  "versions typed by hand": [(listing) => (listing.apps[0].versions = []), /versions/],
-  "an old version field": [(listing) => (listing.apps[0].downloadURL = "https://example.com"), /downloadURL/],
 };
 for (const [name, [change, message]] of Object.entries(wrongListings)) {
   test(`a listing with ${name} is refused, even without releases`, async () => {
@@ -239,8 +248,16 @@ for (const [name, [change, message]] of Object.entries(wrongListings)) {
   });
 }
 
+for (const field of FORBIDDEN_APP_FIELDS) {
+  test(`a listing with the app field ${field} is refused`, async () => {
+    const listing = readListing();
+    listing.apps[0][field] = [];
+    await assert.rejects(build([], { listing }), new RegExp(`must not have ${field}$`));
+  });
+}
+
 /** Serves releases like GitHub, two per page, and runs the script against it. */
-async function runScript(t, { releases = [], tags = [], failOn, existingOut = false, args = [] } = {}) {
+async function runScript(t, { releases = [], tags = [], failOn, existingOut = false, apiURL, args = [] } = {}) {
   const requests = [];
   const server = createServer((request, response) => {
     const url = new URL(request.url, "http://localhost");
@@ -278,7 +295,10 @@ async function runScript(t, { releases = [], tags = [], failOn, existingOut = fa
   const out = join(folder, "site");
   if (existingOut) mkdirSync(out);
   const child = spawn(process.execPath, [SCRIPT, "--out", out, ...args], {
-    env: { GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_TOKEN: "test-token" },
+    env: {
+      GITHUB_API_URL: apiURL ?? `http://127.0.0.1:${server.address().port}`,
+      GITHUB_TOKEN: "test-token",
+    },
   });
   let output = "";
   child.stdout.on("data", (chunk) => (output += chunk));
@@ -289,8 +309,10 @@ async function runScript(t, { releases = [], tags = [], failOn, existingOut = fa
 
 test("the script reads every page and writes the site", async (t) => {
   const releases = ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0"].map((version) => release(version));
+  releases.push(release("0.6.0", { prerelease: true }), release("0.6.1", { tag_name: "0.6.1" }));
   const result = await runScript(t, { releases });
   assert.equal(result.code, 0, result.output);
+  assert.match(result.output, /Left out: v0\.6\.0, 0\.6\.1$/m);
   assert.deepEqual(readdirSync(result.out).sort(), ["icon.png", "source.json"]);
   const source = JSON.parse(readFileSync(join(result.out, "source.json"), "utf8"));
   assert.deepEqual(versionsOf(source), ["0.5.0", "0.4.0", "0.3.0", "0.2.0", "0.1.0"]);
@@ -329,6 +351,14 @@ for (const failOn of ["/releases", "/releases/assets/", "/tags"]) {
     assert.equal(existsSync(result.out), false);
   });
 }
+
+test("an unreachable API is reported with its path and cause", async (t) => {
+  const result = await runScript(t, { apiURL: "http://127.0.0.1:1" });
+  assert.equal(result.code, 1, result.output);
+  assert.match(result.output, /releases\?per_page=100&page=1: .+/);
+  assert.doesNotMatch(result.output, /: fetch failed$/m);
+  assert.equal(existsSync(result.out), false);
+});
 
 test("the workflow never uses a trigger that counts as main for outside code", () => {
   const code = readFileSync(WORKFLOW, "utf8").replace(/#.*$/gm, "");
