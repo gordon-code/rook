@@ -147,7 +147,7 @@ export async function buildSource({ listing, releases, tags, readAsset, allowEmp
       throw new Error(
         `No published release is left for ${versionTags.join(", ")}. An empty app list makes ` +
           "SideStore forget where Rook came from, so phones would never see an update again. " +
-          "If a release is still being published, run this again afterwards. " +
+          "If a release is still being published, start a new run afterwards. " +
           "To publish an empty list on purpose, use --allow-empty.",
       );
     }
@@ -203,10 +203,11 @@ async function main() {
   if (!values.out) throw new Error("Usage: build-source.mjs --out <new folder> [--allow-empty]");
 
   const releases = await listAll("releases");
+  const tags = (await listAll("tags")).map(({ name }) => name);
   const source = await buildSource({
     listing: JSON.parse(readFileSync(join(SOURCE_FOLDER, LISTING_NAME), "utf8")),
     releases,
-    tags: (await listAll("tags")).map(({ name }) => name),
+    tags,
     readAsset,
     allowEmpty: values["allow-empty"],
   });
@@ -218,9 +219,11 @@ async function main() {
     filter: (path) => basename(path) !== LISTING_NAME,
   });
   writeFileSync(join(values.out, "source.json"), `${JSON.stringify(source, null, 2)}\n`);
-  const versions = source.apps[0]?.versions.map(({ version }) => version) ?? [];
-  console.log(`Versions in source.json: ${versions.join(", ") || "none, the app list is empty"}`);
-  const leftOut = releases.map(({ tag_name }) => tag_name).filter((tag) => !versions.includes(tag.slice(1)));
+  const listed = source.apps[0]?.versions.map(({ version }) => `v${version}`) ?? [];
+  console.log(`Releases in source.json: ${listed.join(", ") || "none, the app list is empty"}`);
+  // Includes tags without a release, so a missing or unfinished one shows up in the log.
+  const all = new Set([...releases.map(({ tag_name }) => tag_name), ...tags]);
+  const leftOut = [...all].filter((tag) => !listed.includes(tag));
   if (leftOut.length > 0) console.log(`Left out: ${leftOut.join(", ")}`);
 }
 

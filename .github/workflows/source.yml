@@ -23,7 +23,8 @@ on:
         type: boolean
         default: false
 
-# Runs on main wait for each other, so an older list never replaces a newer one.
+# Runs on main wait for each other, so each one reads the releases after the one before has deployed.
+# Re-running only the deploy job of an old run still publishes that run's old list.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

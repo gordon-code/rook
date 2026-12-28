@@ -23,9 +23,8 @@ const readListing = () => JSON.parse(readFileSync(LISTING, "utf8"));
 let nextAssetId = 1000;
 
 /** One entry of GET /repos/{owner}/{repo}/releases. `details` replaces fields of rook-release.json. */
-function release(version, { details = {}, ...fields } = {}) {
+function release(version, { details = {}, ipa = Buffer.from(`ipa of ${version}`), ...fields } = {}) {
   const tag = `v${version}`;
-  const ipa = Buffer.from(`ipa of ${version}`);
   const manifest = Buffer.from(
     JSON.stringify({
       version,
@@ -173,7 +172,7 @@ const broken = {
   "a missing rook-release.json": [(entry) => entry.assets.splice(1, 1), /rook-release\.json/],
   "an unfinished upload": [(entry) => (ipaOf(entry).state = "starter"), /not fully uploaded/],
   "an IPA without a checksum": [(entry) => (ipaOf(entry).digest = null), /SHA-256/],
-  "an empty IPA": [(entry) => (ipaOf(entry).size = 0), /size/],
+  "an IPA with a malformed checksum": [(entry) => (ipaOf(entry).digest += "0"), /no SHA-256/],
   "a download address elsewhere": [
     (entry) => (ipaOf(entry).browser_download_url = "https://example.com/Rook-0.2.0.ipa"),
     /download address/,
@@ -199,6 +198,11 @@ for (const [name, [damage, message]] of Object.entries(broken)) {
   });
 }
 
+test("an empty IPA stops the build", async () => {
+  const entry = release("0.2.0", { ipa: Buffer.alloc(0) });
+  await assert.rejects(build([entry]), /v0\.2\.0: .*has no size/);
+});
+
 const wrongDetails = [
   ["version", "0.1.0"],
   ["buildVersion", 7],
@@ -207,6 +211,7 @@ const wrongDetails = [
   ["minOSVersion", 18.5],
   ["minOSVersion", ["18.0"]],
   ["size", 1],
+  ["size", String("ipa of 0.2.0".length)],
   ["sha256", "0".repeat(64)],
 ];
 for (const [field, value] of wrongDetails) {
@@ -265,7 +270,10 @@ for (const field of FORBIDDEN_APP_FIELDS) {
   });
 }
 
-/** Serves releases like GitHub, two per page, and runs the script against it. */
+/**
+ * Runs the script against a server that answers like GitHub: two entries per page, and a redirect to
+ * another host for asset contents.
+ */
 async function runScript(t, { releases = [], tags = [], failOn, existingOut = false, apiURL, args = [] } = {}) {
   const requests = [];
   const server = createServer((request, response) => {
@@ -275,8 +283,15 @@ async function runScript(t, { releases = [], tags = [], failOn, existingOut = fa
     if (failOn && url.pathname.startsWith(root + failOn)) return response.writeHead(502).end("{}");
     const assetId = url.pathname.match(/\/releases\/assets\/(\d+)$/)?.[1];
     if (assetId) {
-      const asset = releases.flatMap((entry) => entry.assets).find(({ id }) => id === Number(assetId));
-      return response.end(asset.content);
+      const { content, ...asset } = releases
+        .flatMap((entry) => entry.assets)
+        .find(({ id }) => id === Number(assetId));
+      if (url.pathname.startsWith("/storage/")) return response.end(content);
+      if (request.headers.accept !== "application/octet-stream") {
+        return response.end(JSON.stringify(asset));
+      }
+      const storage = `http://localhost:${server.address().port}/storage${url.pathname}`;
+      return response.writeHead(302, { Location: storage }).end();
     }
     const list = {
       [`${root}/releases`]: releases.map((entry) => ({
@@ -318,15 +333,19 @@ async function runScript(t, { releases = [], tags = [], failOn, existingOut = fa
 
 test("the script reads every page and writes the site", async (t) => {
   const releases = ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0"].map((version) => release(version));
-  releases.push(release("0.6.0", { prerelease: true }), release("0.6.1", { tag_name: "0.6.1" }));
-  const result = await runScript(t, { releases });
+  releases.push(release("0.6.0", { prerelease: true }), release("0.6.1", { tag_name: "w0.1.0" }));
+  const tags = ["v0.7.0", ...releases.map((entry) => entry.tag_name)];
+  const result = await runScript(t, { releases, tags });
   assert.equal(result.code, 0, result.output);
-  assert.match(result.output, /Left out: v0\.6\.0, 0\.6\.1$/m);
-  assert.deepEqual(readdirSync(result.out).sort(), ["icon.png", "source.json"]);
+  assert.match(result.output, /Left out: v0\.6\.0, w0\.1\.0, v0\.7\.0$/m);
+  const listed = readdirSync(new URL(".", LISTING)).filter((name) => name !== "listing.json");
+  assert.deepEqual(readdirSync(result.out).sort(), [...listed, "source.json"].sort());
+  assert.ok(listed.includes("icon.png"));
   const source = JSON.parse(readFileSync(join(result.out, "source.json"), "utf8"));
   assert.deepEqual(versionsOf(source), ["0.5.0", "0.4.0", "0.3.0", "0.2.0", "0.1.0"]);
   for (const { path, headers } of result.requests) {
-    assert.equal(headers.authorization, "Bearer test-token", path);
+    const expected = path.startsWith("/storage/") ? undefined : "Bearer test-token";
+    assert.equal(headers.authorization, expected, path);
   }
 });
 
