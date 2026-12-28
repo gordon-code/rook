@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -240,7 +240,7 @@ for (const [name, [change, message]] of Object.entries(wrongListings)) {
 }
 
 /** Serves releases like GitHub, two per page, and runs the script against it. */
-async function runScript(t, { releases = [], tags = [], failOn, args = [] } = {}) {
+async function runScript(t, { releases = [], tags = [], failOn, existingOut = false, args = [] } = {}) {
   const requests = [];
   const server = createServer((request, response) => {
     const url = new URL(request.url, "http://localhost");
@@ -276,6 +276,7 @@ async function runScript(t, { releases = [], tags = [], failOn, args = [] } = {}
   });
 
   const out = join(folder, "site");
+  if (existingOut) mkdirSync(out);
   const child = spawn(process.execPath, [SCRIPT, "--out", out, ...args], {
     env: { GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_TOKEN: "test-token" },
   });
@@ -302,6 +303,12 @@ test("a repository without releases gives a site with an empty app list", async 
   const result = await runScript(t);
   assert.equal(result.code, 0, result.output);
   assert.deepEqual(JSON.parse(readFileSync(join(result.out, "source.json"), "utf8")).apps, []);
+});
+
+test("a folder that already exists is left alone", async (t) => {
+  const result = await runScript(t, { existingOut: true });
+  assert.equal(result.code, 1, result.output);
+  assert.deepEqual(readdirSync(result.out), []);
 });
 
 test("a version tag on a later page still counts", async (t) => {
