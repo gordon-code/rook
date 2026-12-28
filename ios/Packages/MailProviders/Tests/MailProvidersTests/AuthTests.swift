@@ -49,7 +49,7 @@ final class AuthTests: XCTestCase {
     let attrs = try XCTUnwrap(
       backing.attributes(service: "com.rookmail.test.oauth", account: accountKey)
     )
-    XCTAssertEqual(attrs.accessible, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+    XCTAssertEqual(attrs.accessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
     XCTAssertFalse(attrs.synchronizable)
 
     let keyTag = Data("com.rookmail.deviceKey.v1".utf8)
@@ -59,7 +59,8 @@ final class AuthTests: XCTestCase {
     // Locked iOS prewarming guard: isProtectedDataAvailable == false must NOT wipe Keychain.
     let didCleanupLocked = try store.cleanupOrphansIfReinstalled(
       keyApplicationTags: [keyTag],
-      isProtectedDataAvailable: false
+      isProtectedDataAvailable: false,
+      hasExistingDatabase: false
     )
     XCTAssertFalse(didCleanupLocked)
     XCTAssertNotNil(try store.loadTokenBundle(provider: .gmail, providerSubject: "sub-1"))
@@ -69,7 +70,8 @@ final class AuthTests: XCTestCase {
     // Unlocked first launch (sentinel absent): wipes BOTH kSecClassGenericPassword and kSecClassKey.
     let didCleanupUnlocked = try store.cleanupOrphansIfReinstalled(
       keyApplicationTags: [keyTag],
-      isProtectedDataAvailable: true
+      isProtectedDataAvailable: true,
+      hasExistingDatabase: false
     )
     XCTAssertTrue(didCleanupUnlocked)
     XCTAssertNil(try store.loadTokenBundle(provider: .gmail, providerSubject: "sub-1"))
@@ -82,7 +84,8 @@ final class AuthTests: XCTestCase {
     backing.addTestKey(applicationTag: keyTag)
     let didCleanupAgain = try store.cleanupOrphansIfReinstalled(
       keyApplicationTags: [keyTag],
-      isProtectedDataAvailable: true
+      isProtectedDataAvailable: true,
+      hasExistingDatabase: false
     )
     XCTAssertFalse(didCleanupAgain)
     XCTAssertNotNil(try store.loadTokenBundle(provider: .gmail, providerSubject: "sub-1"))
@@ -121,7 +124,8 @@ final class AuthTests: XCTestCase {
     XCTAssertTrue(
       try store.cleanupOrphansIfReinstalled(
         keyApplicationTags: [],
-        isProtectedDataAvailable: true
+        isProtectedDataAvailable: true,
+        hasExistingDatabase: false
       )
     )
     XCTAssertNil(store.loadBarkCredentials())
@@ -1267,7 +1271,7 @@ private final class MockWebAuthPresenter: WebAuthSessionPresenting, Sendable {
   }
 }
 
-private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+final class MockURLProtocol: URLProtocol, @unchecked Sendable {
   private static let handlerLock = OSAllocatedUnfairLock<
     (@Sendable (URLRequest) throws -> (Int, [String: String], Data))?
   >(initialState: nil)

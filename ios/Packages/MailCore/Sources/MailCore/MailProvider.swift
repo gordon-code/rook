@@ -227,6 +227,14 @@ public protocol MailProvider: Sendable {
     cursor: String
   ) async throws -> SyncDeltaPage
 
+  /// Like `fetchDelta`, but returns as soon as there is a page whose cursor can be stored, so that
+  /// work with little time keeps what it already has.
+  func fetchDeltaPage(
+    account: Account,
+    scope: String,
+    cursor: String
+  ) async throws -> SyncDeltaPage
+
   func fetchFolderBackfill(
     account: Account,
     folder: FolderFlags,
@@ -273,4 +281,14 @@ public protocol MailProvider: Sendable {
     messageId: String,
     attachmentId: String
   ) async throws -> Data
+}
+
+extension MailProvider {
+  public func fetchDeltaPage(
+    account: Account,
+    scope: String,
+    cursor: String
+  ) async throws -> SyncDeltaPage {
+    try await fetchDelta(account: account, scope: scope, cursor: cursor)
+  }
 }

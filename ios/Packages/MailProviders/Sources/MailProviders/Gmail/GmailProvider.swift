@@ -8,6 +8,7 @@ public final class GmailProvider: MailProvider, Sendable {
   private static let fourMegabytes = 4 * 1024 * 1024
   private static let maxAttachmentBytes = 25 * 1024 * 1024
   private static let maxConcurrentHydrations = 8
+  private static let historyPageSize = 25
 
   private let tokenManager: TokenManager
   private let urlSession: URLSession
@@ -132,30 +133,13 @@ public final class GmailProvider: MailProvider, Sendable {
     var pageToken: String? = nil
 
     repeat {
-      var queryItems = [
-        URLQueryItem(name: "startHistoryId", value: cursor),
-        URLQueryItem(name: "historyTypes", value: "messageAdded"),
-        URLQueryItem(name: "historyTypes", value: "messageDeleted"),
-        URLQueryItem(name: "historyTypes", value: "labelAdded"),
-        URLQueryItem(name: "historyTypes", value: "labelRemoved"),
-        URLQueryItem(name: "maxResults", value: "100"),
-      ]
-      if let pageToken {
-        queryItems.append(URLQueryItem(name: "pageToken", value: pageToken))
-      }
-
-      let data: Data
-      do {
-        data = try await performAuthorizedRequest(
-          account: account,
-          path: "/gmail/v1/users/me/history",
-          queryItems: queryItems
-        )
-      } catch MailError.serverError(404) {
-        throw MailError.cursorExpired(scope: scope)
-      }
-
-      let response = try decode(GmailHistoryListResponse.self, from: data)
+      let response = try await fetchHistory(
+        account: account,
+        scope: scope,
+        cursor: cursor,
+        pageToken: pageToken,
+        maxResults: 100
+      )
       if let records = response.history {
         allRecords.append(contentsOf: records)
       }
@@ -165,16 +149,111 @@ public final class GmailProvider: MailProvider, Sendable {
       pageToken = response.nextPageToken
     } while pageToken != nil
 
-    let inboxLabelData = try await performAuthorizedRequest(
+    let inboxUnreadCount = try await fetchInboxUnreadCount(account: account)
+    return try await buildDeltaPage(
+      account: account,
+      records: allRecords,
+      nextCursor: latestHistoryId,
+      hasMore: false,
+      inboxUnreadCount: inboxUnreadCount
+    )
+  }
+
+  /// One page of history. While more pages wait, the cursor is this page's last record, which Gmail
+  /// accepts as a starting point like any other history ID.
+  public func fetchDeltaPage(
+    account: Account,
+    scope: String,
+    cursor: String
+  ) async throws -> SyncDeltaPage {
+    var response: GmailHistoryListResponse
+    var records: [GmailHistoryRecord]
+    var pageToken: String? = nil
+    // A page can be empty even though more follow.
+    repeat {
+      response = try await fetchHistory(
+        account: account,
+        scope: scope,
+        cursor: cursor,
+        pageToken: pageToken,
+        maxResults: Self.historyPageSize
+      )
+      records = response.history ?? []
+      pageToken = response.nextPageToken
+    } while records.isEmpty && pageToken != nil
+
+    if response.nextPageToken != nil {
+      let lastRecordId = records.last?.id ?? cursor
+      return try await buildDeltaPage(
+        account: account,
+        records: records,
+        nextCursor: lastRecordId,
+        hasMore: lastRecordId != cursor,
+        inboxUnreadCount: nil
+      )
+    }
+
+    let inboxUnreadCount = try await fetchInboxUnreadCount(account: account)
+    return try await buildDeltaPage(
+      account: account,
+      records: records,
+      nextCursor: response.historyId ?? cursor,
+      hasMore: false,
+      inboxUnreadCount: inboxUnreadCount
+    )
+  }
+
+  private func fetchHistory(
+    account: Account,
+    scope: String,
+    cursor: String,
+    pageToken: String?,
+    maxResults: Int
+  ) async throws -> GmailHistoryListResponse {
+    var queryItems = [
+      URLQueryItem(name: "startHistoryId", value: cursor),
+      URLQueryItem(name: "historyTypes", value: "messageAdded"),
+      URLQueryItem(name: "historyTypes", value: "messageDeleted"),
+      URLQueryItem(name: "historyTypes", value: "labelAdded"),
+      URLQueryItem(name: "historyTypes", value: "labelRemoved"),
+      URLQueryItem(name: "maxResults", value: String(maxResults)),
+    ]
+    if let pageToken {
+      queryItems.append(URLQueryItem(name: "pageToken", value: pageToken))
+    }
+
+    let data: Data
+    do {
+      data = try await performAuthorizedRequest(
+        account: account,
+        path: "/gmail/v1/users/me/history",
+        queryItems: queryItems
+      )
+    } catch MailError.serverError(404) {
+      throw MailError.cursorExpired(scope: scope)
+    }
+    return try decode(GmailHistoryListResponse.self, from: data)
+  }
+
+  private func fetchInboxUnreadCount(account: Account) async throws -> Int? {
+    let data = try await performAuthorizedRequest(
       account: account,
       path: "/gmail/v1/users/me/labels/INBOX"
     )
-    let inboxLabel = try decode(GmailLabelResponse.self, from: inboxLabelData)
+    return try decode(GmailLabelResponse.self, from: data).messagesUnread
+  }
 
+  private func buildDeltaPage(
+    account: Account,
+    records: [GmailHistoryRecord],
+    nextCursor: String,
+    hasMore: Bool,
+    inboxUnreadCount: Int?
+  ) async throws -> SyncDeltaPage {
     var deletedIds = Set<String>()
     var changedIds = Set<String>()
 
-    for record in allRecords {
+    for record in records {
       for item in record.messagesAdded ?? [] {
         deletedIds.remove(item.message.id)
         changedIds.insert(item.message.id)
@@ -206,9 +285,9 @@ public final class GmailProvider: MailProvider, Sendable {
       upsertedAttachments: [],
       removedMessageIds: Array(deletedIds).sorted(),
       removedFromFolder: [],
-      nextCursor: latestHistoryId,
-      hasMore: false,
-      authoritativeInboxUnreadCount: inboxLabel.messagesUnread
+      nextCursor: nextCursor,
+      hasMore: hasMore,
+      authoritativeInboxUnreadCount: inboxUnreadCount
     )
   }
 
@@ -1393,6 +1472,7 @@ private struct GmailHistoryListResponse: Decodable {
 }
 
 private struct GmailHistoryRecord: Decodable {
+  let id: String?
   let messagesAdded: [GmailHistoryMessageItem]?
   let messagesDeleted: [GmailHistoryMessageItem]?
   let labelsAdded: [GmailHistoryLabelItem]?

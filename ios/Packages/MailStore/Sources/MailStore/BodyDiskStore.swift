@@ -18,7 +18,9 @@ public enum BodyDiskStoreError: Error, LocalizedError, Sendable, Equatable {
 public struct BodyDiskStore: Sendable {
   public let rootURL: URL
 
-  public init(rootURL: URL? = nil) throws {
+  /// Pass `preparesDirectory: false` while the iPhone is locked, because the folder has complete
+  /// protection, and call `prepareDirectory()` once it is unlocked.
+  public init(rootURL: URL? = nil, preparesDirectory: Bool = true) throws {
     if let rootURL {
       self.rootURL = rootURL.standardizedFileURL
     } else {
@@ -34,7 +36,13 @@ public struct BodyDiskStore: Sendable {
           isDirectory: true
         ).standardizedFileURL
     }
-    try ensureProtectedDirectory(self.rootURL)
+    if preparesDirectory {
+      try prepareDirectory()
+    }
+  }
+
+  public func prepareDirectory() throws {
+    try ensureProtectedDirectory(rootURL)
   }
 
   public func writeBody(

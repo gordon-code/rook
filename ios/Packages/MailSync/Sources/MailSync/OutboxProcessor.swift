@@ -76,6 +76,8 @@ public actor OutboxProcessor {
   private var lockedDraftIds: Set<UUID> = []
   private var draftWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
   private var networkTask: Task<Void, Never>?
+  /// Set while the app is off screen. Queued changes wait until it is back.
+  private var isQuiesced = false
 
   public init(
     database: MailDatabase,
@@ -121,31 +123,7 @@ public actor OutboxProcessor {
 
   public func start() async {
     guard networkTask == nil else { return }
-
-    // Recover orphaned in_flight rows left by an earlier crash/force-quit
-    // before starting any account tasks or network listeners.
-    let recoveryNow = now()
-    try? await database.writer.write { db in
-      try db.execute(
-        sql: """
-          UPDATE pending_mutations
-          SET state = 'queued', nextAttemptAt = NULL, updatedAt = ?
-          WHERE state = 'in_flight'
-          """,
-        arguments: [recoveryNow.timeIntervalSince1970]
-      )
-    }
-
-    let updates = networkMonitor.connectivityUpdates
-    networkTask = Task { [weak self] in
-      for await connected in updates {
-        if Task.isCancelled { break }
-        if connected {
-          await self?.wakeAllPendingAccounts()
-        }
-      }
-    }
-    await wakeAllPendingAccounts()
+    await resumeFromForeground()
   }
 
   // MARK: - Per-Draft Serialization Lock
@@ -332,6 +310,7 @@ public actor OutboxProcessor {
   }
 
   public func quiesceForBackground() async {
+    isQuiesced = true
     networkTask?.cancel()
     networkTask = nil
     let sleepTasks = Array(backoffSleepTasks.values)
@@ -353,7 +332,9 @@ public actor OutboxProcessor {
     }
   }
 
+  /// Requeues work that a crash, a force-quit or a trip to the background interrupted, then starts it.
   public func resumeFromForeground() async {
+    isQuiesced = false
     let recoveryNow = now()
     try? await database.writer.write { db in
       try db.execute(
@@ -491,7 +472,7 @@ public actor OutboxProcessor {
   // MARK: - Serial Per-Account Execution
 
   private func scheduleProcessing(for accountId: UUID) {
-    guard !pausedAccounts.contains(accountId) else { return }
+    guard !isQuiesced, !pausedAccounts.contains(accountId) else { return }
     backoffSleepTasks[accountId]?.cancel()
     backoffSleepTasks.removeValue(forKey: accountId)
     if accountTasks[accountId] != nil {

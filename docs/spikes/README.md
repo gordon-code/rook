@@ -85,6 +85,9 @@ With the automation set up:
 - Reading the mail on a computer clears the badge. Rook shows no startup error, and no stale local count overwrites the badge.
 - Let the automation launch Rook while the phone is locked, then unlock, open Rook and confirm it loads.
 - The Bark entry disappears a few seconds after a badge update, locked and unlocked.
+- **Mail after a push:** after installing an update, open Rook once. Lock the phone, send yourself a mail and wait for the badge. Turn on Airplane Mode, then open Rook: the mail is already in the list.
+- The same after a restart: before the first unlock only the badge may change. After unlocking once and locking again, new mail loads. No account asks for a new sign-in.
+- Send three mails a few seconds apart with the phone locked. The badge follows each one without a long delay, and all three are in the list.
 - **Release gate:** put the phone in Airplane Mode, cause a badge change, then reconnect. The badge itself must update, not only the notification.
 
 ### 4. Personal Outlook.com

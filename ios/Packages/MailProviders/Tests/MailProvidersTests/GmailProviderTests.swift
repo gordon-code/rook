@@ -196,6 +196,110 @@ final class GmailProviderTests: XCTestCase {
     }
   }
 
+  // MARK: - One History Page at a Time
+
+  func testDeltaPageStopsAfterEachHistoryPage() async throws {
+    let (provider, account) = try makeGmailProvider()
+    let requests = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    GmailMockURLProtocol.setHandler { request in
+      let path = request.url!.path
+      let query = request.url!.query ?? ""
+      requests.withLock { $0.append(path) }
+      if path == "/gmail/v1/users/me/history" {
+        if query.contains("startHistoryId=100"), !query.contains("pageToken") {
+          return (200, [:], Data(#"{"nextPageToken": "after-empty", "historyId": "200"}"#.utf8))
+        }
+        if query.contains("startHistoryId=100"), query.contains("pageToken=after-empty") {
+          let json = """
+            {
+              "history": [
+                {"id": "110", "messagesAdded": [{"message": {"id": "m1", "threadId": "t1"}}]},
+                {"id": "120", "messagesDeleted": [{"message": {"id": "gone", "threadId": "t2"}}]}
+              ],
+              "nextPageToken": "page-2",
+              "historyId": "200"
+            }
+            """
+          return (200, [:], Data(json.utf8))
+        }
+        XCTAssertFalse(query.contains("pageToken"))
+        if query.contains("startHistoryId=120") {
+          let json = """
+            {
+              "history": [
+                {"id": "130", "labelsAdded": [{"message": {"id": "purged", "threadId": "t3"}}]}
+              ],
+              "historyId": "200"
+            }
+            """
+          return (200, [:], Data(json.utf8))
+        }
+        if query.contains("startHistoryId=no-id") {
+          let json = #"{"history": [{}], "nextPageToken": "n", "historyId": "200"}"#
+          return (200, [:], Data(json.utf8))
+        }
+        if query.contains("startHistoryId=stuck") {
+          let json = #"{"history": [{"id": "stuck"}], "nextPageToken": "n", "historyId": "200"}"#
+          return (200, [:], Data(json.utf8))
+        }
+        return (404, [:], Data())
+      }
+      if path == "/gmail/v1/users/me/labels/INBOX" {
+        return (200, [:], Data(#"{"id":"INBOX","messagesUnread":7}"#.utf8))
+      }
+      if path == "/gmail/v1/users/me/messages/m1" {
+        XCTAssertTrue(query.contains("format=metadata"))
+        let json = #"{"id":"m1","threadId":"t1","labelIds":["INBOX","UNREAD"],"snippet":"Hi"}"#
+        return (200, [:], Data(json.utf8))
+      }
+      return (404, [:], Data())
+    }
+
+    let first = try await provider.fetchDeltaPage(
+      account: account,
+      scope: "gmail_history",
+      cursor: "100"
+    )
+    XCTAssertEqual(first.upsertedMessages.map(\.messageId), ["m1"])
+    XCTAssertEqual(first.removedMessageIds, ["gone"])
+    XCTAssertEqual(first.nextCursor, "120", "The last record on this page")
+    XCTAssertTrue(first.hasMore)
+    XCTAssertNil(first.authoritativeInboxUnreadCount, "Only right once every page is in")
+    XCTAssertFalse(requests.withLock { $0 }.contains("/gmail/v1/users/me/labels/INBOX"))
+
+    let last = try await provider.fetchDeltaPage(
+      account: account,
+      scope: "gmail_history",
+      cursor: first.nextCursor
+    )
+    XCTAssertEqual(last.removedMessageIds, ["purged"])
+    XCTAssertEqual(last.nextCursor, "200")
+    XCTAssertFalse(last.hasMore)
+    XCTAssertEqual(last.authoritativeInboxUnreadCount, 7)
+
+    for cursor in ["stuck", "no-id"] {
+      let page = try await provider.fetchDeltaPage(
+        account: account,
+        scope: "gmail_history",
+        cursor: cursor
+      )
+      XCTAssertEqual(page.nextCursor, cursor)
+      XCTAssertFalse(page.hasMore, "A page that does not advance must not repeat forever")
+    }
+
+    do {
+      _ = try await provider.fetchDeltaPage(
+        account: account,
+        scope: "gmail_history",
+        cursor: "expired"
+      )
+      XCTFail("Expected cursorExpired")
+    } catch let error as MailError {
+      XCTAssertEqual(error, .cursorExpired(scope: "gmail_history"))
+    }
+  }
+
   // MARK: - Batch Modify Fallback, MoveToInbox, Rate Limit & SendAs
 
   func testBatchModifyFallbackAndMoveToInbox() async throws {
