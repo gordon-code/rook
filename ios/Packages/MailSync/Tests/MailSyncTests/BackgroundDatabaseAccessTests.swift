@@ -32,8 +32,19 @@ final class BackgroundDatabaseAccessTests: XCTestCase {
     )
   }
 
+  private func waitUntil(_ description: String, _ condition: () -> Bool) async {
+    let deadline = ContinuousClock.now + .seconds(20)
+    while !condition() {
+      guard ContinuousClock.now < deadline else {
+        XCTFail("Never happened: \(description)")
+        return
+      }
+      await Task.yield()
+    }
+  }
+
   private func waitForQuiesceToHold() async {
-    while quiesceGate == nil { await Task.yield() }
+    await waitUntil("the outbox is stopping") { quiesceGate != nil }
   }
 
   func testLeavingTheScreenQuiescesThenSuspends() async {
@@ -65,7 +76,7 @@ final class BackgroundDatabaseAccessTests: XCTestCase {
         for await _ in stream { break }
       }?.value
     }
-    while events.isEmpty { await Task.yield() }
+    await waitUntil("the first window is open") { !events.isEmpty }
 
     await access.withWindow {}
     XCTAssertFalse(events.contains("suspend"), "The first window is still open")

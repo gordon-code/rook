@@ -100,6 +100,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   private let composeSheet: (ComposeContext, @escaping () -> Void) -> ComposeSheetView
   private let settingsSheet: (@escaping () -> Void) -> SettingsSheetView
 
+  @Environment(\.scenePhase) private var scenePhase
   @State private var accounts: [Account] = []
   @State private var threads: [ThreadSummary] = []
   @State private var drafts: [Draft] = []
@@ -233,6 +234,13 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
       .searchable(text: $searchQuery, prompt: "Search mail")
       .onAppear {
         appSettings = AppSettings.load()
+        startAccountsObservation()
+        restartThreadsObservation()
+        restartDraftsObservation()
+      }
+      .onChange(of: scenePhase) { _, newPhase in
+        // Suspending the database in the middle of an update ends an observation for good.
+        guard newPhase == .active else { return }
         startAccountsObservation()
         restartThreadsObservation()
         restartDraftsObservation()

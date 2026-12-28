@@ -62,6 +62,7 @@ public actor SyncEngine {
   private var onUnreadCountChanged: (@Sendable () async -> Void)?
   private var inFlightSyncs: [UUID: InFlightSync] = [:]
   private var lastSyncNumber: UInt64 = 0
+  private var lastSuccessfulSyncs: [UUID: UInt64] = [:]
   private var waitingPushes = 0
   /// Calls that currently wait for a sync, their own or a shared one.
   private(set) var waitingCallCount = 0
@@ -243,7 +244,7 @@ public actor SyncEngine {
   /// Runs one sync per account at a time, apart from a cancelled one that is still ending and can no
   /// longer write. A full sync shares a running full sync. A push shares only a sync that started
   /// after the push arrived, because an older one may have asked the server before the new mail was
-  /// there.
+  /// there. If such a sync has already succeeded, the push needs none.
   private func sync(accountId: UUID, kind: SyncKind) async throws {
     let numberOnArrival = lastSyncNumber
     while let running = inFlightSyncs[accountId] {
@@ -258,6 +259,9 @@ public actor SyncEngine {
       try? await waitForSync(running.task)
       try Task.checkCancellation()
     }
+    if kind == .afterPush, lastSuccessfulSyncs[accountId, default: 0] > numberOnArrival {
+      return
+    }
     try Task.checkCancellation()
 
     lastSyncNumber += 1
@@ -266,6 +270,7 @@ public actor SyncEngine {
       // Removed before the task ends, so that a waiting call never finds a finished sync.
       defer { removeInFlightSync(accountId: accountId, number: number) }
       try await performSync(accountId: accountId, kind: kind)
+      lastSuccessfulSyncs[accountId] = number
     }
     inFlightSyncs[accountId] = InFlightSync(number: number, kind: kind, task: task)
     try await waitForSync(task)

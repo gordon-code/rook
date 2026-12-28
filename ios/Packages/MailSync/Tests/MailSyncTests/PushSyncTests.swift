@@ -21,42 +21,76 @@ final class PushSyncTests: XCTestCase {
     let directory: URL
   }
 
-  /// Holds provider calls until the test releases them, and reports each arrival.
+  /// Holds provider calls until the test releases them, and reports each arrival. No wait is endless,
+  /// so a mistake in the app fails a test instead of blocking the whole run.
   private final class Gate: Sendable {
-    private let arrivals: AsyncStream<Void>
-    private let arrived: AsyncStream<Void>.Continuation
-    private let releases: AsyncStream<Void>
-    private let released: AsyncStream<Void>.Continuation
-
-    init() {
-      (arrivals, arrived) = AsyncStream.makeStream(of: Void.self)
-      (releases, released) = AsyncStream.makeStream(of: Void.self)
+    private struct State {
+      var newArrivals = 0
+      var permits = 0
+      var isOpen = false
     }
 
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
     func pass() async {
-      arrived.yield(())
-      for await _ in releases { return }
+      state.withLock { $0.newArrivals += 1 }
+      await wait(orFail: "A call was never released") { state in
+        if state.isOpen { return true }
+        guard state.permits > 0 else { return false }
+        state.permits -= 1
+        return true
+      }
     }
 
     func waitForArrival() async {
-      for await _ in arrivals { return }
+      await wait(orFail: "An expected call never came") { state in
+        guard state.newArrivals > 0 else { return false }
+        state.newArrivals -= 1
+        return true
+      }
     }
 
-    func release() { released.yield(()) }
+    func release() { state.withLock { $0.permits += 1 } }
+
+    /// Lets every call through from now on.
+    func open() { state.withLock { $0.isOpen = true } }
+
+    /// Ends early when the waiting task is cancelled.
+    private func wait(
+      orFail message: String,
+      until isDone: @Sendable (inout State) -> Bool
+    ) async {
+      let deadline = ContinuousClock.now + .seconds(20)
+      while !state.withLock({ isDone(&$0) }) {
+        if Task.isCancelled { return }
+        guard ContinuousClock.now < deadline else {
+          XCTFail(message)
+          return
+        }
+        try? await Task.sleep(for: .milliseconds(2))
+      }
+    }
   }
 
   private static let gmailScope = "gmail_history"
 
-  /// Waits until exactly `count` calls wait for a sync.
-  private func waitForCallers(_ count: Int, in env: Environment) async throws {
+  private func waitUntil(
+    _ description: String,
+    _ condition: () async throws -> Bool
+  ) async throws {
     let deadline = ContinuousClock.now + .seconds(20)
-    while await env.engine.waitingCallCount != count {
+    while try await !condition() {
       guard ContinuousClock.now < deadline else {
-        let actual = await env.engine.waitingCallCount
-        XCTFail("Expected \(count) waiting calls, found \(actual)")
+        XCTFail("Never happened: \(description)")
         return
       }
       try await Task.sleep(for: .milliseconds(2))
+    }
+  }
+
+  private func waitForCallers(_ count: Int, in env: Environment) async throws {
+    try await waitUntil("\(count) calls wait for a sync") {
+      await env.engine.waitingCallCount == count
     }
   }
 
@@ -309,8 +343,8 @@ final class PushSyncTests: XCTestCase {
       threadIds: ["thread-m1"],
       op: .markRead
     )
-    while env.provider.recordedBatchRequests.isEmpty {
-      try await Task.sleep(for: .milliseconds(5))
+    try await waitUntil("the first change is sent") {
+      env.provider.recordedBatchRequests.count == 1
     }
     try await waitForCallers(2, in: env)
 
@@ -324,20 +358,18 @@ final class PushSyncTests: XCTestCase {
       threadIds: ["thread-m1"],
       op: .archive
     )
-    let deadline = ContinuousClock.now + .seconds(20)
-    while env.provider.recordedBatchRequests.count < 2, ContinuousClock.now < deadline {
-      try await Task.sleep(for: .milliseconds(5))
+    try await waitUntil("the second change is sent while the sync still runs") {
+      env.provider.recordedBatchRequests.count == 2
     }
-    XCTAssertEqual(env.provider.recordedBatchRequests.count, 2, "Sent while the sync still runs")
 
-    // One for the held sync, and more for the syncs that follow each sent change.
-    for _ in 0..<4 { gate.release() }
+    gate.open()
     try await full.value
     await env.outbox.quiesceForBackground()
   }
 
   func testLeavingFinishesADraftSaveThatIsStillWaiting() async throws {
-    let env = try await makeEnvironment()
+    let delay = Gate()
+    let env = try await makeEnvironment(limit: delay)
     let draft = Draft(
       accountId: env.account.id,
       composeAction: .new,
@@ -346,9 +378,11 @@ final class PushSyncTests: XCTestCase {
       subject: "Last edit",
       htmlBody: "<p>Hi</p>"
     )
-    try await env.engine.saveDraftDebounced(draft, delay: .milliseconds(200))
+    try await env.engine.saveDraftDebounced(draft, delay: shortLimit)
+    await delay.waitForArrival()
     XCTAssertEqual(env.provider.recordedSaveDrafts.count, 0)
 
+    delay.release()
     await env.engine.finishPendingDraftSaves()
 
     XCTAssertEqual(env.provider.recordedSaveDrafts.count, 1)
@@ -400,7 +434,7 @@ final class PushSyncTests: XCTestCase {
         count += 1
         return count
       }
-      await gate.pass()
+      if call == 1 { await gate.pass() }
       return Self.page(cursor: "10\(call)")
     }
 
@@ -412,10 +446,6 @@ final class PushSyncTests: XCTestCase {
     try await waitForCallers(21, in: env)
     gate.release()
     _ = await first.value
-
-    await gate.waitForArrival()
-    try await waitForCallers(20, in: env)
-    gate.release()
     for push in burst {
       let synced = await push.value
       XCTAssertTrue(synced)
@@ -472,12 +502,18 @@ final class PushSyncTests: XCTestCase {
       if isStuck.withLock({ $0 }) {
         // Ignores cancellation, like a token refresh that must finish.
         await Task.detached { await reachedSecondPage.pass() }.value
+        return Self.page([Self.message("late", accountId: account.id)], cursor: "999")
       }
       return Self.page([Self.message("m2", accountId: account.id)], cursor: "102")
     }
 
     let push = Task { await env.engine.syncAfterPush(limit: shortLimit) }
     await reachedSecondPage.waitForArrival()
+    // Starts only once the cut-off sync has really ended, so it shows what that sync left behind.
+    let accountId = env.account.id
+    let next = Task { try await env.engine.syncAccount(accountId: accountId) }
+    try await waitForCallers(2, in: env)
+
     let started = ContinuousClock.now
     limit.release()
     let synced = await push.value
@@ -488,15 +524,9 @@ final class PushSyncTests: XCTestCase {
     var stored = try await cursor(env)
     XCTAssertEqual(stored, "101")
 
-    // The stuck call finishes late; its cancelled sync must not write.
     isStuck.withLock { $0 = false }
     reachedSecondPage.release()
-    try await Task.sleep(for: .milliseconds(100))
-    ids = try await messageIds(env)
-    XCTAssertEqual(ids, ["m1"])
-
-    let resumed = await env.engine.syncAfterPush(limit: .seconds(30))
-    XCTAssertTrue(resumed)
+    try await next.value
     ids = try await messageIds(env)
     XCTAssertEqual(ids, ["m1", "m2"])
     stored = try await cursor(env)
@@ -535,7 +565,6 @@ final class PushSyncTests: XCTestCase {
     older.release()
     try await full.value
     await shared.waitForArrival()
-    try await waitForCallers(2, in: env)
 
     limit.release()
     let shortSynced = await short.value
@@ -568,12 +597,18 @@ final class PushSyncTests: XCTestCase {
     env.provider.deltaHandler = { account, _, _ in
       if isHeld.withLock({ $0 }) {
         await Task.detached { await gate.pass() }.value
+        return Self.page([Self.message("late", accountId: account.id)], cursor: "999")
       }
       return Self.page([Self.message("m1", accountId: account.id)], cursor: "101")
     }
 
     let push = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
     await gate.waitForArrival()
+    // Starts only once the cancelled sync has really ended, so it shows what that sync left behind.
+    let accountId = env.account.id
+    let full = Task { try await env.engine.syncAccount(accountId: accountId) }
+    try await waitForCallers(2, in: env)
+
     let started = ContinuousClock.now
     push.cancel()
     let synced = await push.value
@@ -582,14 +617,34 @@ final class PushSyncTests: XCTestCase {
 
     isHeld.withLock { $0 = false }
     gate.release()
-    try await Task.sleep(for: .milliseconds(100))
-    let idsAfterCancel = try await messageIds(env)
-    XCTAssertEqual(idsAfterCancel, [])
+    try await full.value
+    let ids = try await messageIds(env)
+    XCTAssertEqual(ids, ["m1"])
+    let stored = try await cursor(env)
+    XCTAssertEqual(stored, "101")
 
     let next = await env.engine.syncAfterPush(limit: .seconds(30))
     XCTAssertTrue(next)
+  }
+
+  func testRemovingAnAccountDuringAPushStoresNothingMore() async throws {
+    let env = try await makeEnvironment()
+    let gate = Gate()
+    env.provider.deltaHandler = { account, _, _ in
+      await Task.detached { await gate.pass() }.value
+      return Self.page([Self.message("late", accountId: account.id)], cursor: "999")
+    }
+
+    let push = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    await gate.waitForArrival()
+    await env.engine.cancelAllWork(for: env.account.id)
+    gate.release()
+    let synced = await push.value
+    XCTAssertFalse(synced)
     let ids = try await messageIds(env)
-    XCTAssertEqual(ids, ["m1"])
+    XCTAssertEqual(ids, [])
+    let stored = try await cursor(env)
+    XCTAssertEqual(stored, "100")
   }
 
   func testTheTimeLimitNeverCancelsAFullSync() async throws {
@@ -670,10 +725,7 @@ final class PushSyncTests: XCTestCase {
     }
 
     let push = Task { await env.engine.syncAfterPush(limit: shortLimit) }
-    let deadline = ContinuousClock.now + .seconds(20)
-    while try await cursor(env) != "101", ContinuousClock.now < deadline {
-      try await Task.sleep(for: .milliseconds(2))
-    }
+    try await waitUntil("the fast account is stored") { try await cursor(env) == "101" }
     limit.release()
     let synced = await push.value
     XCTAssertFalse(synced)
@@ -723,6 +775,22 @@ final class PushSyncTests: XCTestCase {
     let synced = await env.engine.syncAfterPush(limit: .seconds(30))
     XCTAssertTrue(synced)
     XCTAssertEqual(env.provider.deltaCallCount, 3)
+  }
+
+  func testAnUnusableRetryAfterStillPausesForASecond() async throws {
+    for retryAfter in [0.0, -5.0] {
+      let clock = MutableTestClock()
+      let env = try await makeEnvironment(now: { clock.now })
+      env.provider.deltaHandler = { _, _, _ in throw MailError.rateLimited(retryAfter: retryAfter) }
+
+      _ = await env.engine.syncAfterPush(limit: .seconds(30))
+      clock.advance(by: 0.5)
+      _ = await env.engine.syncAfterPush(limit: .seconds(30))
+      XCTAssertEqual(env.provider.deltaCallCount, 1, "Retry-After \(retryAfter)")
+      clock.advance(by: 0.6)
+      _ = await env.engine.syncAfterPush(limit: .seconds(30))
+      XCTAssertEqual(env.provider.deltaCallCount, 2, "Retry-After \(retryAfter)")
+    }
   }
 
   func testRateLimitPausesPushSyncsButNotTheForeground() async throws {

@@ -263,10 +263,17 @@ final class TokenAccessibilityTests: XCTestCase {
     // The first event ever sent is this sign-in, so the locked read reported nothing.
     let bundle = try XCTUnwrap(store.loadTokenBundle(provider: .gmail, providerSubject: "locked"))
     try await manager.storeTokens(bundle, for: account)
-    for await (_, state) in manager.authStateUpdates {
-      XCTAssertEqual(state, .active)
-      break
+    let reported = expectation(description: "The sign-in is reported")
+    let updates = manager.authStateUpdates
+    let listener = Task {
+      for await (_, state) in updates {
+        XCTAssertEqual(state, .active)
+        reported.fulfill()
+        break
+      }
     }
+    await fulfillment(of: [reported], timeout: 20)
+    listener.cancel()
   }
 
   func testARefreshOnALockedPhoneStoresTheRotatedToken() async throws {

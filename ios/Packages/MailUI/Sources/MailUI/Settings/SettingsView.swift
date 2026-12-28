@@ -81,6 +81,7 @@ public struct SettingsView: View {
   private let actions: SettingsActions
   private let onDismiss: () -> Void
 
+  @Environment(\.scenePhase) private var scenePhase
   @State private var accounts: [Account] = []
   @State private var appSettings: AppSettings = AppSettings.load()
   @State private var accountsObservation: AnyDatabaseCancellable?
@@ -279,6 +280,12 @@ public struct SettingsView: View {
           barkDeliveryModeInput = appSettings.barkDeliveryMode
         }
         startAccountsObservation()
+      }
+      .onChange(of: scenePhase) { _, newPhase in
+        // Suspending the database in the middle of an update ends an observation for good.
+        if newPhase == .active {
+          startAccountsObservation()
+        }
       }
       .onDisappear {
         accountsObservation?.cancel()
