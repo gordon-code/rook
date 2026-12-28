@@ -60,6 +60,7 @@ Install [prek](https://github.com/j178/prek), [uv](https://docs.astral.sh/uv/) a
 
 - `swift format lint`, and Worker `typecheck` + `lint`
 - `check-webkit-store`: rejects Swift code that could give a web view a persistent or shared website data store
+- `check-notices`: rejects a Swift package dependency without its licence text in `ios/App/Resources/ThirdPartyNotices.txt`, which the app shows under **Settings → Licences**
 - `block-secret-files`: rejects key files, signing assets and local config files by name
 - `block-secret-patterns` and `betterleaks`: scan file contents and staged changes for secrets, fully offline
 - `check-placeholders`: rejects real deployment values in tracked config; see [Keep Real Values Out of Git](docs/setup.md#keep-real-values-out-of-git)
@@ -70,7 +71,7 @@ The three CI workflows run on pushes to `main`, on pull requests to `main`, and 
 
 GitHub cancels a macOS job that gets no runner within about 15 minutes, which fails the `ios` gate. If a macOS job was cancelled before any step ran, use **Re-run failed jobs**.
 
-- **`.github/workflows/security-ci.yml`** (gate `security`): Runs on every PR; repeats the secret, placeholder and WebKit store checks from `prek.toml` over all tracked files and the PR's commits.
+- **`.github/workflows/security-ci.yml`** (gate `security`): Runs on every PR; repeats the secret, placeholder, WebKit store and licence text checks from `prek.toml` over all tracked files and the PR's commits.
 - **`.github/workflows/worker-ci.yml`** (gate `worker`): A `changes` job skips the checks on a pull request that touches nothing under `worker/`, `scripts/smoke-relay*.mjs`, or this workflow; otherwise `worker-checks` runs `npm ci`, `typecheck`, `lint`, `test`, and the tests of `scripts/smoke-relay.mjs` on `ubuntu-latest`.
 - **`.github/workflows/ios-ci.yml`** (gate `ios`): A `changes` job skips the iOS jobs on a pull request that touches nothing under `ios/`, `scripts/test-ios.sh`, `.swift-format`, or this workflow. Otherwise `swift-format` lints in a Swift container on Linux while `ios-unit-tests` and `ios-ui-tests` run in parallel on `macos-26`, each through `./scripts/test-ios.sh`.
 - **`.github/workflows/source.yml`** (no gate): Tests `scripts/build-source.mjs` and builds the SideStore source. On `main` it then publishes the result to GitHub Pages. It runs when the store text, the script or the workflow changes, and on demand. If `vX.Y.Z` tags exist but every release is missing, a draft or a pre-release, it refuses to publish an empty app list, because phones with Rook would lose their update source. If a release is still on its way, start a new run afterwards; to publish the empty list on purpose, start it with `allow_empty`. A failed run leaves the published site as it was. Start a new run then, too: re-running the old one could publish an outdated list.
