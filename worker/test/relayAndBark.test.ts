@@ -2641,7 +2641,10 @@ describe("push restored while the 14-day teardown is in flight", () => {
 describe("a sign-in that finishes after the device was retired", () => {
   const email = "shared@gmail.com";
 
-  async function enrollAndTearDown(deviceId: string): Promise<string[]> {
+  async function enrollAndTearDown(
+    deviceId: string,
+    answerCleanup: (url: string) => Response = () => new Response(null, { status: 200 }),
+  ): Promise<string[]> {
     const calls: string[] = [];
     const reached = gate();
     const release = gate();
@@ -2683,7 +2686,7 @@ describe("a sign-in that finishes after the device was retired", () => {
         await release.opened;
         return Response.json({ messagesUnread: 1 });
       }
-      return new Response(null, { status: 200 });
+      return answerCleanup(url);
     });
 
     await inDevice(deviceId, async (instance) => {
@@ -2711,6 +2714,38 @@ describe("a sign-in that finishes after the device was retired", () => {
     const calls = await enrollAndTearDown(crypto.randomUUID());
     expect(calls).toContain("https://gmail.googleapis.com/gmail/v1/users/me/stop");
     expect(calls).toContain("https://oauth2.googleapis.com/revoke");
+  });
+
+  it.each([
+    ["is refused", 503, { reason: "provider_error", providerStatus: 503 }],
+    ["gets no answer", null, { reason: "no_answer" }],
+    ["finds a dead token", 400, null],
+  ])("logs a cleanup that fails, when the revocation %s", async (_name, status, revokeFailure) => {
+    await enrollAndTearDown(crypto.randomUUID(), (url) => {
+      if (url.endsWith("/revoke")) {
+        if (status === null) {
+          throw new Error(`Network connection lost: ${email}`);
+        }
+        return Response.json({ error: `token of ${email}` }, { status });
+      }
+      return Response.json({ error: { message: `no watch for ${email}` } }, { status: 403 });
+    });
+
+    const lines = logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((line) => line["event"] === "provider_cleanup_failed")
+      .map(({ ts: _ts, ...rest }) => rest);
+    const common = {
+      type: "security_audit",
+      event: "provider_cleanup_failed",
+      outcome: "error",
+      provider: "gmail",
+    };
+    expect(lines).toEqual([
+      { ...common, reason: "forbidden", step: "watch_stop", providerStatus: 403 },
+      ...(revokeFailure ? [{ ...common, ...revokeFailure, step: "token_revoke" }] : []),
+    ]);
+    expect(logs.join("\n")).not.toContain(email);
   });
 
   it("leaves the watch and grant when another device uses the mailbox", async () => {

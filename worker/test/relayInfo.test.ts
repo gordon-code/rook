@@ -78,7 +78,7 @@ describe("GET /health", () => {
   it("reports the API level and nothing else", async () => {
     const response = await worker.fetch(new Request(`${HOST}/health`), configuredEnv);
     expect(response.status).toBe(200);
-    expect(await response.text()).toBe('{"status":"ok","api":1}');
+    expect(await response.text()).toBe('{"status":"ok","api":2}');
   });
 });
 
@@ -116,7 +116,7 @@ describe("GET /v1/relay", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect(await response.json()).toEqual({
-      api: 1,
+      api: 2,
       min_api: 1,
       google_client_id: GOOGLE_ID,
       microsoft_client_id: MICROSOFT_ID,
@@ -165,7 +165,7 @@ describe("GET /v1/relay", () => {
       MICROSOFT_WORKER_CLIENT_ID: microsoftId,
     });
     expect(await response.json()).toEqual({
-      api: 1,
+      api: 2,
       min_api: 1,
       google_client_id: null,
       microsoft_client_id: null,

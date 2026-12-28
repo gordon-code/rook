@@ -1,7 +1,7 @@
 import type { Env } from "./types";
 
 // When to raise these: docs/setup.md, "API level".
-export const RELAY_API_LEVEL = 1;
+export const RELAY_API_LEVEL = 2;
 export const MIN_APP_API_LEVEL = 1;
 
 // The values wrangler.toml ships with, which stand for "not set up".

@@ -377,7 +377,8 @@ export default {
       });
 
       if (!result.ok) {
-        return Response.json({ error: result.error }, { status: result.status });
+        const { error, step, reason } = result;
+        return Response.json({ error, step, reason }, { status: result.status });
       }
 
       return Response.json(

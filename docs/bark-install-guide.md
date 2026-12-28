@@ -274,7 +274,7 @@ curl -s https://<WORKER_HOST>/health
 The second command prints:
 
 ```json
-{"status":"ok","api":1}
+{"status":"ok","api":2}
 ```
 
 `api` is the relay's [API level](setup.md#api-level). A newer relay can show a higher number.
@@ -510,8 +510,10 @@ This live output shows request addresses, **including your secret Bark address**
 | **Open Bark once, then try again.** | Apple rejected the old push address | Open Bark, then retry |
 | **Push is not set up on the relay.** | The relay has no Bark setup or no push address | Tap **Save Bark Settings**, then open Bark once |
 | **Apple rejected the relay's push key.**, or all badges stop and the log shows `push_key_rejected` | Missing or wrong `APNS_AUTH_KEY`, or Bark's published key changed | [Replace the push key](setup.md#barks-push-key). Wait up to 45 minutes before testing |
-| **The relay answered with HTTP 400.** when turning push on | Wrong client secret or redirect address | Upload the client secret again, and check the redirect addresses in the console and in `worker/wrangler.local.toml` |
-| **The relay answered with HTTP 502.** when turning push on | A client secret is missing, or the mail watch could not start | Check that the client secrets are uploaded, `GMAIL_PUBSUB_TOPIC`, the Publisher role and that the Gmail API is enabled in Project 2 |
+| **The relay answered with HTTP 400.** when turning push on | Wrong client secret or redirect address, or the sign-in code was refused | Upload the client secret again, and check the redirect addresses in the console and in `worker/wrangler.local.toml`. The relay's log has the reason: see [Why turning push on failed](#why-turning-push-on-failed) |
+| **The relay answered with HTTP 403.** when turning push on | The mail permission was not allowed at sign-in. The log shows `oauth_scope_violation` | Tap **Retry Setup** or **Re-authorize** and allow everything the sign-in page asks for |
+| **The relay answered with HTTP 409.** when turning push on | You signed in to another mailbox than the one in Rook, or the relay already has this mailbox | Tap **Retry Setup** or **Re-authorize** and choose the same mailbox |
+| **The relay answered with HTTP 502.** when turning push on | A client secret is missing, or the mail watch could not start | Check that the client secrets are uploaded, `GMAIL_PUBSUB_TOPIC`, the Publisher role and that the Gmail API is enabled in Project 2. The relay's log has the reason: see [Why turning push on failed](#why-turning-push-on-failed) |
 | **Finish Push Badge setup for …** | A sign-in was cancelled or failed | Tap **Retry Setup** |
 | **Push Badges paused for … — Re-authorize** | The relay's sign-in expired | Tap **Re-authorize** |
 | Google sign-in stops working after 7 days | An app was left in **Testing** | **Publish app** in both projects, then sign in again |
@@ -525,6 +527,27 @@ This live output shows request addresses, **including your secret Bark address**
 | Badge is wrong or stuck | A missed update | Open Rook, or wait for the daily re-send |
 | **This iPhone was removed from the relay** | Usually 30 days without contact | Enter the enrollment secret, tap **Save Bark Settings**, open Bark once, turn on **Immediate Push Badges** and sign in to each account |
 | No sign of new mail at all | Automation, signature or push setup | Check the automation, then that Rook still opens, then **Send Test Push** |
+
+### Why turning push on failed
+
+For HTTP 400 and 502, the relay's log has a line with `"event":"push_setup_failed"`. It names the `provider` (`gmail` or `graph`, which is Outlook), the `step`, the `reason` and, if the failure came from the provider's answer, its HTTP status as `providerStatus`. It holds no address, token or ID.
+
+| `reason` | Meaning | Fix |
+| --- | --- | --- |
+| `webhook_check_failed` | Microsoft tried to reach the relay and got no valid answer | Check `WORKER_BASE_URL`. Then look for a firewall or bot rule in front of the relay, for example in Cloudflare's **Security Events**: Microsoft's request has no user agent |
+| `topic_check_failed` | Google could not use the Pub/Sub topic | Check `GMAIL_PUBSUB_TOPIC` and the Publisher role |
+| `api_disabled` | The Gmail API is off | Enable it in Project 2 |
+| `not_configured` | `GMAIL_PUBSUB_TOPIC` or `WORKER_BASE_URL` is empty | Set it in `worker/wrangler.local.toml` and deploy |
+| `already_exists` | Microsoft still has a subscription for this mailbox | If another iPhone gets push for this mailbox, turn push off there first. Otherwise try again, and if it stays, wait up to 4 days, until the old one ends |
+| `invalid_grant` | The provider refused the sign-in code | Tap **Retry Setup** or **Re-authorize**. If it stays, check the redirect address |
+| `rate_limited`, `provider_error`, `no_answer`, `invalid_response` | The provider was busy, down or unreachable | Try again later |
+| `google_token_exchange_failed`, `microsoft_token_exchange_failed` | The provider refused the relay's sign-in | `providerStatus` 401 usually means a wrong client secret, 400 a wrong redirect address. For 429 or 500 and above, try again later |
+| `google_oauth_not_configured`, `microsoft_oauth_not_configured` | The relay's client ID or client secret is missing | Set both (Part 3), then deploy |
+| `invalid_redirect_uri` | The app and the relay use different redirect addresses | Compare them with `worker/wrangler.local.toml` |
+| `unexpected` | Usually a missing or wrong setting | Check that all secrets are uploaded and that `APNS_HOST` is unchanged |
+| Anything else | A rarer cause | Look at `step` and, if there is one, `providerStatus` |
+
+A line with `"event":"provider_cleanup_failed"` means the relay could not remove something it no longer needs, such as an old subscription. By itself it does not stop push, but an old Outlook subscription can lead to `already_exists`.
 
 ## Safety notes
 

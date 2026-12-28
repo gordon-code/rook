@@ -1,5 +1,6 @@
 import type { ApnsAuthDO } from "./do/ApnsAuthDO";
 import type { UserRelayDO } from "./do/UserRelayDO";
+import type { FailureReason, SetupStep } from "./providers/failure";
 
 export type ProviderKind = "gmail" | "graph";
 
@@ -98,6 +99,8 @@ export type RegisterAccountResult =
       ok: false;
       status: 400 | 401 | 403 | 409 | 502;
       error: string;
+      step?: SetupStep;
+      reason?: FailureReason;
     };
 
 export type GraphLifecycleEvent =

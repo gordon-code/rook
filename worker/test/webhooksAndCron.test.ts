@@ -35,6 +35,7 @@ import type { Env } from "../src/types";
 
 const typedEnv = env as unknown as Env;
 const textEncoder = new TextEncoder();
+const realFetch = globalThis.fetch;
 
 function getUrl(input: RequestInfo | URL): string {
   if (typeof input === "string") {
@@ -2331,5 +2332,600 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
       expect(after?.key_version).toBe(2);
       expect(after?.enc_refresh_token).not.toBe(v1Encrypted.ciphertext);
     });
+  });
+});
+
+describe("failed push setup", () => {
+  const ADDRESS = "private.person@example.com";
+  const ACCESS_TOKEN = "at-very-private-access-token";
+  const REFRESH_TOKEN = "rt-very-private-refresh-token";
+  const AUTH_CODE = "very-private-auth-code";
+  const SUBJECT = "a1b2c3d4-private-subject";
+  const VERIFIER = "v".repeat(43);
+  const BODY_MARKER = "BODYMARKER";
+  const OLD_SUBSCRIPTION = "old-private-subscription";
+  const RELAY_HOST = "dev-relay.example.com";
+  const SUBSCRIPTIONS = "https://graph.microsoft.com/v1.0/subscriptions";
+  const WATCH = "https://gmail.googleapis.com/gmail/v1/users/me/watch";
+  const INBOX_LABEL = "https://gmail.googleapis.com/gmail/v1/users/me/labels/INBOX";
+
+  let logs: string[] = [];
+
+  beforeEach(async () => {
+    await typedEnv.DB.exec(
+      "DELETE FROM device_public_keys; DELETE FROM webhook_routes; DELETE FROM replay_nonces;",
+    );
+    logs = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => {
+      logs.push(line);
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  type Answer = () => Response | Promise<Response>;
+
+  /** Providers that accept everything, except for the given answers by URL prefix. */
+  function mockProviders(answers: Record<string, Answer>): void {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = getUrl(input);
+      for (const [prefix, answer] of Object.entries(answers)) {
+        if (url.startsWith(prefix)) {
+          return answer();
+        }
+      }
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      if (url === "https://oauth2.googleapis.com/token") {
+        return Response.json({
+          access_token: ACCESS_TOKEN,
+          refresh_token: REFRESH_TOKEN,
+          scope: "https://www.googleapis.com/auth/gmail.metadata openid email",
+          id_token: makeUnsignedJwt({
+            iss: "https://accounts.google.com",
+            aud: typedEnv.GOOGLE_WORKER_CLIENT_ID,
+            sub: SUBJECT,
+            email: ADDRESS,
+            email_verified: true,
+            exp,
+          }),
+        });
+      }
+      if (url.startsWith("https://login.microsoftonline.com/")) {
+        return Response.json({
+          access_token: ACCESS_TOKEN,
+          refresh_token: REFRESH_TOKEN,
+          scope: "Mail.ReadBasic offline_access openid profile email",
+          id_token: makeUnsignedJwt({
+            iss: "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+            aud: typedEnv.MICROSOFT_WORKER_CLIENT_ID,
+            oid: SUBJECT,
+            email: ADDRESS,
+            exp,
+          }),
+        });
+      }
+      if (url.endsWith("/profile")) {
+        return Response.json({ emailAddress: ADDRESS });
+      }
+      if (url === WATCH) {
+        return Response.json({ historyId: "1", expiration: String((exp + 86_400) * 1000) });
+      }
+      if (url === INBOX_LABEL) {
+        return Response.json({ messagesUnread: 1 });
+      }
+      if (url === SUBSCRIPTIONS) {
+        return Response.json({ id: OLD_SUBSCRIPTION }, { status: 201 });
+      }
+      if (url.startsWith("https://graph.microsoft.com/v1.0/me/")) {
+        return Response.json({ unreadItemCount: 1 });
+      }
+      return new Response(null, { status: 204 });
+    });
+  }
+
+  /** An error answer that repeats everything private the relay sent or knows. */
+  function errorAnswer(status: number, error: Record<string, unknown> = {}): Answer {
+    const leak = [
+      BODY_MARKER,
+      ADDRESS,
+      ACCESS_TOKEN,
+      REFRESH_TOKEN,
+      SUBJECT,
+      `https://${RELAY_HOST}/webhooks/graph`,
+      typedEnv.GMAIL_PUBSUB_TOPIC,
+    ].join(" ");
+    const known = typeof error["message"] === "string" ? error["message"] : "";
+    return () =>
+      Response.json(
+        { error: { code: leak, status: leak, ...error, message: `${known} ${leak}` } },
+        { status },
+      );
+  }
+
+  async function enroll(
+    provider: "gmail" | "graph",
+    device?: Awaited<ReturnType<typeof createSignedDeviceContext>>,
+    account?: string,
+  ) {
+    const signer = device ?? (await createSignedDeviceContext(`dev-${crypto.randomUUID()}`));
+    const accountId = account ?? `acct-${signer.deviceId}`;
+    const response = await worker.fetch(
+      await signer.signRequest(
+        "POST",
+        "/v1/accounts",
+        JSON.stringify({
+          accountId,
+          provider,
+          expectedProviderSubject: SUBJECT,
+          authCode: AUTH_CODE,
+          codeVerifier: VERIFIER,
+          redirectUri:
+            provider === "gmail"
+              ? typedEnv.ALLOWED_GOOGLE_REDIRECT_URI
+              : typedEnv.ALLOWED_MICROSOFT_REDIRECT_URI,
+        }),
+      ),
+      typedEnv,
+    );
+    return { device: signer, accountId, status: response.status, text: await response.text() };
+  }
+
+  function expectNothingPrivate(output: string, accountId: string, deviceId: string): void {
+    for (const secret of [
+      BODY_MARKER,
+      ADDRESS,
+      ACCESS_TOKEN,
+      REFRESH_TOKEN,
+      AUTH_CODE,
+      SUBJECT,
+      VERIFIER,
+      OLD_SUBSCRIPTION,
+      RELAY_HOST,
+      "/webhooks/",
+      "projects/",
+      accountId,
+      deviceId,
+    ]) {
+      expect(output).not.toContain(secret);
+    }
+  }
+
+  /** Each log line without its timestamp, in the exact form it was written. */
+  function loggedLines(): unknown[] {
+    return logs.map((line) => {
+      const { ts, ...rest } = JSON.parse(line) as Record<string, unknown>;
+      expect(typeof ts).toBe("string");
+      return rest;
+    });
+  }
+
+  function setupLine(provider: string, step: string, reason: string, providerStatus?: number) {
+    return {
+      type: "security_audit",
+      event: "push_setup_failed",
+      outcome: "error",
+      provider,
+      reason,
+      step,
+      ...(providerStatus === undefined ? {} : { providerStatus }),
+    };
+  }
+
+  const cases: [string, "gmail" | "graph", string, string, Answer, string, number?][] = [
+    [
+      "Microsoft cannot validate the webhook",
+      "graph",
+      SUBSCRIPTIONS,
+      "subscription",
+      errorAnswer(400, {
+        code: "ValidationError",
+        message: "Subscription validation request failed. Must respond with 200 OK.",
+      }),
+      "webhook_check_failed",
+      400,
+    ],
+    [
+      "Microsoft words the failed webhook check differently",
+      "graph",
+      SUBSCRIPTIONS,
+      "subscription",
+      errorAnswer(400, {
+        code: "ValidationError",
+        message: "The request is invalid due to validation error.",
+      }),
+      "webhook_check_failed",
+      400,
+    ],
+    [
+      "Microsoft uses its older code for the failed webhook check",
+      "graph",
+      SUBSCRIPTIONS,
+      "subscription",
+      errorAnswer(400, {
+        code: "InvalidRequest",
+        message: "Subscription validation request failed.",
+      }),
+      "webhook_check_failed",
+      400,
+    ],
+    ["the subscription exists", "graph", SUBSCRIPTIONS, "subscription", errorAnswer(409), "already_exists", 409],
+    ["Microsoft refuses the token", "graph", SUBSCRIPTIONS, "subscription", errorAnswer(401), "unauthorized", 401],
+    ["Microsoft limits requests", "graph", SUBSCRIPTIONS, "subscription", errorAnswer(429), "rate_limited", 429],
+    ["Microsoft is down", "graph", SUBSCRIPTIONS, "subscription", errorAnswer(503), "provider_error", 503],
+    [
+      "Microsoft answers without JSON",
+      "graph",
+      SUBSCRIPTIONS,
+      "subscription",
+      () => new Response(`${BODY_MARKER} ${ADDRESS}`, { status: 201 }),
+      "invalid_response",
+      201,
+    ],
+    [
+      "Microsoft answers with an unusable ID",
+      "graph",
+      SUBSCRIPTIONS,
+      "subscription",
+      () => Response.json({ id: `${BODY_MARKER} ${ADDRESS}` }, { status: 201 }),
+      "invalid_response",
+      201,
+    ],
+    [
+      "Microsoft is unreachable",
+      "graph",
+      SUBSCRIPTIONS,
+      "subscription",
+      () => {
+        throw new Error(`Network connection lost. ${BODY_MARKER} https://${RELAY_HOST}`);
+      },
+      "no_answer",
+    ],
+    [
+      "the runtime itself reports a refused connection",
+      "graph",
+      SUBSCRIPTIONS,
+      "subscription",
+      () => realFetch("http://127.0.0.1:1/"),
+      "no_answer",
+    ],
+    [
+      "Microsoft answers with a redirect",
+      "graph",
+      SUBSCRIPTIONS,
+      "subscription",
+      () =>
+        new Response(null, { status: 302, headers: { Location: `https://${RELAY_HOST}/` } }),
+      "unexpected",
+    ],
+    [
+      "the Outlook unread count fails",
+      "graph",
+      "https://graph.microsoft.com/v1.0/me/",
+      "unread_count",
+      errorAnswer(403),
+      "forbidden",
+      403,
+    ],
+    [
+      "Google cannot publish to the topic",
+      "gmail",
+      WATCH,
+      "watch",
+      errorAnswer(403, { message: "Error sending test message to Cloud PubSub" }),
+      "topic_check_failed",
+      403,
+    ],
+    [
+      "the Gmail API is switched off",
+      "gmail",
+      WATCH,
+      "watch",
+      errorAnswer(403, { errors: [{ reason: "accessNotConfigured" }] }),
+      "api_disabled",
+      403,
+    ],
+    [
+      "the Gmail API is switched off, in Google's newer error format",
+      "gmail",
+      WATCH,
+      "watch",
+      errorAnswer(403, { details: [{ reason: "SERVICE_DISABLED" }] }),
+      "api_disabled",
+      403,
+    ],
+    [
+      "the topic belongs to another project",
+      "gmail",
+      WATCH,
+      "watch",
+      errorAnswer(400, { message: "Invalid topicName does not match the project" }),
+      "topic_check_failed",
+      400,
+    ],
+    [
+      "Google limits requests with a 403",
+      "gmail",
+      WATCH,
+      "watch",
+      errorAnswer(403, { errors: [{ reason: "userRateLimitExceeded" }] }),
+      "rate_limited",
+      403,
+    ],
+    [
+      "Google's error is not JSON",
+      "gmail",
+      WATCH,
+      "watch",
+      () => new Response(`<html>${BODY_MARKER} ${ADDRESS}</html>`, { status: 404 }),
+      "rejected",
+      404,
+    ],
+    [
+      "the Gmail unread count has no number",
+      "gmail",
+      INBOX_LABEL,
+      "unread_count",
+      () => Response.json({ messagesUnread: BODY_MARKER }),
+      "invalid_response",
+      200,
+    ],
+  ];
+
+  it.each(cases)(
+    "logs one line and tells the app when %s",
+    async (_name, provider, url, step, answer, reason, providerStatus) => {
+      mockProviders({ [url]: answer });
+      const result = await enroll(provider);
+
+      expect(result.status).toBe(502);
+      expect(JSON.parse(result.text)).toEqual({ error: "provider_setup_failed", step, reason });
+      expect(loggedLines()).toEqual([setupLine(provider, step, reason, providerStatus)]);
+      expectNothingPrivate(logs.join("\n") + result.text, result.accountId, result.device.deviceId);
+    },
+  );
+
+  it.each([
+    [INBOX_LABEL, WATCH],
+    [WATCH, INBOX_LABEL],
+  ] as const)("logs both failures and tells the app about the watch when %s fails first", async (first, second) => {
+    const statuses = { [WATCH]: 403, [INBOX_LABEL]: 500 };
+    mockProviders({
+      [first]: errorAnswer(statuses[first]),
+      [second]: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return errorAnswer(statuses[second])();
+      },
+    });
+    const result = await enroll("gmail");
+
+    expect(JSON.parse(result.text)).toEqual({
+      error: "provider_setup_failed",
+      step: "watch",
+      reason: "forbidden",
+    });
+    const lines = [
+      setupLine("gmail", "watch", "forbidden", 403),
+      setupLine("gmail", "unread_count", "provider_error", 500),
+    ];
+    expect(loggedLines()).toEqual(first === WATCH ? lines : lines.reverse());
+  });
+
+  it("removes the subscription of the sign-in that loses a race for one mailbox", async () => {
+    const deleted: string[] = [];
+    let created = 0;
+    let bothCreated = (): void => undefined;
+    const reached = new Promise<void>((resolve) => {
+      bothCreated = resolve;
+    });
+    mockProviders({
+      [`${SUBSCRIPTIONS}/`]: () => {
+        deleted.push(getUrl(vi.mocked(globalThis.fetch).mock.lastCall?.[0] ?? ""));
+        return errorAnswer(403)();
+      },
+      [SUBSCRIPTIONS]: async () => {
+        created += 1;
+        const id = `subscription-${String(created)}`;
+        if (created === 2) {
+          bothCreated();
+        }
+        await reached;
+        return Response.json({ id }, { status: 201 });
+      },
+    });
+    const device = await createSignedDeviceContext(`dev-${crypto.randomUUID()}`);
+    const results = await Promise.all([
+      enroll("graph", device, "acct-one"),
+      enroll("graph", device, "acct-two"),
+    ]);
+
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    const kept = await typedEnv.DB.prepare("SELECT lookup_key FROM webhook_routes").first<{
+      lookup_key: string;
+    }>();
+    const lost = kept?.lookup_key === "subscription-1" ? "subscription-2" : "subscription-1";
+    expect(deleted).toEqual([`${SUBSCRIPTIONS}/${lost}`]);
+    expect(loggedLines()).toMatchObject([
+      { event: "provider_cleanup_failed", step: "subscription_delete", reason: "forbidden" },
+    ]);
+  });
+
+  it("removes the new subscription of a device that was retired meanwhile", async () => {
+    const deviceId = `dev-${crypto.randomUUID()}`;
+    const deleted: string[] = [];
+    let reachedInbox = (): void => undefined;
+    const reached = new Promise<void>((resolve) => {
+      reachedInbox = resolve;
+    });
+    let release = (): void => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockProviders({
+      [`${SUBSCRIPTIONS}/`]: () => {
+        deleted.push(getUrl(vi.mocked(globalThis.fetch).mock.lastCall?.[0] ?? ""));
+        return new Response(null, { status: 204 });
+      },
+      "https://graph.microsoft.com/v1.0/me/": async () => {
+        reachedInbox();
+        await released;
+        return Response.json({ unreadItemCount: 1 });
+      },
+    });
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(deviceId));
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      const pending = instance.registerAccount({
+        deviceId,
+        accountId: "acct",
+        provider: "graph",
+        expectedProviderSubject: SUBJECT,
+        authCode: AUTH_CODE,
+        codeVerifier: VERIFIER,
+        redirectUri: typedEnv.ALLOWED_MICROSOFT_REDIRECT_URI ?? "",
+      });
+      await reached;
+      await instance.teardownDevice(deviceId);
+      release();
+      expect(await pending).toEqual({ ok: false, status: 401, error: "unknown_device" });
+    });
+    expect(deleted).toEqual([`${SUBSCRIPTIONS}/${OLD_SUBSCRIPTION}`]);
+  });
+
+  it.each([
+    ["gmail", "GMAIL_PUBSUB_TOPIC", "watch", "not_configured"],
+    ["graph", "WORKER_BASE_URL", "subscription", "not_configured"],
+    ["gmail", "WEBHOOK_LOOKUP_HMAC_KEY", "lookup_key", "unexpected"],
+  ] as const)("reports a %s setup without %s", async (provider, name, step, reason) => {
+    mockProviders({});
+    const deviceId = `dev-${crypto.randomUUID()}`;
+    const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(deviceId));
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      const target = instance as unknown as { env: Env };
+      const original = target.env;
+      target.env = { ...original, [name]: "" };
+      try {
+        const result = await instance.registerAccount({
+          deviceId,
+          accountId: "acct",
+          provider,
+          expectedProviderSubject: SUBJECT,
+          authCode: AUTH_CODE,
+          codeVerifier: VERIFIER,
+          redirectUri:
+            (provider === "gmail"
+              ? typedEnv.ALLOWED_GOOGLE_REDIRECT_URI
+              : typedEnv.ALLOWED_MICROSOFT_REDIRECT_URI) ?? "",
+        });
+        expect(result).toMatchObject({ status: 502, step, reason });
+      } finally {
+        target.env = original;
+      }
+    });
+    expect(loggedLines()).toEqual([setupLine(provider, step, reason)]);
+  });
+
+  it.each([
+    ["gmail", "https://oauth2.googleapis.com/token", 401, "google_token_exchange_failed"],
+    ["graph", "https://login.microsoftonline.com/", 401, "microsoft_token_exchange_failed"],
+  ] as const)("logs why the %s sign-in failed and answers as before", async (provider, url, status, code) => {
+    mockProviders({ [url]: errorAnswer(status) });
+    const refused = await enroll(provider);
+    expect([refused.status, JSON.parse(refused.text)]).toEqual([400, { error: code }]);
+
+    vi.mocked(globalThis.fetch).mockRestore();
+    mockProviders({ [url]: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
+    const expired = await enroll(provider);
+    expect([expired.status, JSON.parse(expired.text)]).toEqual([400, { error: "invalid_grant" }]);
+
+    vi.mocked(globalThis.fetch).mockRestore();
+    mockProviders({ [url]: () => {
+        throw new Error(`Network connection lost. ${BODY_MARKER} ${AUTH_CODE}`);
+      } });
+    const offline = await enroll(provider);
+    vi.mocked(globalThis.fetch).mockRestore();
+    mockProviders({ [url]: () => new Response(`<html>${BODY_MARKER} ${ADDRESS}</html>`) });
+    const garbled = await enroll(provider);
+    expect([offline.status, JSON.parse(offline.text)]).toEqual([
+      502,
+      { error: "oauth_exchange_error", step: "sign_in", reason: "no_answer" },
+    ]);
+
+    expect(loggedLines()).toEqual([
+      setupLine(provider, "sign_in", code, status),
+      setupLine(provider, "sign_in", "invalid_grant", 400),
+      setupLine(provider, "sign_in", "no_answer"),
+      setupLine(provider, "sign_in", "invalid_response", 200),
+    ]);
+    expect([garbled.status, JSON.parse(garbled.text)]).toEqual([
+      502,
+      { error: "oauth_exchange_error", step: "sign_in", reason: "invalid_response" },
+    ]);
+    for (const { accountId, device, text } of [refused, expired, offline, garbled]) {
+      expectNothingPrivate(logs.join("\n") + text, accountId, device.deviceId);
+    }
+  });
+
+  it("names a switched-off Gmail API, which fails the first Gmail call", async () => {
+    mockProviders({
+      "https://gmail.googleapis.com/": errorAnswer(403, {
+        errors: [{ reason: "accessNotConfigured" }],
+        details: [{ reason: "SERVICE_DISABLED" }],
+      }),
+    });
+    const result = await enroll("gmail");
+
+    expect(result.status).toBe(502);
+    expect(JSON.parse(result.text)).toEqual({
+      error: "gmail_profile_fetch_failed",
+      step: "sign_in",
+      reason: "api_disabled",
+    });
+    expect(loggedLines()).toEqual([setupLine("gmail", "sign_in", "api_disabled", 403)]);
+    expectNothingPrivate(logs.join("\n") + result.text, result.accountId, result.device.deviceId);
+  });
+
+  it("removes the new subscription when only the unread count fails", async () => {
+    const deleted: string[] = [];
+    mockProviders({
+      "https://graph.microsoft.com/v1.0/me/": errorAnswer(503),
+      [`${SUBSCRIPTIONS}/`]: () => {
+        deleted.push(getUrl(vi.mocked(globalThis.fetch).mock.lastCall?.[0] ?? ""));
+        return new Response(null, { status: 204 });
+      },
+    });
+    const result = await enroll("graph");
+
+    expect(JSON.parse(result.text)).toMatchObject({
+      step: "unread_count",
+      reason: "provider_error",
+    });
+    expect(deleted).toEqual([`${SUBSCRIPTIONS}/${OLD_SUBSCRIPTION}`]);
+    expect(loggedLines()).toEqual([setupLine("graph", "unread_count", "provider_error", 503)]);
+  });
+
+  it("logs a failed removal of the old subscription and still enrolls", async () => {
+    mockProviders({});
+    const first = await enroll("graph");
+    expect(first.status).toBe(200);
+    expect(logs).toEqual([]);
+
+    vi.mocked(globalThis.fetch).mockRestore();
+    mockProviders({ [`${SUBSCRIPTIONS}/`]: errorAnswer(403) });
+    const second = await enroll("graph", first.device);
+
+    expect(second.status).toBe(200);
+    expect(loggedLines()).toEqual([
+      {
+        type: "security_audit",
+        event: "provider_cleanup_failed",
+        outcome: "error",
+        provider: "graph",
+        reason: "forbidden",
+        step: "subscription_delete",
+        providerStatus: 403,
+      },
+    ]);
+    expectNothingPrivate(logs.join("\n"), second.accountId, second.device.deviceId);
   });
 });
