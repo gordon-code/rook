@@ -284,13 +284,15 @@ public struct SettingsView: View {
         startAccountsObservation()
       }
       .onChange(of: scenePhase) { _, newPhase in
-        // Suspending the database in the middle of an update ends an observation for good.
-        if newPhase == .active {
+        // Suspending the database in the middle of an update ends an observation for good. Behind
+        // another screen none is running, and one started there would outlive Settings.
+        if newPhase == .active, accountsObservation != nil {
           startAccountsObservation()
         }
       }
       .onDisappear {
         accountsObservation?.cancel()
+        accountsObservation = nil
       }
       // Sync and relay replies change push settings while this screen is open. Only the saved
       // state is re-read, so typed values stay as they are.

@@ -27,9 +27,11 @@ NOTICES = Path("ios/App/Resources/ThirdPartyNotices.txt")
 sections: dict[str, bool] = {}
 heading = None
 for paragraph in NOTICES.read_bytes().decode("utf-8").strip("\n").split("\n\n"):
-    if paragraph.startswith("== "):
+    if paragraph.startswith("== ") and "\n" not in paragraph:
         heading = paragraph.removeprefix("== ").lower()
         sections[heading] = False
+    elif "\n== " in f"\n{paragraph}":
+        sys.exit(f"error: {NOTICES}: put exactly one blank line around the heading in {paragraph[:80]!r}")
     elif heading is not None and paragraph.strip() and not paragraph.strip().startswith("https://"):
         sections[heading] = True
 
