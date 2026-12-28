@@ -304,6 +304,33 @@ final class RookUITests: XCTestCase {
     XCTAssertTrue(app.staticTexts["Not saved yet"].exists)
   }
 
+  // MARK: - Flow 8: App Version & Licences
+
+  func testFlow8AboutShowsVersionAndLicences() {
+    waitForInboxReady()
+    app.buttons["settings-button"].tap()
+
+    let licences = app.buttons["settings-licences-link"]
+    XCTAssertTrue(scrollUntilHittable(licences, direction: .up, maxSwipes: 8))
+    let version = app.staticTexts["settings-version"]
+    XCTAssertTrue(version.exists)
+    XCTAssertNotNil(version.label.wholeMatch(of: /Version \d+(\.\d+)*/), version.label)
+
+    licences.tap()
+    XCTAssertTrue(app.navigationBars["Licences"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["GRDB.swift"].waitForExistence(timeout: 5))
+    let swiftSoupCopyright = app.staticTexts.matching(
+      NSPredicate(format: "label CONTAINS 'Nabil Chatbi'")
+    ).firstMatch
+    for _ in 0..<5 where !swiftSoupCopyright.exists {
+      app.swipeUp(velocity: .slow)
+    }
+    XCTAssertTrue(swiftSoupCopyright.exists)
+
+    app.navigationBars["Licences"].buttons.element(boundBy: 0).tap()
+    XCTAssertTrue(licences.waitForExistence(timeout: 5))
+  }
+
   private enum ScrollDirection {
     case up
     case down

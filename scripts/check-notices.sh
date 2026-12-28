@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Fails when a Swift package the app ships has no section in the third-party notices.
+#
+# Every package identity in ios/Packages/*/Package.resolved needs a "== <identity>" heading,
+# in any case, with text below it. Copy that text from the pinned revision's licence file, with
+# each paragraph on one line so that it wraps on a phone. Add a section for any code by others
+# that the package carries in its own sources; this script can't see that.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+if command -v uv >/dev/null; then
+  python=(uv run --no-project --quiet --python ">=3.11" python3)
+else
+  python=(python3)
+fi
+
+"${python[@]}" - <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+NOTICES = Path("ios/App/Resources/ThirdPartyNotices.txt")
+
+sections: dict[str, bool] = {}
+heading = None
+for line in NOTICES.read_text(encoding="utf-8").splitlines():
+    if line.startswith("== "):
+        heading = line.removeprefix("== ").strip().lower()
+        sections[heading] = False
+    elif heading is not None and line.strip():
+        sections[heading] = True
+
+resolved = sorted(Path("ios/Packages").glob("*/Package.resolved"))
+if not resolved:
+    sys.exit("error: no Package.resolved under ios/Packages")
+
+missing = [
+    f"{path}: {pin['identity']}"
+    for path in resolved
+    for pin in json.loads(path.read_text(encoding="utf-8"))["pins"]
+    if not sections.get(pin["identity"].lower())
+]
+if missing:
+    print(f"{NOTICES} has no licence text for:", file=sys.stderr)
+    for entry in missing:
+        print(f"  {entry}", file=sys.stderr)
+    sys.exit(1)
+PYTHON
+
+echo "Third-party notice checks passed"

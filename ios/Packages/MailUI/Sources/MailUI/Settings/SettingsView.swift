@@ -262,6 +262,8 @@ public struct SettingsView: View {
             "Block Trackers & Pixels strips 1x1 tracking pixels and known open-tracking URLs while preserving regular images."
           )
         }
+
+        aboutSection
       }
       .navigationTitle("Settings")
       .navigationBarTitleDisplayMode(.inline)
@@ -360,6 +362,23 @@ public struct SettingsView: View {
         Text(errorMessage ?? "")
       }
     }
+  }
+
+  // MARK: - About
+
+  private var aboutSection: some View {
+    Section("About") {
+      Text("Version \(appVersion)")
+        .accessibilityIdentifier("settings-version")
+      NavigationLink("Licences") {
+        LicencesView()
+      }
+      .accessibilityIdentifier("settings-licences-link")
+    }
+  }
+
+  private var appVersion: String {
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
   }
 
   // MARK: - Bark Push
@@ -747,5 +766,47 @@ public struct SettingsView: View {
       errorMessage = error.localizedDescription
     }
     refreshPushState()
+  }
+}
+
+/// Shows the licence texts of the software Rook contains, from the app's `ThirdPartyNotices.txt`.
+private struct LicencesView: View {
+  private static let headingPrefix = "== "
+
+  /// One view per paragraph, because a single text this long can be too tall to draw.
+  @State private var paragraphs: [String] = []
+
+  var body: some View {
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 12) {
+        ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+          if paragraph.hasPrefix(Self.headingPrefix) {
+            Text(verbatim: String(paragraph.dropFirst(Self.headingPrefix.count)))
+              .font(.headline)
+              .padding(.top, 12)
+              .accessibilityAddTraits(.isHeader)
+          } else {
+            Text(verbatim: paragraph)
+              .font(.footnote)
+              .textSelection(.enabled)
+          }
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding()
+    }
+    .navigationTitle("Licences")
+    .navigationBarTitleDisplayMode(.inline)
+    .onAppear { paragraphs = Self.loadParagraphs() }
+  }
+
+  private static func loadParagraphs() -> [String] {
+    guard
+      let url = Bundle.main.url(forResource: "ThirdPartyNotices", withExtension: "txt"),
+      let text = try? String(contentsOf: url, encoding: .utf8)
+    else {
+      return ["The licence texts are missing from this copy of Rook."]
+    }
+    return text.trimmingCharacters(in: .newlines).components(separatedBy: "\n\n")
   }
 }

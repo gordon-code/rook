@@ -39,6 +39,8 @@ jobs:
         run: ./scripts/check-placeholders.sh
       - name: Check web views keep a non-persistent data store
         run: ./scripts/check-webkit-store.sh
+      - name: Check every shipped package has its licence text
+        run: ./scripts/check-notices.sh
       # Offline scans: never add --validate or --analyze, which send findings to provider APIs.
       - name: Scan commits for secrets
         env:
