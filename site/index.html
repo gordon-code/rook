@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rook: a mail app for iPhone</title>
+  <meta name="description" content="Rook is an open source mail app for iPhone. It works with Gmail, Google Workspace and personal Outlook.com accounts.">
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header>
+    <a class="brand" href="index.html" aria-current="page"><img src="icon.svg" alt="" width="36" height="36">Rook</a>
+    <nav aria-label="Main">
+      <ul>
+        <li><a href="privacy.html">Privacy policy</a></li>
+        <li><a href="https://github.com/gordon-code/rook">Source code</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="content" tabindex="-1">
+    <h1>A mail app for iPhone that keeps your mail between you and your provider</h1>
+    <p>Rook reads and sends mail with Gmail, Google Workspace and personal Outlook.com accounts. It talks directly to Google and Microsoft. No server of ours is in between.</p>
+
+    <h2>What Rook does</h2>
+    <ul>
+      <li>Shows your mail, and lets you search it, write, reply and add attachments.</li>
+      <li>Archives, deletes and marks mail as read or unread, also with a swipe.</li>
+      <li>Keeps the mail you have opened on your iPhone, so you can read it again offline.</li>
+      <li>Blocks many tracking pixels and some known tracking addresses in mail. You can also block all remote images.</li>
+      <li>Shows your unread count as a push badge, if you want it. This needs a small server of your own and the free app Bark. On iOS 27 or later, the count can appear on Rook's own icon; before that, it appears on Bark's.</li>
+    </ul>
+    <p>Rook has no ads and contains no tracking code.</p>
+
+    <h2>Why Rook asks for access to your mail</h2>
+    <p>You sign in on Google's or Microsoft's own page, and Rook never sees your password. Rook asks for permission to read, change and send mail, because that is what a mail app does. It uses this access only for the functions above. The <a href="privacy.html">privacy policy</a> says exactly what is stored and where.</p>
+
+    <h2>How to install it</h2>
+    <p>Rook is not in the App Store. You install it with a free Apple ID, and you set up your own Google or Microsoft sign-in for it. With a free Apple ID, the app stops opening after 7 days until you renew it. You need an iPhone with iOS 18 or later, and for now a Mac with Xcode 26 or later to build it.</p>
+    <p>The <a href="https://github.com/gordon-code/rook/blob/main/docs/bark-install-guide.md">install guide</a> takes you through every step.</p>
+
+    <h2>Open source</h2>
+    <p>All of Rook's code is public under the Apache License 2.0, both the app and the push server. You can read it, check it and change it in the <a href="https://github.com/gordon-code/rook">GitHub repository</a>. Questions and bug reports are welcome as <a href="https://github.com/gordon-code/rook/issues">GitHub issues</a>.</p>
+  </main>
+
+  <footer>
+    <p>Rook is made by Gordon Code LLC. It is not made or endorsed by Google, Microsoft, Apple or Bark.</p>
+  </footer>
+</body>
+</html>
