@@ -322,10 +322,10 @@ final class RookUITests: XCTestCase {
     let swiftSoupCopyright = app.staticTexts.matching(
       NSPredicate(format: "label CONTAINS 'Nabil Chatbi'")
     ).firstMatch
-    for _ in 0..<5 where !swiftSoupCopyright.exists {
+    for _ in 0..<5 where !swiftSoupCopyright.waitForExistence(timeout: 1) {
       app.swipeUp(velocity: .slow)
     }
-    XCTAssertTrue(swiftSoupCopyright.exists)
+    XCTAssertTrue(swiftSoupCopyright.waitForExistence(timeout: 5))
 
     app.navigationBars["Licences"].buttons.element(boundBy: 0).tap()
     XCTAssertTrue(licences.waitForExistence(timeout: 5))

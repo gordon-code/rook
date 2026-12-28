@@ -2,9 +2,9 @@
 # Fails when a Swift package the app ships has no section in the third-party notices.
 #
 # Every package identity in ios/Packages/*/Package.resolved needs a "== <identity>" heading,
-# in any case, with text below it. Copy that text from the pinned revision's licence file, with
-# each paragraph on one line so that it wraps on a phone. Add a section for any code by others
-# that the package carries in its own sources; this script can't see that.
+# in any case, with more than a link below it. Copy the text from the pinned revision's licence
+# file, with each paragraph on one line so that it wraps on a phone. Add a section for any code
+# by others that the package carries in its own sources; this script can't see that.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -22,13 +22,14 @@ from pathlib import Path
 
 NOTICES = Path("ios/App/Resources/ThirdPartyNotices.txt")
 
+# Read the way the app's licence screen reads it: a heading is a paragraph of its own.
 sections: dict[str, bool] = {}
 heading = None
-for line in NOTICES.read_text(encoding="utf-8").splitlines():
-    if line.startswith("== "):
-        heading = line.removeprefix("== ").strip().lower()
+for paragraph in NOTICES.read_text(encoding="utf-8").strip("\n").split("\n\n"):
+    if paragraph.startswith("== "):
+        heading = paragraph.removeprefix("== ").lower()
         sections[heading] = False
-    elif heading is not None and line.strip():
+    elif heading is not None and not paragraph.startswith("https://"):
         sections[heading] = True
 
 resolved = sorted(Path("ios/Packages").glob("*/Package.resolved"))
