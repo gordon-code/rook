@@ -45,8 +45,9 @@
 
     <h2>What is stored on your iPhone</h2>
     <ul>
-      <li><strong>Mail list and search:</strong> sender, recipients, subject, date and preview of loaded mail, the text of messages you opened, your drafts, and changes that still have to be sent.</li>
-      <li><strong>Message files:</strong> the messages you opened, pictures inside them, and files you attach to drafts.</li>
+      <li><strong>Your account details:</strong> mail address, name, account number, the addresses you can send from, and your unread count.</li>
+      <li><strong>Mail list and search:</strong> sender, recipients, subject, date, preview and attachment names of loaded mail, the text of conversations you opened or changed, your drafts, and changes that still have to be sent.</li>
+      <li><strong>Message files:</strong> the messages in conversations you opened, pictures and other files embedded in them, and files you attach to drafts.</li>
       <li><strong>Sign-ins:</strong> the access tokens from Google or Microsoft, in the iPhone's Keychain.</li>
       <li><strong>Push setup,</strong> if you use it: the keys for your relay and for Bark, also in the Keychain.</li>
       <li><strong>Settings,</strong> such as sort order and swipe actions.</li>
@@ -55,7 +56,7 @@
     <h3>How it is protected</h3>
     <ul>
       <li>iOS encrypts mail and sign-ins, as long as your iPhone has a passcode. Message files can be read only while your iPhone is unlocked.</li>
-      <li>After a restart, the mail list and the sign-ins cannot be read until you unlock your iPhone for the first time. After that, do not count on the lock screen alone to protect these two.</li>
+      <li>After a restart, everything under "Mail list and search", your account details and the sign-ins cannot be read until you unlock your iPhone for the first time. After that, do not count on the lock screen alone to protect them.</li>
       <li>Mail is left out of iPhone backups. Sign-ins cannot be moved to another device.</li>
       <li>Connections to Google, Microsoft and the relay are encrypted.</li>
       <li>Rook writes a few technical messages to the iPhone's own log. It filters mail addresses and tokens out of them, and does not send them anywhere.</li>
@@ -65,9 +66,9 @@
     <h3>Google and Microsoft</h3>
     <p>They hold your mailbox and see what Rook asks for, for example when you load mail, search or send. Drafts are saved in your mailbox too. Their own privacy policies apply.</p>
     <h3>Senders of mail with remote images</h3>
-    <p>Some mail contains images that are loaded from the sender's server. That server then sees your IP address and that the mail was opened. By default, Rook blocks tracking pixels and some known tracking addresses, but loads other images. To load none, open Rook's settings and set <strong>Remote Images</strong> to <strong>Block All</strong>. If you tap a link in a mail, the website you open sees your visit.</p>
+    <p>Some mail contains images that are loaded from the sender's server. That server then sees your IP address and that the mail was opened. By default, Rook blocks images that are marked as tiny or hidden, as most tracking pixels are, and some known tracking addresses. It loads other images, and some of those can still track you. To load none, open Rook's settings and set <strong>Remote Images</strong> to <strong>Block All</strong>. If you tap or hold a link in a mail, that website sees your visit.</p>
     <h3>Nobody else through the app</h3>
-    <p>Rook contains no code for analytics, advertising or crash reports. Without push badges, the app contacts only Google, Microsoft and the servers of remote images and links.</p>
+    <p>Rook contains no code for analytics, advertising or crash reports. Without push badges, Rook's code contacts only Google, Microsoft and the servers of remote images and links.</p>
 
     <h2>Push badges (optional)</h2>
     <p>Push badges are off until you set them up. You run the relay yourself, in your own Cloudflare account. We do not offer a relay to the public, and we have no access to yours. Whoever runs a relay holds its keys, so never use one from somebody you do not trust.</p>
@@ -81,7 +82,7 @@
       <li><strong>Your Bark setup:</strong> the encryption key and the push address of your iPhone, both encrypted, and scrambled forms of the push address and the Bark address.</li>
       <li><strong>One-time codes</strong> that protect against repeated requests. They are deleted daily.</li>
     </ul>
-    <p>It never stores senders, subjects or content of mail. It uses the IP address of a request to limit the number of requests, but does not save it in its database or log.</p>
+    <p>It never stores senders, subjects or content of mail. It uses the IP address of a request to limit the number of requests, but does not write it to its database or log.</p>
     <p>The relay's log holds technical events with the random IDs, the provider, the result, and a short fingerprint of the push address. It holds no mail, no mail addresses and no tokens. Cloudflare keeps it for up to 7 days.</p>
     <h3>Who is involved in a push</h3>
     <ul>
@@ -91,7 +92,7 @@
       <li><strong>Apple</strong> delivers the push. The unread count inside is encrypted, and Apple cannot read it. Apple sees your iPhone's push address, the time, the size, that the push is for Bark, and a fixed label, "rook-inbox".</li>
       <li><strong>Bark</strong> is a separate app by another developer. It decrypts the push on your iPhone and shows the unread count. It also holds the encryption key and the address of your relay. The push does not pass through a server of Bark's developer. But Bark comes with such a server, api.day.app, in its server list. Delete that entry before you allow notifications in Bark, or that server receives your push address too. The <a href="https://github.com/gordon-code/rook/blob/main/docs/bark-install-guide.md">install guide</a> shows how.</li>
     </ul>
-    <p>On iOS 27 or later, a Shortcuts automation can pass the count from Bark to Rook. This happens on your iPhone.</p>
+    <p>On iOS 27 or later, a Shortcuts automation can pass the count from Bark to Rook. This happens on your iPhone. Rook may then load new mail directly from Google or Microsoft, also while your iPhone is locked.</p>
 
     <h2>Google user data</h2>
     <p>The use of information received from Google Workspace scopes will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google User Data Policy</a>, including the <a href="https://developers.google.com/terms/api-services-user-data-policy#additional_requirements_for_specific_api_scopes">Limited Use requirements</a>.</p>
@@ -106,16 +107,16 @@
     </ul>
 
     <h2>How long data is kept, and how to delete it</h2>
-    <p>Data stays on your iPhone until you delete it. If a message is deleted in your mailbox, Rook removes it from the list and the search at a later sync. Files of a message you had opened stay in Rook's storage until you remove the account.</p>
+    <p>Data stays on your iPhone until you delete it. If a message is deleted in your mailbox, Rook normally removes it from the list and the search at a later sync. Some things can stay until you remove the account: files of messages you had opened, drafts you deleted or sent in another app, and Gmail messages that were deleted while you did not open Rook for a week or more.</p>
     <p>To delete everything, keep this order:</p>
     <ol>
-      <li><strong>Remove each account</strong> in Rook's settings, under <strong>Accounts</strong>. This deletes its mail, drafts and sign-in from your iPhone. Rook also asks Google to cancel the sign-in. Drafts already saved in your mailbox stay there.</li>
-      <li><strong>If you use push,</strong> tap <strong>Unregister Device</strong> under <strong>Bark Push</strong>. The relay then deletes your accounts, tokens and Bark setup, and keeps only the random ID of your iPhone and the date of removal. Then delete the relay's address in Bark.</li>
+      <li><strong>Remove each account</strong> in Rook's settings, under <strong>Accounts</strong>. This deletes its mail, drafts and sign-in from Rook. Single words can remain in the search file until you delete the app. Rook also asks Google to cancel the sign-in. Drafts already saved in your mailbox stay there. You may still be signed in to Google or Microsoft in Safari; sign out there if you want.</li>
+      <li><strong>If you use push,</strong> tap <strong>Unregister Device</strong> under <strong>Bark Push</strong>. The relay then deletes your accounts, tokens and Bark setup, and keeps only the random ID of your iPhone and the date of removal. Then delete Bark. If you use Bark for something else too, delete only the relay's address in its server list.</li>
       <li><strong>Delete the app.</strong> If you skip step 1, iOS can keep the sign-ins in the Keychain after the app is gone.</li>
       <li><strong>Check your account pages.</strong> Remove Rook and your relay from the apps with access to your <a href="https://myaccount.google.com/connections">Google account</a> or <a href="https://account.microsoft.com/privacy/app-access">Microsoft account</a>, if they are still listed. Rook cannot cancel a Microsoft sign-in for you, so do not skip this step for Outlook.com.</li>
-      <li><strong>If you no longer need the relay,</strong> delete it and its database in your Cloudflare account.</li>
+      <li><strong>If you no longer need the relay,</strong> delete it and its database in your Cloudflare account. You can also delete the Google project and the Microsoft app registrations you made for Rook.</li>
     </ol>
-    <p>Switching push badges off removes your accounts and the encryption key from the relay, but not the entry for your iPhone and its push address. Only step 2 does that. If you delete Rook without step 2, the relay removes your iPhone and its accounts by itself after about 30 days without contact. Cloudflare can restore older versions of the relay's data for up to 30 days after a change.</p>
+    <p>If you just switch push badges off, the relay deletes your accounts and the encryption key at once, your push address after about 14 days, and the entry for your iPhone after about 30 days without contact. If you delete Rook without step 2, the relay removes your iPhone and its accounts by itself after about 30 days without contact. Cloudflare can restore older versions of the relay's data for up to 30 days after a change.</p>
     <p>We hold none of your data, so there is nothing for us to delete.</p>
 
     <h2>This website</h2>
