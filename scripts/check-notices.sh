@@ -22,14 +22,15 @@ from pathlib import Path
 
 NOTICES = Path("ios/App/Resources/ThirdPartyNotices.txt")
 
-# Read the way the app's licence screen reads it: a heading is a paragraph of its own.
+# Read the way the app's licence screen reads it: a heading is a paragraph of its own, and
+# Windows line endings are not converted, so they fail here as they would there.
 sections: dict[str, bool] = {}
 heading = None
-for paragraph in NOTICES.read_text(encoding="utf-8").strip("\n").split("\n\n"):
+for paragraph in NOTICES.read_bytes().decode("utf-8").strip("\n").split("\n\n"):
     if paragraph.startswith("== "):
         heading = paragraph.removeprefix("== ").lower()
         sections[heading] = False
-    elif heading is not None and not paragraph.startswith("https://"):
+    elif heading is not None and paragraph.strip() and not paragraph.strip().startswith("https://"):
         sections[heading] = True
 
 resolved = sorted(Path("ios/Packages").glob("*/Package.resolved"))
