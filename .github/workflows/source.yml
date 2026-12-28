@@ -27,7 +27,8 @@ on:
 # Re-running only the deploy job of an old run still publishes that run's old list.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Without this, a newer run would cancel one that is still waiting, such as a manual start.
+  queue: max
 
 jobs:
   build:

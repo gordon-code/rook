@@ -55,6 +55,15 @@ function checkListing(listing) {
   }
 }
 
+function parseJSON(text, name) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    // Without the original message: it quotes the text, which could start a new log line.
+    throw new Error(`${name} is not valid JSON`, { cause: error });
+  }
+}
+
 function findAsset(release, name) {
   const asset = release.assets.find((candidate) => candidate.name === name);
   if (!asset) throw new Error(`has no ${name}`);
@@ -71,12 +80,7 @@ async function readManifest(release, readAsset) {
   if (createHash("sha256").update(content).digest("hex") !== asset.sha256) {
     throw new Error(`${MANIFEST_NAME} does not match its checksum on GitHub`);
   }
-  let manifest;
-  try {
-    manifest = JSON.parse(content);
-  } catch {
-    // Reported below together with other values that are not an object.
-  }
+  const manifest = parseJSON(content, MANIFEST_NAME);
   if (typeof manifest !== "object" || manifest === null) {
     throw new Error(`${MANIFEST_NAME} is not a JSON object`);
   }
@@ -172,28 +176,32 @@ async function callGitHub(path, accept = "application/vnd.github+json") {
   const headers = { Accept: accept, "X-GitHub-Api-Version": "2022-11-28" };
   if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   const base = process.env.GITHUB_API_URL ?? "https://api.github.com";
-  const response = await fetch(`${base}/repos/${REPOSITORY}/${path}`, {
-    headers,
-    signal: AbortSignal.timeout(30_000),
-  }).catch((error) => {
-    throw new Error(`No answer from GitHub for ${path}: ${error.cause?.message ?? error.message}`);
-  });
-  if (!response.ok) throw new Error(`GitHub answered ${response.status} for ${path}`);
-  return response;
+  try {
+    const response = await fetch(`${base}/repos/${REPOSITORY}/${path}`, {
+      headers,
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok) throw new Error(`status ${response.status}`);
+    return { headers: response.headers, body: Buffer.from(await response.arrayBuffer()) };
+  } catch (error) {
+    // For a lost connection, only the cause says what happened, sometimes only as a code.
+    const reason = error.cause?.message || error.cause?.code || error.message;
+    throw new Error(`GitHub request for ${path} failed: ${reason}`, { cause: error });
+  }
 }
 
 async function listAll(path) {
   const items = [];
   for (let page = 1; ; page++) {
-    const response = await callGitHub(`${path}?per_page=100&page=${page}`);
-    items.push(...(await response.json()));
-    if (!response.headers.get("Link")?.includes('rel="next"')) return items;
+    const pagePath = `${path}?per_page=100&page=${page}`;
+    const { headers, body } = await callGitHub(pagePath);
+    items.push(...parseJSON(body, `GitHub's answer to ${pagePath}`));
+    if (!headers.get("Link")?.includes('rel="next"')) return items;
   }
 }
 
 async function readAsset(id) {
-  const response = await callGitHub(`releases/assets/${id}`, "application/octet-stream");
-  return Buffer.from(await response.arrayBuffer());
+  return (await callGitHub(`releases/assets/${id}`, "application/octet-stream")).body;
 }
 
 async function main() {
@@ -206,7 +214,7 @@ async function main() {
   const releases = await listAll("releases");
   const tags = (await listAll("tags")).map(({ name }) => name);
   const source = await buildSource({
-    listing: JSON.parse(readFileSync(join(SOURCE_FOLDER, LISTING_NAME), "utf8")),
+    listing: parseJSON(readFileSync(join(SOURCE_FOLDER, LISTING_NAME), "utf8"), LISTING_NAME),
     releases,
     tags,
     readAsset,

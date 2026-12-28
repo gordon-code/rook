@@ -222,7 +222,7 @@ for (const [field, value] of wrongDetails) {
 }
 
 test("a rook-release.json that is not a JSON object stops the build", async () => {
-  for (const text of ["not json", "null", "[]"]) {
+  for (const text of ["not json\n::error::forged", "null", "[]"]) {
     const entry = release("0.2.0");
     const content = Buffer.from(text);
     Object.assign(manifestOf(entry), {
@@ -230,7 +230,7 @@ test("a rook-release.json that is not a JSON object stops the build", async () =
       size: content.length,
       digest: `sha256:${sha256(content)}`,
     });
-    await assert.rejects(build([entry]), /v0\.2\.0.*rook-release\.json/);
+    await assert.rejects(build([entry]), /^Error: Release v0\.2\.0: rook-release\.json .*$/);
   }
 });
 
@@ -274,13 +274,18 @@ for (const field of FORBIDDEN_APP_FIELDS) {
  * Runs the script against a server that answers like GitHub: two entries per page, and a redirect to
  * another host for asset contents.
  */
-async function runScript(t, { releases = [], tags = [], failOn, existingOut = false, apiURL, args = [] } = {}) {
+async function runScript(t, { releases = [], tags = [], failOn, answer, cutOff = false, existingOut = false, apiURL, args = [] } = {}) {
   const requests = [];
   const server = createServer((request, response) => {
     const url = new URL(request.url, "http://localhost");
     requests.push({ path: url.pathname, headers: request.headers });
     const root = `/repos/${REPOSITORY}`;
     if (failOn && url.pathname.startsWith(root + failOn)) return response.writeHead(502).end("{}");
+    if (answer) return response.end(answer);
+    if (cutOff) {
+      response.writeHead(200, { "Content-Length": 100 });
+      return response.write("[", () => response.destroy());
+    }
     const assetId = url.pathname.match(/\/releases\/assets\/(\d+)$/)?.[1];
     if (assetId) {
       const { content, ...asset } = releases
@@ -386,10 +391,23 @@ for (const failOn of ["/releases", "/releases/assets/", "/tags"]) {
 }
 
 test("an unreachable API is reported with its path and cause", async (t) => {
-  const result = await runScript(t, { apiURL: "http://127.0.0.1:1" });
+  const result = await runScript(t, { apiURL: "http://localhost:2" });
   assert.equal(result.code, 1, result.output);
-  assert.match(result.output, /releases\?per_page=100&page=1: .+/);
-  assert.doesNotMatch(result.output, /: fetch failed$/m);
+  assert.match(result.output, /releases\?per_page=100&page=1 failed: .*ECONNREFUSED/);
+  assert.equal(existsSync(result.out), false);
+});
+
+test("an answer that is not JSON is reported with its path", async (t) => {
+  const result = await runScript(t, { answer: "<html></html>" });
+  assert.equal(result.code, 1, result.output);
+  assert.match(result.output, /releases\?per_page=100&page=1 is not valid JSON/);
+  assert.equal(existsSync(result.out), false);
+});
+
+test("an answer that breaks off is reported with its path and cause", async (t) => {
+  const result = await runScript(t, { cutOff: true });
+  assert.equal(result.code, 1, result.output);
+  assert.match(result.output, /releases\?per_page=100&page=1 failed: .+/);
   assert.equal(existsSync(result.out), false);
 });
 
