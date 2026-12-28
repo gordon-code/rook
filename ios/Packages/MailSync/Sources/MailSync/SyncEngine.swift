@@ -63,6 +63,8 @@ public actor SyncEngine {
   private var inFlightSyncs: [UUID: InFlightSync] = [:]
   private var lastSyncNumber: UInt64 = 0
   private var waitingPushes = 0
+  /// Calls that currently wait for a sync, their own or a shared one.
+  private(set) var waitingCallCount = 0
   private var pushSyncsPausedUntil: [UUID: Date] = [:]
   private var backfillTasks: [UUID: Task<Void, Never>] = [:]
   private var threadLoadTasks: [UUID: [UUID: Task<LoadedThreadContent, Error>]] = [:]
@@ -251,9 +253,9 @@ public actor SyncEngine {
         case .afterPush: running.number > numberOnArrival
         }
       if coversThisCall {
-        return try await Self.waitForSync(running.task)
+        return try await waitForSync(running.task)
       }
-      try? await Self.waitForSync(running.task)
+      try? await waitForSync(running.task)
       try Task.checkCancellation()
     }
     try Task.checkCancellation()
@@ -266,12 +268,14 @@ public actor SyncEngine {
       try await performSync(accountId: accountId, kind: kind)
     }
     inFlightSyncs[accountId] = InFlightSync(number: number, kind: kind, task: task)
-    try await Self.waitForSync(task)
+    try await waitForSync(task)
   }
 
   /// Stops waiting at once when the caller is cancelled. The sync itself goes on, because others may
   /// share it and a token refresh inside it must finish.
-  private static func waitForSync(_ task: Task<Void, Error>) async throws {
+  private func waitForSync(_ task: Task<Void, Error>) async throws {
+    waitingCallCount += 1
+    defer { waitingCallCount -= 1 }
     let (results, continuation) = AsyncStream.makeStream(of: Result<Void, any Error>.self)
     Task { continuation.yield(await task.result) }
     for await result in results {

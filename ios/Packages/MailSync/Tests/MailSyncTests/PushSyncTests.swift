@@ -43,11 +43,26 @@ final class PushSyncTests: XCTestCase {
   }
 
   private static let gmailScope = "gmail_history"
+  private static let shortLimit: Duration = .milliseconds(1)
+
+  /// Waits until exactly `count` calls wait for a sync.
+  private func waitForCallers(_ count: Int, in env: Environment) async throws {
+    let deadline = ContinuousClock.now + .seconds(20)
+    while await env.engine.waitingCallCount != count {
+      guard ContinuousClock.now < deadline else {
+        let actual = await env.engine.waitingCallCount
+        XCTFail("Expected \(count) waiting calls, found \(actual)")
+        return
+      }
+      try await Task.sleep(for: .milliseconds(2))
+    }
+  }
 
   private func makeEnvironment(
     kind: MailProviderKind = .gmail,
     cursors: [String: String] = ["gmail_history": "100"],
-    now: @escaping @Sendable () -> Date = { Date() }
+    now: @escaping @Sendable () -> Date = { Date() },
+    limit: Gate? = nil
   ) async throws -> Environment {
     let database = try MailDatabase.openInMemoryQueue()
     let directory = FileManager.default.temporaryDirectory
@@ -66,7 +81,15 @@ final class PushSyncTests: XCTestCase {
       bodyDiskStore: bodyStore,
       providers: [kind: provider],
       outboxProcessor: outbox,
-      now: now
+      now: now,
+      sleep: { duration in
+        // A short time limit ends when the test says so, not after a real delay.
+        if let limit, duration == Self.shortLimit {
+          await limit.pass()
+        } else {
+          try await Task.sleep(for: duration)
+        }
+      }
     )
     let account = Account(
       provider: kind,
@@ -287,8 +310,7 @@ final class PushSyncTests: XCTestCase {
     while env.provider.recordedBatchRequests.isEmpty {
       try await Task.sleep(for: .milliseconds(5))
     }
-    // Long enough for the outbox to join the full sync.
-    try await Task.sleep(for: .milliseconds(100))
+    try await waitForCallers(2, in: env)
 
     let started = ContinuousClock.now
     await env.outbox.quiesceForBackground()
@@ -300,7 +322,7 @@ final class PushSyncTests: XCTestCase {
       threadIds: ["thread-m1"],
       op: .archive
     )
-    let deadline = ContinuousClock.now + .seconds(5)
+    let deadline = ContinuousClock.now + .seconds(20)
     while env.provider.recordedBatchRequests.count < 2, ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(5))
     }
@@ -356,7 +378,7 @@ final class PushSyncTests: XCTestCase {
     let full = Task { try await env.engine.syncAccount(accountId: accountId) }
     await gate.waitForArrival()
     let push = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
-    try await Task.sleep(for: .milliseconds(50))
+    try await waitForCallers(2, in: env)
     XCTAssertEqual(calls.withLock { $0 }, 1, "One sync per account at a time")
     gate.release()
 
@@ -376,7 +398,7 @@ final class PushSyncTests: XCTestCase {
         count += 1
         return count
       }
-      if call == 1 { await gate.pass() }
+      await gate.pass()
       return Self.page(cursor: "10\(call)")
     }
 
@@ -385,10 +407,13 @@ final class PushSyncTests: XCTestCase {
     let burst = (0..<20).map { _ in
       Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
     }
-    try await Task.sleep(for: .milliseconds(50))
+    try await waitForCallers(21, in: env)
     gate.release()
-
     _ = await first.value
+
+    await gate.waitForArrival()
+    try await waitForCallers(20, in: env)
+    gate.release()
     for push in burst {
       let synced = await push.value
       XCTAssertTrue(synced)
@@ -418,9 +443,9 @@ final class PushSyncTests: XCTestCase {
     let push = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
     await gate.waitForArrival()
     let full = Task { try await env.engine.syncAccount(accountId: accountId) }
-    try await Task.sleep(for: .milliseconds(50))
+    try await waitForCallers(2, in: env)
     let laterPush = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
-    try await Task.sleep(for: .milliseconds(50))
+    try await waitForCallers(3, in: env)
     gate.release()
 
     _ = await push.value
@@ -433,7 +458,8 @@ final class PushSyncTests: XCTestCase {
   // MARK: - Cut off half-way
 
   func testTheTimeLimitReturnsOnTimeAndTheNextSyncContinues() async throws {
-    let env = try await makeEnvironment()
+    let limit = Gate()
+    let env = try await makeEnvironment(limit: limit)
     let reachedSecondPage = Gate()
     let isStuck = OSAllocatedUnfairLock(initialState: true)
     env.provider.deltaHandler = { account, _, cursor in
@@ -448,8 +474,11 @@ final class PushSyncTests: XCTestCase {
       return Self.page([Self.message("m2", accountId: account.id)], cursor: "102")
     }
 
+    let push = Task { await env.engine.syncAfterPush(limit: Self.shortLimit) }
+    await reachedSecondPage.waitForArrival()
     let started = ContinuousClock.now
-    let synced = await env.engine.syncAfterPush(limit: .milliseconds(300))
+    limit.release()
+    let synced = await push.value
     XCTAssertFalse(synced)
     XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
     var ids = try await messageIds(env)
@@ -473,7 +502,8 @@ final class PushSyncTests: XCTestCase {
   }
 
   func testOnePushLeavingDoesNotCutOffTheOther() async throws {
-    let env = try await makeEnvironment()
+    let limit = Gate()
+    let env = try await makeEnvironment(limit: limit)
     let older = Gate()
     let shared = Gate()
     let calls = OSAllocatedUnfairLock(initialState: 0)
@@ -497,13 +527,15 @@ final class PushSyncTests: XCTestCase {
     let accountId = env.account.id
     let full = Task { try await env.engine.syncAccount(accountId: accountId) }
     await older.waitForArrival()
-    let short = Task { await env.engine.syncAfterPush(limit: .milliseconds(500)) }
+    let short = Task { await env.engine.syncAfterPush(limit: Self.shortLimit) }
     let long = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
-    try await Task.sleep(for: .milliseconds(100))
+    try await waitForCallers(3, in: env)
     older.release()
     try await full.value
     await shared.waitForArrival()
+    try await waitForCallers(2, in: env)
 
+    limit.release()
     let shortSynced = await short.value
     XCTAssertFalse(shortSynced)
     shared.release()
@@ -559,7 +591,8 @@ final class PushSyncTests: XCTestCase {
   }
 
   func testTheTimeLimitNeverCancelsAFullSync() async throws {
-    let env = try await makeEnvironment()
+    let limit = Gate()
+    let env = try await makeEnvironment(limit: limit)
     let gate = Gate()
     env.provider.deltaHandler = { account, _, _ in
       await gate.pass()
@@ -570,7 +603,10 @@ final class PushSyncTests: XCTestCase {
     let accountId = env.account.id
     let full = Task { try await env.engine.syncAccount(accountId: accountId) }
     await gate.waitForArrival()
-    let synced = await env.engine.syncAfterPush(limit: .milliseconds(100))
+    let push = Task { await env.engine.syncAfterPush(limit: Self.shortLimit) }
+    try await waitForCallers(2, in: env)
+    limit.release()
+    let synced = await push.value
     XCTAssertFalse(synced)
     gate.release()
     try await full.value
@@ -613,7 +649,8 @@ final class PushSyncTests: XCTestCase {
   }
 
   func testTheTimeLimitKeepsTheAccountThatFinished() async throws {
-    let env = try await makeEnvironment()
+    let limit = Gate()
+    let env = try await makeEnvironment(limit: limit)
     let slow = Account(
       provider: .gmail,
       providerSubject: "slow",
@@ -630,7 +667,13 @@ final class PushSyncTests: XCTestCase {
       return Self.page([Self.message("m1", accountId: account.id)], cursor: "101")
     }
 
-    let synced = await env.engine.syncAfterPush(limit: .milliseconds(500))
+    let push = Task { await env.engine.syncAfterPush(limit: Self.shortLimit) }
+    let deadline = ContinuousClock.now + .seconds(20)
+    while try await cursor(env) != "101", ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    limit.release()
+    let synced = await push.value
     XCTAssertFalse(synced)
     let ids = try await messageIds(env)
     XCTAssertEqual(ids, ["m1"])
