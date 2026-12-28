@@ -13,7 +13,7 @@ import { parseArgs } from "node:util";
 
 export const REPOSITORY = "gordon-code/rook";
 
-// SideStore recognises a source only by the address it was added with, so this can never change.
+// SideStore recognizes a source only by the address it was added with, so this can never change.
 export const SOURCE_URL = "https://rook.gordoncode.dev/source.json";
 
 const BUNDLE_ID = "com.rookmail.Rook";
@@ -77,7 +77,7 @@ async function readManifest(release, readAsset) {
   } catch {
     // Reported below together with other values that are not an object.
   }
-  if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) {
+  if (typeof manifest !== "object" || manifest === null) {
     throw new Error(`${MANIFEST_NAME} is not a JSON object`);
   }
   return manifest;
@@ -100,7 +100,9 @@ async function versionEntry(release, readAsset) {
   const expected = { version, buildVersion: version, size: ipa.size, sha256: ipa.sha256 };
   for (const [field, value] of Object.entries(expected)) {
     if (manifest[field] !== value) {
-      throw new Error(`${MANIFEST_NAME} says ${field} ${manifest[field]}, expected ${value}`);
+      // Escaped, because GitHub runs commands found at the start of a log line.
+      const found = JSON.stringify(manifest[field]);
+      throw new Error(`${MANIFEST_NAME} says ${field} ${found}, expected ${value}`);
     }
   }
   // SideStore refuses the whole source if this is not a string.

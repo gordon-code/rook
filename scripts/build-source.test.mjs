@@ -229,6 +229,15 @@ test("a rook-release.json that is not a JSON object stops the build", async () =
   }
 });
 
+test("a value from rook-release.json can't start a new log line", async () => {
+  const entry = release("0.2.0", { details: { version: "0.2.0\n::error::forged" } });
+  await assert.rejects(build([entry]), (error) => {
+    assert.match(error.message, /says version/);
+    assert.doesNotMatch(error.message, /\n/);
+    return true;
+  });
+});
+
 test("the same version twice stops the build", async () => {
   await assert.rejects(build([release("0.1.0"), release("0.1.0")]), /v0\.1\.0.*twice/);
 });
