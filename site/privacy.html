@@ -49,7 +49,7 @@
       <li><strong>Mail list and search:</strong> sender, recipients, subject, date, preview and attachment names of loaded mail, the text of conversations you opened or changed, your drafts, and changes that still have to be sent.</li>
       <li><strong>Message files:</strong> the messages in conversations you opened, pictures and other files embedded in them, and files you attach to drafts.</li>
       <li><strong>Sign-ins:</strong> the tokens from Google or Microsoft that give Rook access and renew it, in the iPhone's Keychain.</li>
-      <li><strong>Push setup,</strong> if you use it: the keys for your relay and for Bark, also in the Keychain.</li>
+      <li><strong>Push setup,</strong> if you ever set it up: the keys for your relay and for Bark, also in the Keychain.</li>
       <li><strong>Settings,</strong> such as sort order and swipe actions.</li>
     </ul>
     <p>An attachment you open is saved as a temporary file. Rook deletes it when you close it or leave the app, or at the next start.</p>
@@ -111,10 +111,10 @@
     <p>To delete everything, keep this order:</p>
     <ol>
       <li><strong>Remove each account</strong> in Rook's settings, under <strong>Accounts</strong>. This deletes its mail, drafts and sign-in from Rook. Single words can remain in the search file until you delete the app. Rook also asks Google to cancel the sign-in. Drafts already saved in your mailbox stay there. You may still be signed in to Google or Microsoft in Safari; sign out there if you want.</li>
-      <li><strong>If you use push,</strong> tap <strong>Unregister Device</strong> under <strong>Bark Push</strong>. The relay then deletes your accounts, tokens and Bark setup, and keeps only the random ID of your iPhone and the date of removal. Then delete Bark. If you use Bark for something else too, delete only the relay's address in its server list.</li>
+      <li><strong>If you ever set up push,</strong> tap <strong>Unregister Device</strong> under <strong>Bark Push</strong>. The relay then deletes your accounts, tokens and Bark setup, and keeps only the random ID of your iPhone and the date of removal. Then delete Bark. If you use Bark for something else too, delete only the relay's address in its server list.</li>
       <li><strong>Delete the app.</strong> If you skip step 1 or 2, iOS can keep the sign-ins or push keys in the Keychain after the app is gone.</li>
       <li><strong>Check your account pages.</strong> Remove Rook and your relay from the apps with access to your <a href="https://myaccount.google.com/connections">Google account</a> or <a href="https://account.microsoft.com/privacy/app-access">Microsoft account</a>, if they are still listed. Rook cannot cancel a Microsoft sign-in for you, so do not skip this step for Outlook.com.</li>
-      <li><strong>If you no longer need the relay,</strong> delete it and its database in your Cloudflare account. You can also delete the Google project and the Microsoft app registrations you made for Rook.</li>
+      <li><strong>If you no longer need the relay,</strong> delete it and its database in your Cloudflare account. You can also delete the Google projects and the Microsoft app registrations you made for Rook.</li>
     </ol>
     <p>If you just switch push badges off, the relay deletes your accounts and the encryption key at once. If you delete Rook without step 2, it does not notice. In both cases, the relay does the full cleanup of step 2 by itself after about 30 days without contact. Cloudflare can restore older versions of the relay's data for up to 30 days after a change.</p>
     <p>We hold none of your data, so there is nothing for us to delete.</p>
