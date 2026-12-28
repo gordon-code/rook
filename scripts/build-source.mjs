@@ -23,8 +23,8 @@ const MANIFEST_NAME = "rook-release.json";
 const VERSION_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 // SideStore rejects a source with a marketplaceID, and prefers releaseChannels over versions and an
-// app's own platformURLs or downloadURL over the newest version's. The rest are fields of the old
-// format without a version list.
+// app's own platformURLs or downloadURL over the newest version's. This script writes versions itself.
+// The rest are fields of the old format without a version list.
 export const FORBIDDEN_APP_FIELDS = [
   "marketplaceID",
   "releaseChannels",
@@ -96,7 +96,7 @@ async function versionEntry(release, readAsset) {
   }
 
   const manifest = await readManifest(release, readAsset);
-  // The build script gives an IPA the same version and build number.
+  // A release uses one string for version and build number. SideStore compares both with the IPA.
   const expected = { version, buildVersion: version, size: ipa.size, sha256: ipa.sha256 };
   for (const [field, value] of Object.entries(expected)) {
     if (manifest[field] !== value) {
