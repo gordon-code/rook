@@ -300,8 +300,20 @@ final class RookUITests: XCTestCase {
 
     let revealedKey = app.textFields["settings-bark-e2ee-key-field"]
     XCTAssertTrue(revealedKey.waitForExistence(timeout: 5))
-    XCTAssertEqual((revealedKey.value as? String)?.count, 32)
+    let unsavedKey = revealedKey.value as? String
+    XCTAssertEqual(unsavedKey?.count, 32)
     XCTAssertTrue(app.staticTexts["Not saved yet"].exists)
+
+    // Settings disappears while another screen covers it. The unsaved key must still be there.
+    let licences = app.buttons["settings-licences-link"]
+    XCTAssertTrue(scrollUntilHittable(licences, direction: .up, maxSwipes: 8))
+    licences.tap()
+    let licencesBar = app.navigationBars["Licences"]
+    XCTAssertTrue(licencesBar.waitForExistence(timeout: 5))
+    licencesBar.buttons.element(boundBy: 0).tap()
+    XCTAssertTrue(licencesBar.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(scrollUntilHittable(revealedKey, direction: .down, maxSwipes: 8))
+    XCTAssertEqual(revealedKey.value as? String, unsavedKey)
   }
 
   // MARK: - Flow 8: App Version & Licences
@@ -322,7 +334,8 @@ final class RookUITests: XCTestCase {
     let swiftSoupCopyright = app.staticTexts.matching(
       NSPredicate(format: "label CONTAINS 'Nabil Chatbi'")
     ).firstMatch
-    for _ in 0..<5 where !swiftSoupCopyright.waitForExistence(timeout: 1) {
+    for _ in 0..<5 {
+      if swiftSoupCopyright.waitForExistence(timeout: 1) { break }
       app.swipeUp(velocity: .slow)
     }
     XCTAssertTrue(swiftSoupCopyright.waitForExistence(timeout: 5))
