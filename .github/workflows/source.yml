@@ -1,0 +1,81 @@
+name: SideStore source
+
+permissions:
+  contents: read
+
+# Never add pull_request_target or workflow_run. Both count as main, so they would get past the
+# branch rule of the github-pages environment.
+on:
+  push:
+    branches: [main]
+    paths: &source-paths
+      - release/source/**
+      - scripts/build-source.mjs
+      - scripts/build-source.test.mjs
+      - .github/workflows/source.yml
+  pull_request:
+    branches: [main]
+    paths: *source-paths
+  workflow_dispatch:
+    inputs:
+      allow_empty:
+        description: "Publish an empty app list although version tags exist. Phones with Rook then lose their update source."
+        type: boolean
+        default: false
+
+# Runs on main wait for each other, so each one reads the releases after the one before has deployed.
+# Re-running only the deploy job of an old run still publishes that run's old list.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Without this, a newer run would cancel one that is still waiting, such as a manual start.
+  queue: max
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Refuse to publish from anything but main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "Start this workflow on main." >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "26"
+      - name: Test the source generator
+        run: node --test scripts/build-source.test.mjs
+      - name: Build the source from the published releases
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ALLOW_EMPTY: ${{ inputs.allow_empty }}
+        run: |
+          args=(--out _site)
+          if [[ "$ALLOW_EMPTY" == "true" ]]; then
+            args+=(--allow-empty)
+          fi
+          node scripts/build-source.mjs "${args[@]}"
+      - name: Upload the site
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.repository == 'gordon-code/rook'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}source.json
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
