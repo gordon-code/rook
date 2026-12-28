@@ -425,7 +425,43 @@ final class PushSyncTests: XCTestCase {
     XCTAssertEqual(ids, ["new"])
   }
 
+  /// The mixed priorities let some pushes continue only after the shared sync has already finished.
+  /// That depends on timing, so several rounds raise the odds. The result is the same either way.
   func testABurstOfPushesNeedsOnlyOneMoreSync() async throws {
+    for round in 0..<20 {
+      let env = try await makeEnvironment()
+      let gate = Gate()
+      let calls = OSAllocatedUnfairLock(initialState: 0)
+      env.provider.deltaHandler = { _, _, _ in
+        let call = calls.withLock { count -> Int in
+          count += 1
+          return count
+        }
+        if call == 1 { await gate.pass() }
+        return Self.page(cursor: "10\(call)")
+      }
+
+      let first = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+      await gate.waitForArrival()
+      let burst = (0..<20).map { index in
+        Task(priority: index.isMultiple(of: 2) ? .high : .low) {
+          await env.engine.syncAfterPush(limit: .seconds(30))
+        }
+      }
+      try await waitForCallers(21, in: env)
+      gate.release()
+      _ = await first.value
+      for push in burst {
+        // Awaiting a task raises its priority, so this waits for the whole burst first.
+        try await waitForCallers(0, in: env)
+        let synced = await push.value
+        XCTAssertTrue(synced)
+      }
+      XCTAssertEqual(calls.withLock { $0 }, 2, "Round \(round)")
+    }
+  }
+
+  func testAPushThatWaitedForAFailedSyncTriesItself() async throws {
     let env = try await makeEnvironment()
     let gate = Gate()
     let calls = OSAllocatedUnfairLock(initialState: 0)
@@ -434,22 +470,23 @@ final class PushSyncTests: XCTestCase {
         count += 1
         return count
       }
-      if call == 1 { await gate.pass() }
+      if call == 1 {
+        await gate.pass()
+        throw MailError.networkUnavailable
+      }
       return Self.page(cursor: "10\(call)")
     }
 
     let first = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
     await gate.waitForArrival()
-    let burst = (0..<20).map { _ in
-      Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
-    }
-    try await waitForCallers(21, in: env)
+    let second = Task { await env.engine.syncAfterPush(limit: .seconds(30)) }
+    try await waitForCallers(2, in: env)
     gate.release()
-    _ = await first.value
-    for push in burst {
-      let synced = await push.value
-      XCTAssertTrue(synced)
-    }
+
+    let firstSynced = await first.value
+    let secondSynced = await second.value
+    XCTAssertFalse(firstSynced)
+    XCTAssertTrue(secondSynced)
     XCTAssertEqual(calls.withLock { $0 }, 2)
   }
 
