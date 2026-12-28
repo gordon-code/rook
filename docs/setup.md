@@ -121,6 +121,23 @@ Relay changes are additive: the relay keeps serving older apps. Routes, fields a
 
 `WORKER_HOST` differs per configuration (`Debug`, `Release`). Xcode's **Run** builds `Debug`; an archive or a `-configuration Release` build uses `Release`. The app needs no paid Apple capability, so a free Apple ID can sign it.
 
+The version and the build number come from `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION`. `ios/project.yml` keeps them at `0.0.0` and `0`, so a build without a real version is easy to spot.
+
+### Build an unsigned IPA
+
+SideStore signs Rook on the phone, so the file it gets is not signed. On a Mac with Xcode and XcodeGen:
+
+```bash
+./scripts/package-ipa.sh 0.0.1 .build/ipa/Rook-0.0.1.ipa
+./scripts/verify-ipa.sh .build/ipa/Rook-0.0.1.ipa 0.0.1
+```
+
+- `package-ipa.sh` takes a version like `1.2.3`, without leading zeros, and uses it as the build number too. It takes the other values from `ios/project.yml` and does not read `ios/Local.xcconfig.local`. So unless you changed `project.yml`, the app holds only the placeholders and can't sign in. Don't install it over a Rook you use: it replaces that app, and the accounts in it stop working. The script regenerates `ios/Rook.xcodeproj`, so if you also build from Xcode, choose your team there again. For an app with your own IDs, follow Path B in the [install guide](bark-install-guide.md#path-b-sidestore).
+- `package-ipa.sh` also writes `Rook-0.0.1.dSYM.zip` next to the IPA. To keep the download small, the app has no debug symbols, so a crash report can only be read together with this file from the same build. Keep it as long as anyone uses that build; running the script again with the same file name deletes both files first, even if the new build then fails. It holds file paths from your Mac, including your user name, so don't share it.
+- `verify-ipa.sh` reads only the finished file. It fails if the version, the bundle ID or the minimum iOS version is wrong, if the program is not built for iPhone, if the program still has debug symbols, if the badge shortcut is missing, or if the file holds an entitlement, a permission text, a provisioning profile or hidden macOS files. If all is well, it writes `rook-release.json` next to the IPA, with the version, size and SHA-256 that the SideStore source needs.
+
+After changing either script, build the IPA again and run `scripts/verify-ipa.test.sh <ipa> <version>`: it damages copies of a good IPA and expects each one to be refused, and it checks how `package-ipa.sh` handles its arguments and files. CI builds the IPA the same way; see `candidate.yml` in the [README](../README.md#ci-workflows).
+
 ## 5. Cloudflare D1 Database & Migrations
 
 Create the `dev` and `prod` D1 databases, record their `database_id` values in `worker/wrangler.local.toml` (`[[d1_databases]]`, `[[env.dev.d1_databases]]`, `[[env.prod.d1_databases]]`), and apply `worker/migrations/0001_initial.sql`:
