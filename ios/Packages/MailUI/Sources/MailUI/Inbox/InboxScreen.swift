@@ -49,8 +49,7 @@ public enum InboxFolder: String, CaseIterable, Identifiable, Sendable {
 }
 
 public struct InboxActions: Sendable {
-  public let onAddAccount: @Sendable (MailProviderKind) async throws -> Void
-  public let onReauthAccount: @Sendable (Account) async throws -> Void
+  public let signIn: SignInActions
   public let onReauthPushBadges: @Sendable (Account) async throws -> Void
   public let onSearchRemote:
     @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary]
@@ -60,8 +59,7 @@ public struct InboxActions: Sendable {
   public let onDebugTriggerSync: (@Sendable () async -> Void)?
 
   public init(
-    onAddAccount: @escaping @Sendable (MailProviderKind) async throws -> Void,
-    onReauthAccount: @escaping @Sendable (Account) async throws -> Void,
+    signIn: SignInActions,
     onReauthPushBadges: @escaping @Sendable (Account) async throws -> Void,
     onSearchRemote:
       @escaping @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary],
@@ -72,8 +70,7 @@ public struct InboxActions: Sendable {
     },
     onDebugTriggerSync: (@Sendable () async -> Void)? = nil
   ) {
-    self.onAddAccount = onAddAccount
-    self.onReauthAccount = onReauthAccount
+    self.signIn = signIn
     self.onReauthPushBadges = onReauthPushBadges
     self.onSearchRemote = onSearchRemote
     self.onSyncNow = onSyncNow
@@ -122,7 +119,8 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   @State private var queuedDraftPendingCancel: Draft?
   @State private var errorAlertMessage: String?
   @State private var isAdminPolicyAlertPresented: Bool = false
-  @State private var isReauthInFlight: Bool = false
+  @State private var signInFlow: SignInFlow
+  @State private var isPushReauthInFlight: Bool = false
 
   @State private var accountsObservation: AnyDatabaseCancellable?
   @State private var threadsObservation: AnyDatabaseCancellable?
@@ -150,6 +148,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
     self.outboxProcessor = outboxProcessor
     self.selectionStore = selectionStore
     self.actions = actions
+    _signInFlow = State(initialValue: SignInFlow(actions: actions.signIn))
     self.detailContent = detailContent
     self.composeSheet = composeSheet
     self.settingsSheet = settingsSheet
@@ -321,13 +320,14 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         titleVisibility: .visible
       ) {
         Button("Google (Gmail / Workspace)") {
-          Task { await addAccount(provider: .gmail) }
+          Task { await signInFlow.start(.newAccount(.gmail)) }
         }
         Button("Microsoft (Outlook.com)") {
-          Task { await addAccount(provider: .graph) }
+          Task { await signInFlow.start(.newAccount(.graph)) }
         }
         Button("Cancel", role: .cancel) {}
       }
+      .signInFlow(signInFlow)
       .alert(
         "Google Workspace Admin Approval Required",
         isPresented: $isAdminPolicyAlertPresented
@@ -490,6 +490,10 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
 
   // MARK: - Re-auth Banners
 
+  private var isSigningIn: Bool {
+    signInFlow.isRunning || isPushReauthInFlight
+  }
+
   @ViewBuilder
   private var reauthBanners: some View {
     let iosReauthAccounts = accounts.filter { $0.authState == .needsReauth }
@@ -506,15 +510,11 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
           .lineLimit(2)
         Spacer()
         Button("Re-auth") {
-          Task {
-            await runAuthAction {
-              try await actions.onReauthAccount(account)
-            }
-          }
+          Task { await signInFlow.start(.again(account)) }
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
-        .disabled(isReauthInFlight)
+        .disabled(isSigningIn)
       }
       .padding(.horizontal, 12)
       .padding(.vertical, 8)
@@ -531,14 +531,12 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         Spacer()
         Button("Re-authorize") {
           Task {
-            await runAuthAction {
-              try await actions.onReauthPushBadges(account)
-            }
+            await reauthPushBadges(for: account)
           }
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
-        .disabled(isReauthInFlight)
+        .disabled(isSigningIn)
       }
       .padding(.horizontal, 12)
       .padding(.vertical, 8)
@@ -1117,18 +1115,12 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
     }
   }
 
-  private func addAccount(provider: MailProviderKind) async {
-    await runAuthAction {
-      try await actions.onAddAccount(provider)
-    }
-  }
-
-  private func runAuthAction(_ operation: () async throws -> Void) async {
-    guard !isReauthInFlight else { return }
-    isReauthInFlight = true
-    defer { isReauthInFlight = false }
+  private func reauthPushBadges(for account: Account) async {
+    guard !isPushReauthInFlight else { return }
+    isPushReauthInFlight = true
+    defer { isPushReauthInFlight = false }
     do {
-      try await operation()
+      try await actions.onReauthPushBadges(account)
     } catch MailError.cancelled {
       // User dismissed ASWebAuthenticationSession
     } catch MailError.adminPolicyEnforced {

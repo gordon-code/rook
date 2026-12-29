@@ -15,6 +15,8 @@ SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GOOD_IPA="$1"
 VERSION="$2"
 OTHER_VERSION="${VERSION}1"
+# Only the tests below decide what is built in.
+unset ROOK_GOOGLE_IOS_CLIENT_IDS ROOK_MICROSOFT_IOS_CLIENT_ID ROOK_RELAY_HOST
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -234,6 +236,53 @@ done
 expect_refusal "package-ipa.sh with another file ending" "the output file must end in .ipa" \
   "$SCRIPTS/package-ipa.sh" 1.2.3 "$WORK/out/Never.zip"
 
+# ---- Values to build in ----
+
+# Made up, and put together here because check-placeholders.sh refuses anything that looks like a
+# real ID in a tracked file.
+GOOGLE_ID="123456""-abc9.apps.googleusercontent.com"
+OTHER_GOOGLE_ID="654321""-def.apps.googleusercontent.com"
+MICROSOFT_ID="a1b2c3d4""-0000-4000-8000-00000000abcd"
+
+# refuses_value VARIABLE REASON VALUE...: package-ipa.sh must refuse each VALUE of VARIABLE.
+refuses_value() {
+  local variable="$1" reason="$2" value
+  shift 2
+  for value in "$@"; do
+    expect_refusal "package-ipa.sh with $variable '$value'" "$variable$reason" \
+      env "$variable=$value" "$SCRIPTS/package-ipa.sh" 1.2.3 "$WORK/out/Never.ipa"
+  done
+}
+google_reason() {
+  echo ": entry $1 must be a Google client ID, or a name of 1 to 20 letters, digits, spaces or hyphens, then = and the ID"
+}
+refuses_value ROOK_GOOGLE_IOS_CLIENT_IDS "$(google_reason 1)" \
+  " " , ",$GOOGLE_ID" "=$GOOGLE_ID" " =$GOOGLE_ID" "me@example.com=$GOOGLE_ID" "home=work=$GOOGLE_ID" \
+  "123456789012345678901=$GOOGLE_ID" "zu Häuse=$GOOGLE_ID" " home=$GOOGLE_ID" "home =$GOOGLE_ID" \
+  "home= $GOOGLE_ID" "home=" "GOCSPX-abc" "$MICROSOFT_ID" \
+  "12345""-abc.apps.googleusercontent.com" "123456""-Abc.apps.googleusercontent.com" \
+  "123456""-.apps.googleusercontent.com" "123456""-abc-apps.googleusercontent.com" \
+  "x$GOOGLE_ID" "$GOOGLE_ID.example.com" "$GOOGLE_ID"$'\n' "$GOOGLE_ID;$OTHER_GOOGLE_ID" \
+  'PLACEHOLDER_GOOGLE_IOS_CLIENT_ID.apps.googleusercontent.com' "\$(WORKER_HOST)"
+refuses_value ROOK_GOOGLE_IOS_CLIENT_IDS "$(google_reason 2)" \
+  "$GOOGLE_ID," "$GOOGLE_ID,,$OTHER_GOOGLE_ID" "$GOOGLE_ID, $OTHER_GOOGLE_ID" "home=$GOOGLE_ID,work"
+refuses_value ROOK_GOOGLE_IOS_CLIENT_IDS ": entry 3 repeats an ID" \
+  "home=$GOOGLE_ID,$OTHER_GOOGLE_ID,work=$GOOGLE_ID"
+refuses_value ROOK_MICROSOFT_IOS_CLIENT_ID " must be an application (client) ID in lowercase" \
+  " " abc "$GOOGLE_ID" "A1B2C3D4""-0000-4000-8000-00000000abcd" "${MICROSOFT_ID}0" "0$MICROSOFT_ID" \
+  "$MICROSOFT_ID"$'\n' 00000000-0000-0000-0000-000000000001
+long_label="$(printf 'a%.0s' {1..64})"
+# 255 characters, although each part is short enough.
+long_name="$(printf 'abcdefg.%.0s' {1..31})rook.eu"
+refuses_value ROOK_RELAY_HOST " must be a host name in lowercase, without https:// or a path" \
+  " " relay https://relay.rook.test relay.rook.test/ relay.rook.test:443 me@relay.rook.test \
+  Relay.rook.test relay..test .rook.test relay.rook.test. -relay.rook.test relay-.rook.test \
+  relay.rook.-test relay.rook.test- "relay rook.test" "relay_1.rook.test" 192.168.1.1 relay.0x7f \
+  relay.rook.1 "$long_label.rook.test" "rook.$long_label" "$long_name" relay.rook.test$'\n' "\$(HOME).test"
+refuses_value ROOK_RELAY_HOST " must be a public host name" \
+  example.com relay.example.com rook.fritz.box fritz.box rook.arpa rook.corp rook.home rook.internal \
+  rook.intranet rook.lan rook.local rook.localdomain rook.localhost rook.private
+
 # ---- Packing ----
 
 # The stand-in build insists on the settings that no finished IPA shows. It delivers the good app with
@@ -245,6 +294,9 @@ mkdir "$WORK/tools"
 cat >"$WORK/tools/xcodebuild" <<'STAND_IN'
 #!/bin/sh
 [ -z "$BUILD_FAILS" ] || exit 65
+for setting; do
+  case "$setting" in GOOGLE_* | MICROSOFT_* | WORKER_*) echo "$setting" ;; esac
+done >"$BUILT_IN"
 for setting in "-configuration Release" "-disableAutomaticPackageResolution"; do
   case " $* " in
     *" $setting "*) ;;
@@ -267,6 +319,7 @@ SYMBOLS="$WORK/out/new folder/Rook.dSYM.zip"
 # package [BUILD_FAILS [BUILT_SYMBOLS]]
 package() {
   (cd "$WORK/out" && PATH="$WORK/tools:$PATH" BUILT_APP="$WORK/built/$APP" BUILD_FAILS="${1:-}" \
+    BUILT_IN="$WORK/built-in" \
     BUILT_SYMBOLS="${2:-$WORK/program.dSYM/Contents/Resources/DWARF/program}" \
     "$SCRIPTS/package-ipa.sh" "$VERSION" "new folder/Rook.ipa") >"$WORK/package.log" 2>&1
 }
@@ -283,6 +336,30 @@ expect_good_files "package-ipa.sh packs only the app without debug symbols, into
 zip -qj "$PACKED" "$IPA"
 zip -qj "$SYMBOLS" "$IPA"
 expect_good_files "package-ipa.sh replaces earlier files"
+# builds_in NAME [SETTING...]: packs again; exactly these settings must reach the build.
+builds_in() {
+  local name="$1" expected=""
+  shift
+  [[ $# -eq 0 ]] || expected="$(printf '%s\n' "$@")"
+  if package && [[ "$(<"$WORK/built-in")" == "$expected" ]]; then
+    echo "ok - $name"
+  else
+    record_failure "$name" "$(<"$WORK/built-in") $(<"$WORK/package.log")"
+  fi
+}
+builds_in "package-ipa.sh leaves the placeholders without values"
+ROOK_GOOGLE_IOS_CLIENT_IDS="" ROOK_MICROSOFT_IOS_CLIENT_ID="" ROOK_RELAY_HOST="" \
+  builds_in "package-ipa.sh leaves the placeholders for empty values"
+for ids in "$GOOGLE_ID" "home=$GOOGLE_ID" "$GOOGLE_ID,$OTHER_GOOGLE_ID" \
+  "my Phone-2=$GOOGLE_ID,x=$OTHER_GOOGLE_ID" "12345678901234567890=$GOOGLE_ID"; do
+  ROOK_GOOGLE_IOS_CLIENT_IDS="$ids" builds_in "package-ipa.sh builds in '$ids'" \
+    "GOOGLE_IOS_CLIENT_IDS=$ids"
+done
+ROOK_MICROSOFT_IOS_CLIENT_ID="$MICROSOFT_ID" builds_in "package-ipa.sh builds in a Microsoft ID" \
+  "MICROSOFT_IOS_CLIENT_ID=$MICROSOFT_ID"
+for host in relay.rook.test a.eu rook-relay.my-name.workers.dev xn--rk-fkaa.xn--p1ai example.com.eu; do
+  ROOK_RELAY_HOST="$host" builds_in "package-ipa.sh builds in '$host'" "WORKER_HOST=$host"
+done
 # expect_no_ipa NAME LAST_LINE [PACKAGE_ARGUMENT...]: packing must fail right after printing LAST_LINE
 # and leave no IPA.
 expect_no_ipa() {

@@ -4,6 +4,12 @@
 # Usage: package-ipa.sh <version> <output.ipa>
 #   <version> is MAJOR.MINOR.PATCH. It becomes both the version and the build number.
 #
+# Values to build in, each from the environment. An empty or missing one leaves the placeholder, and
+# Rook then has no such value. Everyone who has the IPA can read them.
+#   ROOK_GOOGLE_IOS_CLIENT_IDS    <ID>,<ID> or <name>=<ID>,<name>=<ID>
+#   ROOK_MICROSOFT_IOS_CLIENT_ID  <ID>
+#   ROOK_RELAY_HOST               the relay's host name, without https://
+#
 # Also writes the debug symbols next to it: Rook.dSYM.zip for Rook.ipa. The program in the IPA has
 # none, so a crash report can only be read with that file.
 #
@@ -26,6 +32,61 @@ OUTPUT="$2"
 [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
   fail "the version must be MAJOR.MINOR.PATCH without leading zeros"
 [[ "$OUTPUT" == *.ipa ]] || fail "the output file must end in .ipa"
+
+# ---- Values to build in ----
+
+# The app silently skips a value it can't use, so these checks refuse at least everything that
+# ConnectionSettings.swift does. The messages never repeat a value, because it could be a secret
+# that was pasted by mistake.
+SETTINGS=()
+
+check_google_ids() {
+  local LC_ALL=C rest="$1," entry id seen="," number=0
+  # Letters, digits, spaces and hyphens, but no space at either end.
+  local name='[A-Za-z0-9-]([A-Za-z0-9 -]{0,18}[A-Za-z0-9-])?'
+  while [[ -n "$rest" ]]; do
+    entry="${rest%%,*}"
+    rest="${rest#*,}"
+    number=$((number + 1))
+    [[ "$entry" =~ ^($name=)?[0-9]{6,}-[a-z0-9]+\.apps\.googleusercontent\.com$ ]] ||
+      fail "ROOK_GOOGLE_IOS_CLIENT_IDS: entry $number must be a Google client ID, or a name of 1 to 20 letters, digits, spaces or hyphens, then = and the ID"
+    id="${entry#*=}"
+    [[ "$seen" != *",$id,"* ]] || fail "ROOK_GOOGLE_IOS_CLIENT_IDS: entry $number repeats an ID"
+    seen+="$id,"
+  done
+}
+
+check_microsoft_id() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ && "$1" != 00000000-0000-0000-0000-* ]] ||
+    fail "ROOK_MICROSOFT_IOS_CLIENT_ID must be an application (client) ID in lowercase"
+}
+
+check_relay_host() {
+  local LC_ALL=C label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  # The last part starts with a letter, so an IP address is refused too.
+  [[ ${#1} -le 253 && "$1" =~ ^($label\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
+    fail "ROOK_RELAY_HOST must be a host name in lowercase, without https:// or a path"
+  case ".$1" in
+    *.example.com | *.fritz.box | *.arpa | *.corp | *.home | *.internal | *.intranet | *.lan | \
+      *.local | *.localdomain | *.localhost | *.private)
+      fail "ROOK_RELAY_HOST must be a public host name"
+      ;;
+  esac
+}
+
+if [[ -n "${ROOK_GOOGLE_IOS_CLIENT_IDS:-}" ]]; then
+  check_google_ids "$ROOK_GOOGLE_IOS_CLIENT_IDS"
+  SETTINGS+=(GOOGLE_IOS_CLIENT_IDS="$ROOK_GOOGLE_IOS_CLIENT_IDS")
+fi
+if [[ -n "${ROOK_MICROSOFT_IOS_CLIENT_ID:-}" ]]; then
+  check_microsoft_id "$ROOK_MICROSOFT_IOS_CLIENT_ID"
+  SETTINGS+=(MICROSOFT_IOS_CLIENT_ID="$ROOK_MICROSOFT_IOS_CLIENT_ID")
+fi
+if [[ -n "${ROOK_RELAY_HOST:-}" ]]; then
+  check_relay_host "$ROOK_RELAY_HOST"
+  SETTINGS+=(WORKER_HOST="$ROOK_RELAY_HOST")
+fi
 
 mkdir -p "$(dirname "$OUTPUT")"
 OUTPUT="$(cd "$(dirname "$OUTPUT")" && pwd)/$(basename "$OUTPUT")"
@@ -53,7 +114,8 @@ xcodebuild build \
   -disableAutomaticPackageResolution \
   CODE_SIGNING_ALLOWED=NO \
   MARKETING_VERSION="$VERSION" \
-  CURRENT_PROJECT_VERSION="$VERSION"
+  CURRENT_PROJECT_VERSION="$VERSION" \
+  ${SETTINGS[@]+"${SETTINGS[@]}"}
 
 echo "==> Packing $OUTPUT"
 mkdir "$WORK/Payload"

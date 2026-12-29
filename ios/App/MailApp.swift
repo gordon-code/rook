@@ -31,7 +31,7 @@ final class AppRuntime: ObservableObject {
   private(set) var relayClient: RelayClient?
   private var relayBaseURL: URL?
   /// Only for new sign-ins. Each existing login refreshes with the ID stored in it.
-  private var builtInClientIDs: [MailProviderKind: String] = [:]
+  private let builtInSettings: BuiltInConnectionSettings
 
   @Published private(set) var isProtectedDataReady = false
   @Published private(set) var startupError: String?
@@ -46,6 +46,13 @@ final class AppRuntime: ObservableObject {
   private lazy var databaseAccess: BackgroundDatabaseAccess = makeDatabaseAccess()
 
   private init() {
+    #if DEBUG
+      builtInSettings =
+        UITestHarness.builtInSettings ?? BuiltInConnectionSettings(bundle: .main)
+    #else
+      builtInSettings = BuiltInConnectionSettings(bundle: .main)
+    #endif
+
     // Unconditionally sweep orphaned temp attachment previews on every launch (SEC-03/SEC-05).
     AttachmentPreviewCoordinator.sweepTemporaryAttachments()
     willTerminateObserver = NotificationCenter.default.addObserver(
@@ -137,7 +144,8 @@ final class AppRuntime: ObservableObject {
           try? await UITestHarness.seedFixtures(
             database: database,
             bodyDiskStore: bodyDiskStore,
-            tokenManager: tokenManager
+            tokenManager: tokenManager,
+            keychainStore: keychainStore
           )
           await self.startEngineAndOutbox()
           self.isProtectedDataReady = true
@@ -204,7 +212,17 @@ final class AppRuntime: ObservableObject {
       keychainStore: keychainStore,
       urlSession: session
     )
-    let pkceAuthSession = PKCEAuthSession(configuration: clientConfig)
+    let presenter: any WebAuthSessionPresenting
+    #if DEBUG
+      presenter = isUITesting ? UITestWebAuthPresenter() : SystemWebAuthSessionPresenter()
+    #else
+      presenter = SystemWebAuthSessionPresenter()
+    #endif
+    let pkceAuthSession = PKCEAuthSession(
+      configuration: clientConfig,
+      presenter: presenter,
+      urlSession: session
+    )
     let providers: [MailProviderKind: any MailProvider] = [
       .gmail: GmailProvider(tokenManager: tokenManager, urlSession: session),
       .graph: GraphProvider(tokenManager: tokenManager, urlSession: session),
@@ -251,10 +269,6 @@ final class AppRuntime: ObservableObject {
     self.syncEngine = syncEngine
     self.relayClient = relayClient
     self.relayBaseURL = relayURL
-    self.builtInClientIDs = [
-      .gmail: oauthConfig?.googleIOSClientID ?? "",
-      .graph: oauthConfig?.microsoftIOSClientID ?? "",
-    ]
   }
 
   private func makeDatabaseAccess() -> BackgroundDatabaseAccess {
@@ -372,10 +386,64 @@ final class AppRuntime: ObservableObject {
 
   // MARK: - Actions
 
+  private func makeSignInActions(database: MailDatabase) -> SignInActions {
+    let builtInSettings = self.builtInSettings
+    let pkceAuthSession = self.pkceAuthSession
+    let tokenManager = self.tokenManager
+    let outboxProcessor = self.outboxProcessor
+    let syncEngine = self.syncEngine
+    let relayClient = self.relayClient
+
+    return SignInActions(
+      onLoadIDs: { request in
+        var logins: [(account: Account, clientID: LoginClientID)] = []
+        for account in try await database.fetchAccounts() where account.provider == request.provider
+        {
+          // An unreadable Keychain ends the sign-in here, so it can't look like a missing ID.
+          if let clientID = try await tokenManager?.loginClientID(for: account) {
+            logins.append((account, clientID))
+          }
+        }
+        return SignInIDs(
+          for: request,
+          saved: SavedConnectionSettings.load(),
+          builtIn: builtInSettings,
+          logins: logins
+        )
+      },
+      onSignIn: { request, clientID in
+        guard let pkceAuthSession, let tokenManager, let syncEngine else { return nil }
+        switch request {
+        case .newAccount(let provider):
+          try await Self.performAddAccount(
+            providerKind: provider,
+            clientID: clientID,
+            database: database,
+            pkceAuthSession: pkceAuthSession,
+            tokenManager: tokenManager,
+            syncEngine: syncEngine,
+            relayClient: relayClient
+          )
+          return nil
+        case .again(let account):
+          return try await Self.performSignInAgain(
+            to: account,
+            clientID: clientID,
+            database: database,
+            pkceAuthSession: pkceAuthSession,
+            tokenManager: tokenManager,
+            syncEngine: syncEngine,
+            outboxProcessor: outboxProcessor,
+            relayClient: relayClient
+          )
+        }
+      }
+    )
+  }
+
   func makeInboxActions(database: MailDatabase) -> InboxActions {
     let pkceAuthSession = self.pkceAuthSession
     let tokenManager = self.tokenManager
-    let builtInClientIDs = self.builtInClientIDs
     let outboxProcessor = self.outboxProcessor
     let syncEngine = self.syncEngine
     let relayClient = self.relayClient
@@ -396,63 +464,7 @@ final class AppRuntime: ObservableObject {
     #endif
 
     return InboxActions(
-      onAddAccount: { providerKind in
-        try await Self.performAddAccount(
-          providerKind: providerKind,
-          clientID: builtInClientIDs[providerKind, default: ""],
-          database: database,
-          pkceAuthSession: pkceAuthSession,
-          tokenManager: tokenManager,
-          syncEngine: syncEngine,
-          relayClient: relayClient
-        )
-      },
-      onReauthAccount: { account in
-        guard let pkceAuthSession, let tokenManager, let syncEngine else { return }
-        let result = try await pkceAuthSession.signIn(
-          provider: account.provider,
-          clientID: try await tokenManager.clientIDForSigningInAgain(
-            to: account,
-            chosen: builtInClientIDs[account.provider, default: ""]
-          ),
-          intent: .reauth(loginHint: account.email)
-        )
-        guard result.claims.subject == account.providerSubject else {
-          throw NSError(
-            domain: "MailApp.Reauth",
-            code: 1,
-            userInfo: [
-              NSLocalizedDescriptionKey:
-                "Signed in as \(result.claims.email), which does not match \(account.email). Please sign in with the original account."
-            ]
-          )
-        }
-        try await tokenManager.storeTokens(result.tokenBundle, for: account)
-        try await database.updateAuthState(accountId: account.id, authState: .active)
-        await outboxProcessor?.resumeAfterReauth(accountId: account.id)
-
-        if account.pushAuthState == .needsReauth, let relayClient {
-          do {
-            let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
-              provider: account.provider,
-              loginHint: account.email
-            )
-            try await relayClient.enablePushBadges(
-              account: account,
-              metadataAuthCode: handoff.authCode,
-              codeVerifier: handoff.codeVerifier,
-              redirectURI: handoff.redirectURI
-            )
-          } catch MailError.cancelled {
-            // Optional secondary push re-auth cancelled; proceed to sync mail.
-          } catch {
-            try? await syncEngine.syncAccount(accountId: account.id)
-            throw error
-          }
-        }
-
-        try? await syncEngine.syncAccount(accountId: account.id)
-      },
+      signIn: makeSignInActions(database: database),
       onReauthPushBadges: { account in
         try await Self.enrollPushBadges(
           for: account,
@@ -526,7 +538,6 @@ final class AppRuntime: ObservableObject {
   func makeSettingsActions(database: MailDatabase) -> SettingsActions {
     let pkceAuthSession = self.pkceAuthSession
     let tokenManager = self.tokenManager
-    let builtInClientIDs = self.builtInClientIDs
     let outboxProcessor = self.outboxProcessor
     let syncEngine = self.syncEngine
     let relayClient = self.relayClient
@@ -542,17 +553,7 @@ final class AppRuntime: ObservableObject {
     }
 
     return SettingsActions(
-      onAddAccount: { providerKind in
-        try await Self.performAddAccount(
-          providerKind: providerKind,
-          clientID: builtInClientIDs[providerKind, default: ""],
-          database: database,
-          pkceAuthSession: pkceAuthSession,
-          tokenManager: tokenManager,
-          syncEngine: syncEngine,
-          relayClient: relayClient
-        )
-      },
+      signIn: makeSignInActions(database: database),
       onRemoveAccount: { account in
         try await Self.performRemoveAccount(
           account: account,
@@ -692,12 +693,11 @@ final class AppRuntime: ObservableObject {
     providerKind: MailProviderKind,
     clientID: String,
     database: MailDatabase,
-    pkceAuthSession: PKCEAuthSession?,
-    tokenManager: TokenManager?,
-    syncEngine: SyncEngine?,
+    pkceAuthSession: PKCEAuthSession,
+    tokenManager: TokenManager,
+    syncEngine: SyncEngine,
     relayClient: RelayClient?
   ) async throws {
-    guard let pkceAuthSession, let tokenManager, let syncEngine else { return }
     let result = try await pkceAuthSession.signIn(
       provider: providerKind,
       clientID: clientID,
@@ -736,6 +736,50 @@ final class AppRuntime: ObservableObject {
     }
 
     try? await syncEngine.syncAccount(accountId: account.id)
+  }
+
+  /// Returns an error from the push sign-in that may follow, because the mail sign-in is done then.
+  private static func performSignInAgain(
+    to account: Account,
+    clientID: String,
+    database: MailDatabase,
+    pkceAuthSession: PKCEAuthSession,
+    tokenManager: TokenManager,
+    syncEngine: SyncEngine,
+    outboxProcessor: OutboxProcessor?,
+    relayClient: RelayClient?
+  ) async throws -> (any Error)? {
+    let result = try await pkceAuthSession.signIn(
+      provider: account.provider,
+      clientID: clientID,
+      intent: .reauth(loginHint: account.email)
+    )
+    try await tokenManager.replaceLogin(of: account, with: result)
+    try await database.updateAuthState(accountId: account.id, authState: .active)
+    await outboxProcessor?.resumeAfterReauth(accountId: account.id)
+
+    var pushError: (any Error)?
+    if account.pushAuthState == .needsReauth, let relayClient {
+      do {
+        let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
+          provider: account.provider,
+          loginHint: account.email
+        )
+        try await relayClient.enablePushBadges(
+          account: account,
+          metadataAuthCode: handoff.authCode,
+          codeVerifier: handoff.codeVerifier,
+          redirectURI: handoff.redirectURI
+        )
+      } catch MailError.cancelled {
+        // Push is optional, so there is nothing to report.
+      } catch {
+        pushError = error
+      }
+    }
+
+    try? await syncEngine.syncAccount(accountId: account.id)
+    return pushError
   }
 
   private static func enrollPushBadges(

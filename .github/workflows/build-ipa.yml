@@ -45,6 +45,11 @@ jobs:
           unzip -q "$dir/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Build and pack the IPA
+        env:
+          # Repository variables, public in every IPA. An unset one leaves its placeholder.
+          ROOK_GOOGLE_IOS_CLIENT_IDS: ${{ vars.ROOK_GOOGLE_IOS_CLIENT_IDS }}
+          ROOK_MICROSOFT_IOS_CLIENT_ID: ${{ vars.ROOK_MICROSOFT_IOS_CLIENT_ID }}
+          ROOK_RELAY_HOST: ${{ vars.ROOK_RELAY_HOST }}
         run: ./scripts/package-ipa.sh "$VERSION" "$RUNNER_TEMP/ipa/Rook-$VERSION.ipa"
       - name: Check that Info.plist matches project.yml
         run: git diff --exit-code ios/App/Info.plist

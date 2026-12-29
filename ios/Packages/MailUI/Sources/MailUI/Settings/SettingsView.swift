@@ -30,7 +30,7 @@ public struct BarkSettingsSnapshot: Sendable, Equatable {
 }
 
 public struct SettingsActions: Sendable {
-  public let onAddAccount: @Sendable (MailProviderKind) async throws -> Void
+  public let signIn: SignInActions
   public let onRemoveAccount: @Sendable (Account) async throws -> Void
   public let onTogglePushBadges:
     @Sendable (_ enable: Bool, _ accounts: [Account]) async throws -> Void
@@ -44,7 +44,7 @@ public struct SettingsActions: Sendable {
   public let onUnregisterDevice: @Sendable () async throws -> Void
 
   public init(
-    onAddAccount: @escaping @Sendable (MailProviderKind) async throws -> Void,
+    signIn: SignInActions,
     onRemoveAccount: @escaping @Sendable (Account) async throws -> Void,
     onTogglePushBadges:
       @escaping @Sendable (_ enable: Bool, _ accounts: [Account]) async throws -> Void,
@@ -58,7 +58,7 @@ public struct SettingsActions: Sendable {
     onSendTestBarkPush: @escaping @Sendable () async throws -> Void,
     onUnregisterDevice: @escaping @Sendable () async throws -> Void
   ) {
-    self.onAddAccount = onAddAccount
+    self.signIn = signIn
     self.onRemoveAccount = onRemoveAccount
     self.onTogglePushBadges = onTogglePushBadges
     self.onFinishPushBadgeSetup = onFinishPushBadgeSetup
@@ -87,6 +87,7 @@ public struct SettingsView: View {
   @State private var accountsObservation: AnyDatabaseCancellable?
   @State private var isUpdatingPushBadges: Bool = false
   @State private var showAddAccountDialog: Bool = false
+  @State private var signInFlow: SignInFlow
   @State private var accountPendingRemoval: Account?
   @State private var errorMessage: String?
 
@@ -110,6 +111,7 @@ public struct SettingsView: View {
   ) {
     self.database = database
     self.actions = actions
+    _signInFlow = State(initialValue: SignInFlow(actions: actions.signIn))
     self.onDismiss = onDismiss
   }
 
@@ -325,12 +327,18 @@ public struct SettingsView: View {
         titleVisibility: .visible
       ) {
         Button("Google (Gmail / Workspace)") {
-          Task { await addAccount(provider: .gmail) }
+          Task { await signInFlow.start(.newAccount(.gmail)) }
         }
         Button("Microsoft (Outlook.com)") {
-          Task { await addAccount(provider: .graph) }
+          Task { await signInFlow.start(.newAccount(.graph)) }
         }
         Button("Cancel", role: .cancel) {}
+      }
+      .signInFlow(signInFlow)
+      .onChange(of: signInFlow.isRunning) { _, isRunning in
+        if !isRunning {
+          refreshPushState()
+        }
       }
       .alert(
         "Remove Account?",
@@ -742,17 +750,6 @@ public struct SettingsView: View {
     defer { isUpdatingPushBadges = false }
     do {
       try await actions.onFinishPushBadgeSetup(account)
-    } catch MailError.cancelled {
-      // User dismissed OAuth sheet
-    } catch {
-      errorMessage = error.localizedDescription
-    }
-    refreshPushState()
-  }
-
-  private func addAccount(provider: MailProviderKind) async {
-    do {
-      try await actions.onAddAccount(provider)
     } catch MailError.cancelled {
       // User dismissed OAuth sheet
     } catch {

@@ -9,8 +9,7 @@ Reference and runbooks for running Rook. For a first installation, follow the [i
 **iOS: `ios/Local.xcconfig.local`**
 
 ```text
-GOOGLE_IOS_CLIENT_ID = <your iOS client ID>
-GOOGLE_IOS_REDIRECT_SCHEME = <your reversed iOS client ID>
+GOOGLE_IOS_CLIENT_IDS = <your iOS client IDs, see below>
 GOOGLE_WORKER_CLIENT_ID = <your Worker client ID>
 MICROSOFT_IOS_CLIENT_ID = <your iOS app ID>
 MICROSOFT_WORKER_CLIENT_ID = <your Worker app ID>
@@ -19,7 +18,9 @@ WORKER_HOST[config=Release] = <your prod Worker hostname, without https://>
 DEVELOPMENT_TEAM = <your Apple team ID, for device builds>
 ```
 
-Pass it to every build. Its values override the project's:
+`GOOGLE_IOS_CLIENT_IDS` takes one ID or several, separated by commas. Give each a short name to tell them apart when you sign in: `home=<ID>,work=<ID>`. A name has 1 to 20 letters from A to Z, digits, spaces or hyphens. Don't use an email address: everyone who has the app file can read it. Rook skips an entry it can't read, so if an ID is missing from its list, check the spelling. Without any ID, Rook says **No sign-in ID yet** when you add an account.
+
+Pass the file to every build. Its values override the project's:
 
 ```bash
 xcodegen generate --spec ios/project.yml
@@ -45,7 +46,7 @@ Rook strictly separates **iOS full-access OAuth clients** (public PKCE, tokens s
 1. **iOS Native Client (Full Access, iOS App Only)**
    - Create an **iOS** OAuth 2.0 Client ID in your primary GCP project.
    - Set the iOS bundle ID (`com.rookmail.Rook` or your chosen bundle ID).
-   - Copy the client ID into `GOOGLE_IOS_CLIENT_ID` and its reversed form into `GOOGLE_IOS_REDIRECT_SCHEME`.
+   - Add the client ID to `GOOGLE_IOS_CLIENT_IDS`. Rook derives the callback scheme (the reversed client ID) from it.
    - Uses `.customScheme` PKCE (`ASWebAuthenticationSession`); no client secret is issued or used.
 
 2. **Worker Metadata Client (Separate GCP Project, Confidential Web)**
@@ -54,7 +55,7 @@ Rook strictly separates **iOS full-access OAuth clients** (public PKCE, tokens s
    - Set `GOOGLE_WORKER_CLIENT_ID` in both local files and upload `GOOGLE_WORKER_CLIENT_SECRET` via `wrangler secret put`.
 
 3. **Google Workspace Admin Console Allowlisting**
-   - For Google Workspace accounts, an administrator must allowlist **both** Client IDs (`GOOGLE_IOS_CLIENT_ID` and `GOOGLE_WORKER_CLIENT_ID`) under:
+   - For Google Workspace accounts, an administrator must allowlist **both** Client IDs (the one from `GOOGLE_IOS_CLIENT_IDS` that the account uses, and `GOOGLE_WORKER_CLIENT_ID`) under:
      `Security > Access and data control > API controls > App access control`
 
 Set both projects to user type **External** and publishing status **In production**. In **Testing**, Google ends refresh tokens after 7 days.
@@ -132,7 +133,17 @@ SideStore signs Rook on the phone, so the file it gets is not signed. On a Mac w
 ./scripts/verify-ipa.sh .build/ipa/Rook-0.0.1.ipa 0.0.1
 ```
 
-- `package-ipa.sh` takes a version like `1.2.3`, without leading zeros, and uses it as the build number too. It takes the other values from `ios/project.yml` and does not read `ios/Local.xcconfig.local`. So unless you changed `project.yml`, the app holds only the placeholders and can't sign in. Don't install it over a Rook you use: it replaces that app, and the accounts in it stop working. The script regenerates `ios/Rook.xcodeproj`, so if you also build from Xcode, choose your team there again. For an app with your own IDs, follow Path B in the [install guide](bark-install-guide.md#path-b-sidestore).
+- `package-ipa.sh` takes a version like `1.2.3`, without leading zeros, and uses it as the build number too. It does not read `ios/Local.xcconfig.local`. The script regenerates `ios/Rook.xcodeproj`, so if you also build from Xcode, choose your team there again.
+- `package-ipa.sh` builds in the sign-in IDs and the relay address from these environment variables. CI fills them from the repository variables of the same name:
+
+  | Variable | Value |
+  | --- | --- |
+  | `ROOK_GOOGLE_IOS_CLIENT_IDS` | One or more Google IDs, written as in `GOOGLE_IOS_CLIENT_IDS` above, but without spaces around the commas or `=` |
+  | `ROOK_MICROSOFT_IOS_CLIENT_ID` | The Microsoft app ID |
+  | `ROOK_RELAY_HOST` | The relay's host name, without `https://` |
+
+  The script stops at a value it can't use. **Everyone who has the IPA can read these values**, so never put a client secret there. An empty or missing variable leaves the placeholder. An app without sign-in IDs can't add an account. The relay's own IDs for push (`GOOGLE_WORKER_CLIENT_ID`, `MICROSOFT_WORKER_CLIENT_ID`) can't be set this way; for an app that has them too, follow Path B in the [install guide](bark-install-guide.md#path-b-sidestore).
+- An IPA you install replaces the Rook on the phone, with all its built-in values. Accounts you are signed in to keep the ID they were made with.
 - `package-ipa.sh` also writes `Rook-0.0.1.dSYM.zip` next to the IPA. To keep the download small, the app has no debug symbols, so a crash report can only be read together with this file from the same build. Keep it as long as anyone uses that build; running the script again with the same file name deletes both files first, even if the new build then fails. It holds file paths from your Mac, including your user name, so don't share it.
 - `verify-ipa.sh` reads only the finished file. It fails if the version, the bundle ID or the minimum iOS version is wrong, if the program is not built for iPhone, if the program still has debug symbols, if the badge shortcut is missing, or if the file holds an entitlement, a permission text, a provisioning profile or hidden macOS files. If all is well, it writes `rook-release.json` next to the IPA, with the version, size and SHA-256 that the SideStore source needs.
 
