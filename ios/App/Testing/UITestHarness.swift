@@ -80,18 +80,36 @@
     /// Made-up Google IDs, put together at run time because the placeholder check refuses anything
     /// in a tracked file that looks like a real one. The sample Gmail account uses `home`.
     private static func googleID(_ name: String) -> String {
-      let number = name == "home" ? "123456" : "234567"
+      let number: String
+      switch name {
+      case "home":
+        number = "123456"
+      case "work":
+        number = "234567"
+      default:
+        let hash = name.utf8.reduce(UInt64(5381)) { (($0 &<< 5) &+ $0) &+ UInt64($1) }
+        number = String(300_000 + Int(hash % 699_999))
+      }
       return [number, "uitest.apps.googleusercontent.com"].joined(separator: "-")
     }
 
-    /// `-UITestGoogleIDs home,work` builds in those IDs. Without it, the app uses what its own
-    /// `Info.plist` holds.
+    private static let builtInMicrosoftID = "a1b2c3d4-0000-4000-8000-00000000abcd"
+
+    /// `-UITestGoogleIDs home,work` builds in those IDs; `-UITestMicrosoftID built-in` builds in a
+    /// Microsoft ID. Without either, the app uses what its own `Info.plist` holds.
     public static var builtInSettings: BuiltInConnectionSettings? {
-      guard isActive, let names = argument("-UITestGoogleIDs") else { return nil }
-      let list = names.split(separator: ",").map { "\($0)=\(googleID(String($0)))" }
-      return BuiltInConnectionSettings(
-        infoDictionary: ["GOOGLE_IOS_CLIENT_IDS": list.joined(separator: ",")]
-      )
+      let googleNames = argument("-UITestGoogleIDs")
+      let microsoftFlag = argument("-UITestMicrosoftID")
+      guard isActive, googleNames != nil || microsoftFlag != nil else { return nil }
+      var info: [String: Any] = [:]
+      if let googleNames {
+        let list = googleNames.split(separator: ",").map { "\($0)=\(googleID(String($0)))" }
+        info["GOOGLE_IOS_CLIENT_IDS"] = list.joined(separator: ",")
+      }
+      if microsoftFlag == "built-in" {
+        info["MICROSOFT_IOS_CLIENT_ID"] = builtInMicrosoftID
+      }
+      return BuiltInConnectionSettings(infoDictionary: info)
     }
 
     /// `-UITestGmailLogin ended|refused|noID` makes the sample Gmail account ask for a new sign-in.
@@ -102,9 +120,13 @@
     /// Holds the logins. `-UITestKeychain locked` makes them unreadable once the samples are stored.
     public static let keychainBacking = UITestKeychainBacking()
 
-    /// `-UITestGmailPush ended` makes it ask for a new push sign-in as well.
+    /// `-UITestGmailPush ended` makes the sample Gmail account ask for a new push sign-in as well.
     private static var gmailPushState: PushAuthState {
       argument("-UITestGmailPush") == "ended" ? .needsReauth : .disabled
+    }
+
+    private static var hasEmptyAccounts: Bool {
+      ProcessInfo.processInfo.arguments.contains("-UITestEmptyAccounts")
     }
 
     public static let gmailAccountId = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
@@ -122,6 +144,15 @@
 
     public static func resetAppSettings() {
       AppSettings().save()
+      SavedConnectionSettings.clear()
+      if let savedNames = argument("-UITestSavedGoogleIDs") {
+        let entries = savedNames.split(separator: ",").compactMap { raw -> GoogleSignInID? in
+          let name = String(raw)
+          return try? GoogleSignInID(googleID(name), name: name)
+        }
+        var saved = SavedConnectionSettings(googleIDs: entries)
+        saved.save()
+      }
     }
 
     public static func prepareCleanDirectories() -> (dbDir: URL, bodiesDir: URL) {
@@ -141,6 +172,9 @@
       tokenManager: TokenManager,
       keychainStore: KeychainStore
     ) async throws {
+      if hasEmptyAccounts {
+        return
+      }
       let now = Date()
 
       let gmailAccount = Account(

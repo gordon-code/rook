@@ -4,6 +4,9 @@ import XCTest
 final class SignInIDUITests: XCTestCase {
   private static let hint =
     "Built-in Google IDs only work for the person who published this copy of Rook."
+  /// How long a check waits for the app. A single look at the screen can take over 20 seconds on
+  /// GitHub's Macs. A wait ends as soon as its condition holds, so only a failure takes this long.
+  private let limit: TimeInterval = 60
   private var app: XCUIApplication!
 
   override func setUp() async throws {
@@ -15,6 +18,9 @@ final class SignInIDUITests: XCTestCase {
   /// page that opens without an answer left shows an error.
   private func launch(
     googleIDs: String? = nil,
+    savedGoogleIDs: String? = nil,
+    microsoftID: String? = nil,
+    emptyAccounts: Bool = false,
     gmailLogin: String? = nil,
     gmailPush: String? = nil,
     isGmailSilent: Bool = false,
@@ -34,16 +40,29 @@ final class SignInIDUITests: XCTestCase {
     if let googleIDs {
       app.launchArguments += ["-UITestGoogleIDs", googleIDs]
     }
+    if let savedGoogleIDs {
+      app.launchArguments += ["-UITestSavedGoogleIDs", savedGoogleIDs]
+    }
+    if let microsoftID {
+      app.launchArguments += ["-UITestMicrosoftID", microsoftID]
+    }
+    if emptyAccounts {
+      app.launchArguments += ["-UITestEmptyAccounts"]
+    }
     if let gmailLogin {
       app.launchArguments += ["-UITestGmailLogin", gmailLogin]
     }
     app.launch()
-    XCTAssertTrue(app.cells["thread-row-t-inbox-1"].waitForExistence(timeout: 20))
+    if emptyAccounts {
+      XCTAssertTrue(app.buttons["welcome-sign-in-ids-button"].waitForExistence(timeout: limit))
+    } else {
+      XCTAssertTrue(app.cells["thread-row-t-inbox-1"].waitForExistence(timeout: limit))
+    }
   }
 
   private func openSettings() {
     app.buttons["settings-button"].tap()
-    XCTAssertTrue(app.buttons["settings-add-account-button"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["settings-add-account-button"].waitForExistence(timeout: limit))
   }
 
   private func addAccount(_ provider: String) {
@@ -53,10 +72,10 @@ final class SignInIDUITests: XCTestCase {
       for: NSPredicate(format: "isEnabled == true"),
       evaluatedWith: addButton
     )
-    wait(for: [isReady], timeout: 5)
+    wait(for: [isReady], timeout: limit)
     addButton.tap()
     let button = app.buttons[provider]
-    XCTAssertTrue(button.waitForExistence(timeout: 5))
+    XCTAssertTrue(button.waitForExistence(timeout: limit))
     button.tap()
   }
 
@@ -67,17 +86,17 @@ final class SignInIDUITests: XCTestCase {
   /// Waits for a message with this title and text, then taps `button`.
   private func expectAlert(_ title: String, _ text: String, tap button: String = "OK") {
     let alert = app.alerts[title]
-    XCTAssertTrue(alert.waitForExistence(timeout: 5), "No alert '\(title)'")
+    XCTAssertTrue(alert.waitForExistence(timeout: limit), "No alert '\(title)'")
     let message = alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text))
     XCTAssertTrue(message.firstMatch.exists, "'\(title)' lacks '\(text)'")
     alert.buttons[button].tap()
-    XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(alert.waitForNonExistence(timeout: limit))
   }
 
   /// Waits for the list of IDs and checks how one of them is described.
   private func expectID(_ name: String, _ usage: String) {
     let row = app.buttons["sign-in-id-\(name)"]
-    XCTAssertTrue(row.waitForExistence(timeout: 5), "'\(name)' is not listed")
+    XCTAssertTrue(row.waitForExistence(timeout: limit), "'\(name)' is not listed")
     for text in [name, "uitest.apps.googleusercontent.com", usage] {
       XCTAssertTrue(row.label.contains(text), "'\(name)' says '\(row.label)', not '\(text)'")
     }
@@ -85,6 +104,19 @@ final class SignInIDUITests: XCTestCase {
 
   private func pickID(_ name: String) {
     app.buttons["sign-in-id-\(name)"].tap()
+  }
+
+  private func clearAndType(_ text: String, into field: XCUIElement) {
+    XCTAssertTrue(field.waitForExistence(timeout: limit))
+    field.tap()
+    if let existing = field.value as? String, !existing.isEmpty,
+      existing != field.placeholderValue
+    {
+      field.coordinate(withNormalizedOffset: CGVector(dx: 0.99, dy: 0.5)).tap()
+      let deletes = String(repeating: XCUIKeyboardKey.delete.rawValue, count: existing.count)
+      field.typeText(deletes)
+    }
+    field.typeText(text)
   }
 
   /// The app's own `Info.plist` holds only the placeholders here.
@@ -239,5 +271,159 @@ final class SignInIDUITests: XCTestCase {
     expectAlert("Sign-In Failed", "The iPhone Keychain failed")
     XCTAssertFalse(app.buttons["sign-in-id-work"].exists)
     XCTAssertTrue(app.buttons["Re-auth"].exists)
+  }
+
+  // MARK: - Own Sign-In IDs
+
+  func testWelcomePageValidatesSecretAndRefusedValueAndShowsUnnamedID() {
+    launch(emptyAccounts: true, signIns: "signedIn")
+    app.buttons["welcome-sign-in-ids-button"].tap()
+
+    let googleField = app.textFields["google-id-input-field"]
+    let saveButton = app.buttons["sign-in-ids-save-button"]
+    XCTAssertTrue(googleField.waitForExistence(timeout: limit))
+
+    // Refused value disables Save and shows the rule's message.
+    clearAndType("not-a-google-id", into: googleField)
+    let googleError = app.staticTexts["google-id-error"]
+    XCTAssertTrue(googleError.waitForExistence(timeout: limit))
+    XCTAssertTrue(googleError.label.contains(".apps.googleusercontent.com"))
+    XCTAssertFalse(saveButton.isEnabled)
+
+    // Pasted client secret shows the dedicated secret message and keeps Save disabled.
+    let secret = ["GOCSPX", "notarealclientsecret"].joined(separator: "-")
+    clearAndType(secret, into: googleField)
+    XCTAssertTrue(
+      googleError.label.contains("This is a client secret. Rook never needs it."),
+      googleError.label
+    )
+    XCTAssertFalse(saveButton.isEnabled)
+
+    // Add an unnamed Google ID and a named one, then save.
+    let unnamedID = ["555111", "own.apps.googleusercontent.com"].joined(separator: "-")
+    let namedID = ["555222", "own.apps.googleusercontent.com"].joined(separator: "-")
+    clearAndType(unnamedID, into: googleField)
+    let addGoogleButton = app.buttons["add-google-id-button"]
+    XCTAssertTrue(addGoogleButton.isEnabled)
+    addGoogleButton.tap()
+
+    clearAndType(namedID, into: googleField)
+    clearAndType("work", into: app.textFields["google-name-input-field"])
+    addGoogleButton.tap()
+
+    XCTAssertTrue(saveButton.isEnabled)
+    saveButton.tap()
+    XCTAssertTrue(saveButton.waitForNonExistence(timeout: limit))
+
+    // Taking effect at once: Add Account on welcome page offers both IDs, including the unnamed one.
+    app.buttons["add-account-button"].tap()
+    let googleChoice = app.buttons["Google (Gmail / Workspace)"]
+    XCTAssertTrue(googleChoice.waitForExistence(timeout: limit))
+    googleChoice.tap()
+
+    let unnamedRow = app.buttons["sign-in-id-\(unnamedID)"]
+    XCTAssertTrue(unnamedRow.waitForExistence(timeout: limit))
+    XCTAssertTrue(unnamedRow.label.contains(unnamedID))
+    XCTAssertTrue(unnamedRow.label.contains("Not used yet"))
+    XCTAssertTrue(app.buttons["sign-in-id-work"].exists)
+    unnamedRow.tap()
+
+    XCTAssertTrue(app.buttons["settings-button"].waitForExistence(timeout: limit))
+  }
+
+  func testSettingsSignInIDsManagesBuiltInEnteredAndMicrosoftIDs() {
+    launch(googleIDs: "home", microsoftID: "built-in")
+    openSettings()
+    app.buttons["settings-sign-in-ids-link"].tap()
+
+    let existingNote = app.staticTexts["sign-in-ids-existing-accounts-note"]
+    XCTAssertTrue(existingNote.waitForExistence(timeout: limit))
+    XCTAssertEqual(
+      existingNote.label,
+      "Existing accounts keep working with their current ID. New sign-ins use the new one."
+    )
+
+    // Built-in Google ID is marked "Built in" and cannot be removed.
+    XCTAssertTrue(app.staticTexts["Built in"].exists)
+    XCTAssertFalse(app.buttons["remove-google-id-home"].exists)
+
+    // Adding a duplicate of the built-in Google ID is refused.
+    let googleField = app.textFields["google-id-input-field"]
+    let builtInGoogle = ["123456", "uitest.apps.googleusercontent.com"].joined(separator: "-")
+    clearAndType(builtInGoogle, into: googleField)
+    let googleError = app.staticTexts["google-id-error"]
+    XCTAssertTrue(googleError.waitForExistence(timeout: limit))
+    XCTAssertTrue(googleError.label.contains("already listed"))
+    XCTAssertFalse(app.buttons["sign-in-ids-save-button"].isEnabled)
+
+    // Add an entered Google ID and remove it (unused -> no confirmation needed).
+    let enteredID = ["666111", "own.apps.googleusercontent.com"].joined(separator: "-")
+    clearAndType(enteredID, into: googleField)
+    clearAndType("extra", into: app.textFields["google-name-input-field"])
+    app.buttons["add-google-id-button"].tap()
+
+    let removeExtra = app.buttons["remove-google-id-extra"]
+    XCTAssertTrue(removeExtra.waitForExistence(timeout: limit))
+    removeExtra.tap()
+    XCTAssertTrue(removeExtra.waitForNonExistence(timeout: limit))
+
+    // Microsoft field accepts a custom ID and offers "Use built-in" to clear it back.
+    let msField = app.textFields["microsoft-id-input-field"]
+    clearAndType("b2c3d4e5-0000-4000-8000-00000000bcde", into: msField)
+    let useBuiltIn = app.buttons["microsoft-use-built-in-button"]
+    XCTAssertTrue(useBuiltIn.waitForExistence(timeout: limit))
+    useBuiltIn.tap()
+    XCTAssertTrue(useBuiltIn.waitForNonExistence(timeout: limit))
+
+    app.buttons["sign-in-ids-save-button"].tap()
+    XCTAssertTrue(app.buttons["settings-add-account-button"].waitForExistence(timeout: limit))
+  }
+
+  func testRemovingInUseGoogleIDConfirmsNamingTheAccount() {
+    launch(savedGoogleIDs: "home")
+    openSettings()
+    app.buttons["settings-sign-in-ids-link"].tap()
+
+    let removeHome = app.buttons["remove-google-id-home"]
+    XCTAssertTrue(removeHome.waitForExistence(timeout: limit))
+    removeHome.tap()
+
+    expectAlert("Remove sign-in ID?", "alice@gmail.com", tap: "Cancel")
+    XCTAssertTrue(removeHome.exists)
+
+    removeHome.tap()
+    expectAlert("Remove sign-in ID?", "alice@gmail.com", tap: "Remove")
+    XCTAssertTrue(removeHome.waitForNonExistence(timeout: limit))
+
+    app.buttons["sign-in-ids-save-button"].tap()
+    XCTAssertTrue(app.buttons["settings-add-account-button"].waitForExistence(timeout: limit))
+  }
+
+  func testNoIDAndHintAlertsOpenSignInIDs() {
+    launch()
+    openSettings()
+    addGoogleAccount()
+    expectAlert(
+      "No sign-in ID yet",
+      "Rook has no sign-in ID for Google",
+      tap: "Use My Own Sign-In IDs"
+    )
+    XCTAssertTrue(app.navigationBars["Sign-in IDs"].waitForExistence(timeout: limit))
+
+    app.terminate()
+    launch(googleIDs: "work", signIns: "cancelled")
+    openSettings()
+    addGoogleAccount()
+    expectAlert("Not Signed In", Self.hint, tap: "Use My Own Sign-In IDs")
+    XCTAssertTrue(app.navigationBars["Sign-in IDs"].waitForExistence(timeout: limit))
+  }
+
+  func testLockedKeychainPreventsEditingSignInIDs() {
+    launch(savedGoogleIDs: "home", isKeychainLocked: true)
+    openSettings()
+    app.buttons["settings-sign-in-ids-link"].tap()
+    XCTAssertTrue(app.staticTexts["Could Not Load Sign-In IDs"].waitForExistence(timeout: limit))
+    XCTAssertFalse(app.buttons["sign-in-ids-save-button"].isEnabled)
+    XCTAssertFalse(app.buttons["remove-google-id-home"].exists)
   }
 }

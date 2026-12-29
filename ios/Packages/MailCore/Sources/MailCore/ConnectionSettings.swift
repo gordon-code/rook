@@ -273,6 +273,11 @@ public struct SavedConnectionSettings: Codable, Hashable, Sendable {
       hasUnreadableValues = false
     }
   }
+
+  /// Removes all saved connection settings from `defaults`.
+  public static func clear(in defaults: UserDefaults = .standard) {
+    defaults.removeObject(forKey: defaultsKey)
+  }
 }
 
 /// What a new sign-in or enrollment uses: the user's values first, then the built-in ones.
@@ -343,14 +348,31 @@ private struct Readable<Value: Decodable>: Decodable {
 
 // MARK: - Shared checks
 
-/// Trims outer whitespace and lowercases. Text with a non-ASCII character keeps its case,
-/// because some of those lowercase to an ASCII letter and would pass the checks after it.
+/// Trims outer whitespace and invisible format characters (such as direction marks, BOM, and soft
+/// hyphen) and lowercases. Text with a non-ASCII character inside keeps its case, because some of
+/// those lowercase to an ASCII letter and would pass the checks after it.
 private func normalized(_ text: String) throws(ConnectionValueError) -> String {
-  let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+  let scalars = text.unicodeScalars
+  var start = scalars.startIndex
+  var end = scalars.endIndex
+  while start < end, isTrimmableEdgeScalar(scalars[start]) {
+    start = scalars.index(after: start)
+  }
+  while end > start {
+    let before = scalars.index(before: end)
+    guard isTrimmableEdgeScalar(scalars[before]) else { break }
+    end = before
+  }
+  let trimmed = String(scalars[start..<end])
   guard !trimmed.isEmpty else { throw .empty }
   let lowercased = trimmed.lowercased()
   guard !lowercased.hasPrefix("gocspx-") else { throw .clientSecret }
   return trimmed.utf8.allSatisfy { $0 < 0x80 } ? lowercased : trimmed
+}
+
+private func isTrimmableEdgeScalar(_ scalar: Unicode.Scalar) -> Bool {
+  CharacterSet.whitespacesAndNewlines.contains(scalar)
+    || scalar.properties.isDefaultIgnorableCodePoint
 }
 
 private func isUUID(_ text: String) -> Bool {

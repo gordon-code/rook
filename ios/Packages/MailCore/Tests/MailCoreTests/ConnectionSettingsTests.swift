@@ -41,6 +41,12 @@ final class ConnectionSettingsTests: XCTestCase {
   func testGoogleIDIsTrimmedAndStoredInLowercase() throws {
     XCTAssertEqual(try GoogleSignInID(" \n\t\(googleID())\r\n").id, googleID())
     XCTAssertEqual(try GoogleSignInID(googleID().uppercased()).id, googleID())
+    // Invisible characters copied from web pages are stripped from the edges only.
+    for edge in ["\u{FEFF}", "\u{200E}", "\u{200F}", "\u{00AD}", "\u{200B}"] {
+      XCTAssertEqual(try GoogleSignInID("\(edge)\(googleID())\(edge)").id, googleID())
+      XCTAssertEqual(try MicrosoftSignInID("\(edge)\(microsoftID)\(edge)").id, microsoftID)
+      XCTAssertEqual(try RelayAddress("\(edge)relay.rook.test\(edge)").host, "relay.rook.test")
+    }
   }
 
   func testGoogleCallbackSchemeIsDerived() throws {
@@ -458,6 +464,10 @@ final class ConnectionSettingsTests: XCTestCase {
     var empty = SavedConnectionSettings()
     empty.save(to: defaults)
     XCTAssertEqual(SavedConnectionSettings.load(from: defaults), empty)
+
+    SavedConnectionSettings.clear(in: defaults)
+    XCTAssertNil(defaults.object(forKey: storageKey))
+    XCTAssertEqual(SavedConnectionSettings.load(from: defaults), SavedConnectionSettings())
   }
 
   func testSavingReplacesUnreadableValues() throws {

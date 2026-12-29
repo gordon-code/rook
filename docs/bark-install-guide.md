@@ -388,6 +388,8 @@ Open Rook, tap **Add Account**, and choose **Google (Gmail / Workspace)** or **M
 
 You can build in several Google client IDs, for example one per Google account: set `GOOGLE_IOS_CLIENT_IDS` to `home=<ID>,work=<ID>`. The names are only labels, see [Keep Real Values Out of Git](setup.md#keep-real-values-out-of-git). Rook then asks which ID to use and shows which account already uses one. Each account stays with the ID it signed in with. When it has to sign in again, Rook uses that ID. If the ID was refused, or is missing while others are built in, Rook asks which one to use. If a sign-in is cancelled or fails and there is another ID, tap **Use Another ID**.
 
+You can also add or manage your own Google and Microsoft sign-in IDs directly in Rook without rebuilding the app: open **Settings** > **Sign-in IDs**, or tap **Use My Own Sign-In IDs** on the welcome screen or when a sign-in ID is missing or refused. Built-in IDs are marked **Built in** and cannot be removed; your own IDs can be added (with an optional name for Google) and removed. For Microsoft, tap **Use built-in** to switch back if a built-in ID is present. Existing accounts keep working with their current ID, and new sign-ins use your updated list right away. Sign-in IDs are not secrets; never paste a `GOCSPX-` client secret.
+
 > **Check before continuing**
 > - [ ] Rook opens and shows your mail
 > - [ ] You know when the 7 days end and how you will renew

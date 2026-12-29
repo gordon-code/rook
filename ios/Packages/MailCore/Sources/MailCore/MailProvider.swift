@@ -20,7 +20,7 @@ public enum MailError: Error, LocalizedError, Sendable, Hashable {
     case .invalidGrant:
       return "Your sign-in session expired or was revoked. Please re-authenticate your account."
     case .signInIDRefused(let provider):
-      return "\(provider.companyName) doesn't accept this sign-in ID. Choose another one."
+      return "\(provider.companyName) doesn't accept this sign-in ID."
     case .adminPolicyEnforced:
       return
         "Your Google Workspace administrator blocked access (admin_policy_enforced). Allowlist both the Rook iOS and Rook Push Relay OAuth Client IDs in Google Workspace Admin Console under Security > Access and data control > API controls > App access control."

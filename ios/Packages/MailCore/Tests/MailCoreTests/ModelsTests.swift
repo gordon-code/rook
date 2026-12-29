@@ -262,11 +262,11 @@ final class ModelsTests: XCTestCase {
 
     XCTAssertEqual(
       MailError.signInIDRefused(.gmail).localizedDescription,
-      "Google doesn't accept this sign-in ID. Choose another one."
+      "Google doesn't accept this sign-in ID."
     )
     XCTAssertEqual(
       MailError.signInIDRefused(.graph).localizedDescription,
-      "Microsoft doesn't accept this sign-in ID. Choose another one."
+      "Microsoft doesn't accept this sign-in ID."
     )
 
     let allCases: [MailError] = [
