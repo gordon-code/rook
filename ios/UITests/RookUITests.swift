@@ -344,9 +344,14 @@ final class RookUITests: XCTestCase {
     XCTAssertTrue(licences.waitForExistence(timeout: limit))
   }
 
-  private func openSettings() {
-    app.buttons["settings-button"].tap()
-    XCTAssertTrue(app.buttons["settings-done-button"].waitForExistence(timeout: limit))
+  private func openSettings(line: UInt = #line) {
+    let settingsButton = app.buttons["settings-button"]
+    assertBecomesHittable(settingsButton, "Settings button did not become hittable", line: line)
+    settingsButton.tap()
+    XCTAssertTrue(
+      app.buttons["settings-done-button"].waitForExistence(timeout: limit),
+      line: line
+    )
   }
 
   /// Checks the subject inside the opened message, because the list shows the same subjects.
