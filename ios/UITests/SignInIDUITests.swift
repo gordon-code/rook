@@ -20,6 +20,7 @@ final class SignInIDUITests: XCTestCase {
     googleIDs: String? = nil,
     savedGoogleIDs: String? = nil,
     microsoftID: String? = nil,
+    savedMicrosoftID: String? = nil,
     emptyAccounts: Bool = false,
     gmailLogin: String? = nil,
     gmailPush: String? = nil,
@@ -45,6 +46,9 @@ final class SignInIDUITests: XCTestCase {
     }
     if let microsoftID {
       app.launchArguments += ["-UITestMicrosoftID", microsoftID]
+    }
+    if let savedMicrosoftID {
+      app.launchArguments += ["-UITestSavedMicrosoftID", savedMicrosoftID]
     }
     if emptyAccounts {
       app.launchArguments += ["-UITestEmptyAccounts"]
@@ -109,9 +113,12 @@ final class SignInIDUITests: XCTestCase {
   private func clearAndType(_ text: String, into field: XCUIElement) {
     XCTAssertTrue(field.waitForExistence(timeout: limit))
     field.tap()
-    if let existing = field.value as? String, !existing.isEmpty,
-      existing != field.placeholderValue
-    {
+    for _ in 0..<3 {
+      guard let existing = field.value as? String, !existing.isEmpty,
+        existing != field.placeholderValue
+      else {
+        break
+      }
       field.coordinate(withNormalizedOffset: CGVector(dx: 0.99, dy: 0.5)).tap()
       let deletes = String(repeating: XCUIKeyboardKey.delete.rawValue, count: existing.count)
       field.typeText(deletes)
@@ -343,13 +350,22 @@ final class SignInIDUITests: XCTestCase {
       "Existing accounts keep working with their current ID. New sign-ins use the new one."
     )
 
-    // Built-in Google ID is marked "Built in" and cannot be removed.
-    XCTAssertTrue(app.staticTexts["Built in"].exists)
-    XCTAssertFalse(app.buttons["remove-google-id-home"].exists)
+    // Built-in Google and Microsoft IDs are marked "Built in" on their own rows and cannot be removed.
+    let builtInGoogle = ["123456", "uitest.apps.googleusercontent.com"].joined(separator: "-")
+    let builtInGoogleRow = app.otherElements["google-id-row-\(builtInGoogle)"]
+    XCTAssertTrue(builtInGoogleRow.waitForExistence(timeout: limit))
+    XCTAssertTrue(
+      builtInGoogleRow.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Built in"))
+        .firstMatch.exists
+    )
+    XCTAssertFalse(app.buttons["remove-google-id-\(builtInGoogle)"].exists)
+
+    let builtInMicrosoftRow = app.staticTexts["microsoft-built-in-row"]
+    XCTAssertTrue(builtInMicrosoftRow.waitForExistence(timeout: limit))
+    XCTAssertTrue(builtInMicrosoftRow.label.contains("Built in"))
 
     // Adding a duplicate of the built-in Google ID is refused.
     let googleField = app.textFields["google-id-input-field"]
-    let builtInGoogle = ["123456", "uitest.apps.googleusercontent.com"].joined(separator: "-")
     clearAndType(builtInGoogle, into: googleField)
     let googleError = app.staticTexts["google-id-error"]
     XCTAssertTrue(googleError.waitForExistence(timeout: limit))
@@ -362,21 +378,28 @@ final class SignInIDUITests: XCTestCase {
     clearAndType("extra", into: app.textFields["google-name-input-field"])
     app.buttons["add-google-id-button"].tap()
 
-    let removeExtra = app.buttons["remove-google-id-extra"]
+    let removeExtra = app.buttons["remove-google-id-\(enteredID)"]
     XCTAssertTrue(removeExtra.waitForExistence(timeout: limit))
     removeExtra.tap()
     XCTAssertTrue(removeExtra.waitForNonExistence(timeout: limit))
 
-    // Microsoft field accepts a custom ID and offers "Use built-in" to clear it back.
+    // Microsoft field accepts a custom ID, offers "Use built-in", and persists when saved.
+    let customMS = "b2c3d4e5-0000-4000-8000-00000000bcde"
     let msField = app.textFields["microsoft-id-input-field"]
-    clearAndType("b2c3d4e5-0000-4000-8000-00000000bcde", into: msField)
+    clearAndType(customMS, into: msField)
     let useBuiltIn = app.buttons["microsoft-use-built-in-button"]
     XCTAssertTrue(useBuiltIn.waitForExistence(timeout: limit))
     useBuiltIn.tap()
     XCTAssertTrue(useBuiltIn.waitForNonExistence(timeout: limit))
+    clearAndType(customMS, into: msField)
 
     app.buttons["sign-in-ids-save-button"].tap()
     XCTAssertTrue(app.buttons["settings-add-account-button"].waitForExistence(timeout: limit))
+
+    // Reopening Sign-In IDs confirms the custom Microsoft ID persisted.
+    app.buttons["settings-sign-in-ids-link"].tap()
+    XCTAssertTrue(msField.waitForExistence(timeout: limit))
+    XCTAssertEqual(msField.value as? String, customMS)
   }
 
   func testRemovingInUseGoogleIDConfirmsNamingTheAccount() {
@@ -384,7 +407,8 @@ final class SignInIDUITests: XCTestCase {
     openSettings()
     app.buttons["settings-sign-in-ids-link"].tap()
 
-    let removeHome = app.buttons["remove-google-id-home"]
+    let homeID = ["123456", "uitest.apps.googleusercontent.com"].joined(separator: "-")
+    let removeHome = app.buttons["remove-google-id-\(homeID)"]
     XCTAssertTrue(removeHome.waitForExistence(timeout: limit))
     removeHome.tap()
 
@@ -397,6 +421,52 @@ final class SignInIDUITests: XCTestCase {
 
     app.buttons["sign-in-ids-save-button"].tap()
     XCTAssertTrue(app.buttons["settings-add-account-button"].waitForExistence(timeout: limit))
+
+    // Reopening Sign-In IDs confirms the removal persisted.
+    app.buttons["settings-sign-in-ids-link"].tap()
+    XCTAssertTrue(app.textFields["google-id-input-field"].waitForExistence(timeout: limit))
+    XCTAssertFalse(app.buttons["remove-google-id-\(homeID)"].exists)
+  }
+
+  func testRemovingInUseMicrosoftIDConfirmsNamingTheAccount() {
+    launch(microsoftID: "built-in", savedMicrosoftID: "custom")
+    openSettings()
+    app.buttons["settings-sign-in-ids-link"].tap()
+
+    let useBuiltIn = app.buttons["microsoft-use-built-in-button"]
+    XCTAssertTrue(useBuiltIn.waitForExistence(timeout: limit))
+    useBuiltIn.tap()
+
+    app.buttons["sign-in-ids-save-button"].tap()
+    expectAlert("Remove sign-in ID?", "bob@outlook.com", tap: "Cancel")
+    XCTAssertTrue(app.buttons["sign-in-ids-save-button"].exists)
+
+    app.buttons["sign-in-ids-save-button"].tap()
+    expectAlert("Remove sign-in ID?", "bob@outlook.com", tap: "Remove")
+    XCTAssertTrue(app.buttons["settings-add-account-button"].waitForExistence(timeout: limit))
+
+    app.buttons["settings-sign-in-ids-link"].tap()
+    XCTAssertTrue(app.textFields["microsoft-id-input-field"].waitForExistence(timeout: limit))
+    XCTAssertFalse(app.buttons["microsoft-use-built-in-button"].exists)
+  }
+
+  func testCancellingSignInIDsSheetDiscardsUnsavedEdits() {
+    launch(emptyAccounts: true)
+    app.buttons["welcome-sign-in-ids-button"].tap()
+
+    let googleField = app.textFields["google-id-input-field"]
+    XCTAssertTrue(googleField.waitForExistence(timeout: limit))
+    let enteredID = ["777111", "own.apps.googleusercontent.com"].joined(separator: "-")
+    clearAndType(enteredID, into: googleField)
+    app.buttons["add-google-id-button"].tap()
+    XCTAssertTrue(app.buttons["remove-google-id-\(enteredID)"].waitForExistence(timeout: limit))
+
+    app.buttons["sign-in-ids-cancel-button"].tap()
+    XCTAssertTrue(app.buttons["welcome-sign-in-ids-button"].waitForExistence(timeout: limit))
+
+    app.buttons["welcome-sign-in-ids-button"].tap()
+    XCTAssertTrue(googleField.waitForExistence(timeout: limit))
+    XCTAssertFalse(app.buttons["remove-google-id-\(enteredID)"].exists)
   }
 
   func testNoIDAndHintAlertsOpenSignInIDs() {
@@ -408,14 +478,14 @@ final class SignInIDUITests: XCTestCase {
       "Rook has no sign-in ID for Google",
       tap: "Use My Own Sign-In IDs"
     )
-    XCTAssertTrue(app.navigationBars["Sign-in IDs"].waitForExistence(timeout: limit))
+    XCTAssertTrue(app.navigationBars["Sign-In IDs"].waitForExistence(timeout: limit))
 
     app.terminate()
     launch(googleIDs: "work", signIns: "cancelled")
     openSettings()
     addGoogleAccount()
     expectAlert("Not Signed In", Self.hint, tap: "Use My Own Sign-In IDs")
-    XCTAssertTrue(app.navigationBars["Sign-in IDs"].waitForExistence(timeout: limit))
+    XCTAssertTrue(app.navigationBars["Sign-In IDs"].waitForExistence(timeout: limit))
   }
 
   func testLockedKeychainPreventsEditingSignInIDs() {
@@ -423,7 +493,9 @@ final class SignInIDUITests: XCTestCase {
     openSettings()
     app.buttons["settings-sign-in-ids-link"].tap()
     XCTAssertTrue(app.staticTexts["Could Not Load Sign-In IDs"].waitForExistence(timeout: limit))
+    XCTAssertTrue(app.buttons["sign-in-ids-retry-button"].exists)
     XCTAssertFalse(app.buttons["sign-in-ids-save-button"].isEnabled)
-    XCTAssertFalse(app.buttons["remove-google-id-home"].exists)
+    let homeID = ["123456", "uitest.apps.googleusercontent.com"].joined(separator: "-")
+    XCTAssertFalse(app.buttons["remove-google-id-\(homeID)"].exists)
   }
 }

@@ -190,7 +190,7 @@ public struct SettingsView: View {
           NavigationLink {
             ConnectionSettingsView(onLoadSnapshot: actions.signIn.onLoadConnectionSettings)
           } label: {
-            Label("Sign-in IDs", systemImage: "key")
+            Label("Sign-In IDs", systemImage: "key")
           }
           .accessibilityIdentifier("settings-sign-in-ids-link")
         }

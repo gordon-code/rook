@@ -69,7 +69,7 @@ public struct GoogleSignInID: Hashable, Sendable {
     guard id.wholeMatch(of: /[0-9]{6,}-[a-z0-9]+\.apps\.googleusercontent\.com/) != nil else {
       throw .notAGoogleID
     }
-    let name = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let name = name.map(SavedConnectionSettings.trimmingEdgeCharacters)
     // ASCII only, so that a build script can check the same rule.
     if let name, name.wholeMatch(of: /[A-Za-z0-9 \-]{1,20}/) == nil {
       throw .invalidName
@@ -278,6 +278,23 @@ public struct SavedConnectionSettings: Codable, Hashable, Sendable {
   public static func clear(in defaults: UserDefaults = .standard) {
     defaults.removeObject(forKey: defaultsKey)
   }
+
+  /// Trims outer whitespace, newlines, and invisible format characters (such as BOM, direction
+  /// marks, soft hyphen, and zero-width space).
+  public static func trimmingEdgeCharacters(_ text: String) -> String {
+    let scalars = text.unicodeScalars
+    var start = scalars.startIndex
+    var end = scalars.endIndex
+    while start < end, isTrimmableEdgeScalar(scalars[start]) {
+      start = scalars.index(after: start)
+    }
+    while end > start {
+      let before = scalars.index(before: end)
+      guard isTrimmableEdgeScalar(scalars[before]) else { break }
+      end = before
+    }
+    return String(scalars[start..<end])
+  }
 }
 
 /// What a new sign-in or enrollment uses: the user's values first, then the built-in ones.
@@ -352,18 +369,7 @@ private struct Readable<Value: Decodable>: Decodable {
 /// hyphen) and lowercases. Text with a non-ASCII character inside keeps its case, because some of
 /// those lowercase to an ASCII letter and would pass the checks after it.
 private func normalized(_ text: String) throws(ConnectionValueError) -> String {
-  let scalars = text.unicodeScalars
-  var start = scalars.startIndex
-  var end = scalars.endIndex
-  while start < end, isTrimmableEdgeScalar(scalars[start]) {
-    start = scalars.index(after: start)
-  }
-  while end > start {
-    let before = scalars.index(before: end)
-    guard isTrimmableEdgeScalar(scalars[before]) else { break }
-    end = before
-  }
-  let trimmed = String(scalars[start..<end])
+  let trimmed = SavedConnectionSettings.trimmingEdgeCharacters(text)
   guard !trimmed.isEmpty else { throw .empty }
   let lowercased = trimmed.lowercased()
   guard !lowercased.hasPrefix("gocspx-") else { throw .clientSecret }

@@ -112,8 +112,8 @@ final class ConnectionSettingsEditor {
   }
 
   var googleInputValidation: FieldValidation<GoogleSignInID> {
-    let idEmpty = newGoogleIDText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    let trimmedName = newGoogleNameText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let idEmpty = SavedConnectionSettings.trimmingEdgeCharacters(newGoogleIDText).isEmpty
+    let trimmedName = SavedConnectionSettings.trimmingEdgeCharacters(newGoogleNameText)
     if idEmpty && trimmedName.isEmpty {
       return .empty
     }
@@ -145,7 +145,7 @@ final class ConnectionSettingsEditor {
   }
 
   var microsoftValidation: FieldValidation<MicrosoftSignInID> {
-    if microsoftIDText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    if SavedConnectionSettings.trimmingEdgeCharacters(microsoftIDText).isEmpty {
       return .empty
     }
     do {
@@ -166,7 +166,7 @@ final class ConnectionSettingsEditor {
 
   var canUseBuiltInMicrosoft: Bool {
     builtIn.microsoftID != nil
-      && !microsoftIDText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && !SavedConnectionSettings.trimmingEdgeCharacters(microsoftIDText).isEmpty
   }
 
   var canSave: Bool {
@@ -259,13 +259,15 @@ final class ConnectionSettingsEditor {
     provider: MailProviderKind,
     isBuiltIn: Bool
   ) -> SignInIDOption {
-    let users = logins(for: id, provider: provider)
+    let providerLogins =
+      logins
+      .filter { $0.provider == provider }
+      .map { (email: $0.email, clientID: $0.clientID) }
     return SignInIDOption(
       id: id,
       name: name,
       isBuiltIn: isBuiltIn,
-      isRefused: users.contains { $0.clientID.isRefused },
-      usedBy: users.map(\.email)
+      matching: providerLogins
     )
   }
 }
@@ -292,16 +294,21 @@ public struct ConnectionSettingsView: View {
       if let editor {
         editorForm(editor)
       } else if let loadError {
-        ContentUnavailableView(
-          "Could Not Load Sign-In IDs",
-          systemImage: "exclamationmark.triangle",
-          description: Text(loadError)
-        )
+        ContentUnavailableView {
+          Label("Could Not Load Sign-In IDs", systemImage: "exclamationmark.triangle")
+        } description: {
+          Text(loadError)
+        } actions: {
+          Button("Try Again") {
+            Task { await loadFreshSnapshot() }
+          }
+          .accessibilityIdentifier("sign-in-ids-retry-button")
+        }
       } else {
         ProgressView("Loading Sign-In IDs...")
       }
     }
-    .navigationTitle("Sign-in IDs")
+    .navigationTitle("Sign-In IDs")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       if let onDismiss {
@@ -402,11 +409,11 @@ public struct ConnectionSettingsView: View {
             }
             .buttonStyle(.borderless)
             .accessibilityLabel("Remove \(option.name ?? option.id)")
-            .accessibilityIdentifier("remove-google-id-\(option.name ?? option.id)")
+            .accessibilityIdentifier("remove-google-id-\(option.id)")
           }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("google-id-row-\(option.name ?? option.id)")
+        .accessibilityIdentifier("google-id-row-\(option.id)")
       }
 
       VStack(alignment: .leading, spacing: 8) {
@@ -414,7 +421,8 @@ public struct ConnectionSettingsView: View {
           title: "Google sign-in ID",
           text: $editor.newGoogleIDText,
           fieldID: "google-id-input-field",
-          pasteID: "google-id-paste-button"
+          pasteID: "google-id-paste-button",
+          pasteLabel: "Paste Google sign-in ID"
         )
 
         TextField("Optional name (e.g. home, work)", text: $editor.newGoogleNameText)
@@ -423,8 +431,8 @@ public struct ConnectionSettingsView: View {
           .accessibilityIdentifier("google-name-input-field")
 
         if let error = editor.googleInputError {
-          Text(error)
-            .font(.caption)
+          Label(error, systemImage: "exclamationmark.circle.fill")
+            .font(.footnote)
             .foregroundStyle(.red)
             .accessibilityIdentifier("google-id-error")
         }
@@ -464,12 +472,13 @@ public struct ConnectionSettingsView: View {
           title: "Microsoft sign-in ID",
           text: $editor.microsoftIDText,
           fieldID: "microsoft-id-input-field",
-          pasteID: "microsoft-id-paste-button"
+          pasteID: "microsoft-id-paste-button",
+          pasteLabel: "Paste Microsoft sign-in ID"
         )
 
         if let error = editor.microsoftError {
-          Text(error)
-            .font(.caption)
+          Label(error, systemImage: "exclamationmark.circle.fill")
+            .font(.footnote)
             .foregroundStyle(.red)
             .accessibilityIdentifier("microsoft-id-error")
         }
@@ -493,7 +502,8 @@ public struct ConnectionSettingsView: View {
     title: String,
     text: Binding<String>,
     fieldID: String,
-    pasteID: String
+    pasteID: String,
+    pasteLabel: String
   ) -> some View {
     HStack(spacing: 8) {
       TextField(title, text: text)
@@ -508,6 +518,7 @@ public struct ConnectionSettingsView: View {
         }
       }
       .labelStyle(.titleOnly)
+      .accessibilityLabel(pasteLabel)
       .accessibilityIdentifier(pasteID)
     }
   }

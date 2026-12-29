@@ -321,4 +321,104 @@ final class ConnectionSettingsEditorTests: XCTestCase {
     XCTAssertFalse(editor.hasUnreadableValues)
     XCTAssertFalse(SavedConnectionSettings.load(from: defaults).hasUnreadableValues)
   }
+
+  func testInvisibleOnlyInputCountsAsEmpty() throws {
+    let editor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtIn(microsoft: builtInMicrosoft),
+        saved: SavedConnectionSettings(),
+        hasAccounts: false,
+        logins: []
+      )
+    )
+
+    for invisible in ["\u{200B}", "\u{FEFF}", "\u{200E}", "\u{00AD}", " \u{FEFF}\n\u{200B} "] {
+      editor.newGoogleIDText = invisible
+      editor.newGoogleNameText = invisible
+      XCTAssertEqual(editor.googleInputValidation, .empty, invisible)
+      XCTAssertNil(editor.googleInputError)
+      XCTAssertFalse(editor.canAddGoogleID)
+
+      editor.microsoftIDText = invisible
+      XCTAssertEqual(editor.microsoftValidation, .empty, invisible)
+      XCTAssertNil(editor.microsoftError)
+      XCTAssertFalse(editor.canUseBuiltInMicrosoft)
+      XCTAssertTrue(editor.canSave)
+    }
+
+    // Leading/trailing invisible characters on a valid name are trimmed cleanly.
+    editor.newGoogleIDText = "\u{FEFF}\(ownGoogle1)\u{200B}"
+    editor.newGoogleNameText = "\u{200E}home\u{FEFF}"
+    editor.microsoftIDText = ""
+    XCTAssertTrue(editor.canAddGoogleID)
+    editor.addPendingGoogleID()
+    XCTAssertEqual(editor.googleRows.first?.id, ownGoogle1)
+    XCTAssertEqual(editor.googleRows.first?.name, "home")
+  }
+
+  func testPendingGoogleIDIsSavedAfterConfirmingMicrosoftRemoval() throws {
+    var saved = SavedConnectionSettings(microsoftID: try MicrosoftSignInID(ownMicrosoft))
+    saved.save(to: defaults)
+
+    let editor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtIn(microsoft: builtInMicrosoft),
+        saved: SavedConnectionSettings.load(from: defaults),
+        hasAccounts: true,
+        logins: [
+          AccountLoginID(
+            email: "bob@example.com",
+            provider: .graph,
+            clientID: LoginClientID(id: ownMicrosoft, isRefused: false)
+          )
+        ]
+      )
+    )
+
+    editor.newGoogleIDText = ownGoogle1
+    editor.newGoogleNameText = "pending"
+    editor.useBuiltInMicrosoftID()
+
+    // First save pauses for Microsoft removal confirmation and persists neither change.
+    XCTAssertFalse(editor.save(to: defaults))
+    XCTAssertEqual(editor.pendingRemoval, .microsoftID(usedBy: ["bob@example.com"]))
+    let unchanged = SavedConnectionSettings.load(from: defaults)
+    XCTAssertEqual(unchanged.googleIDs, [])
+    XCTAssertEqual(unchanged.microsoftID?.id, ownMicrosoft)
+
+    // Confirming persists both the cleared Microsoft ID and the pending Google ID.
+    XCTAssertTrue(editor.save(to: defaults, confirmedMicrosoftRemoval: true))
+    let updated = SavedConnectionSettings.load(from: defaults)
+    XCTAssertEqual(updated.googleIDs.map(\.id), [ownGoogle1])
+    XCTAssertEqual(updated.googleIDs.map(\.name), ["pending"])
+    XCTAssertNil(updated.microsoftID)
+  }
+
+  func testRefusedLoginMarksRowAsRefused() throws {
+    let editor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtIn(google: "home=\(builtInGoogle)", microsoft: builtInMicrosoft),
+        saved: SavedConnectionSettings(googleIDs: [try GoogleSignInID(ownGoogle1, name: "own")]),
+        hasAccounts: true,
+        logins: [
+          AccountLoginID(
+            email: "alice@example.com",
+            provider: .gmail,
+            clientID: LoginClientID(id: ownGoogle1, isRefused: true)
+          ),
+          AccountLoginID(
+            email: "bob@example.com",
+            provider: .graph,
+            clientID: LoginClientID(id: builtInMicrosoft, isRefused: true)
+          ),
+        ]
+      )
+    )
+
+    XCTAssertEqual(editor.googleRows.first?.isRefused, true)
+    XCTAssertEqual(editor.googleRows.first?.usedBy, ["alice@example.com"])
+    XCTAssertEqual(editor.googleRows.last?.isRefused, false)
+    XCTAssertEqual(editor.builtInMicrosoftOption?.isRefused, true)
+    XCTAssertEqual(editor.builtInMicrosoftOption?.usedBy, ["bob@example.com"])
+  }
 }

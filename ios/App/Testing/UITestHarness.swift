@@ -94,6 +94,7 @@
     }
 
     private static let builtInMicrosoftID = "a1b2c3d4-0000-4000-8000-00000000abcd"
+    private static let savedMicrosoftID = "b2c3d4e5-0000-4000-8000-00000000bcde"
 
     /// `-UITestGoogleIDs home,work` builds in those IDs; `-UITestMicrosoftID built-in` builds in a
     /// Microsoft ID. Without either, the app uses what its own `Info.plist` holds.
@@ -145,12 +146,20 @@
     public static func resetAppSettings() {
       AppSettings().save()
       SavedConnectionSettings.clear()
+      let savedGoogle: [GoogleSignInID]
       if let savedNames = argument("-UITestSavedGoogleIDs") {
-        let entries = savedNames.split(separator: ",").compactMap { raw -> GoogleSignInID? in
+        savedGoogle = savedNames.split(separator: ",").compactMap { raw -> GoogleSignInID? in
           let name = String(raw)
           return try? GoogleSignInID(googleID(name), name: name)
         }
-        var saved = SavedConnectionSettings(googleIDs: entries)
+      } else {
+        savedGoogle = []
+      }
+      let savedMS: MicrosoftSignInID? =
+        argument("-UITestSavedMicrosoftID") == "custom"
+        ? (try? MicrosoftSignInID(savedMicrosoftID)) : nil
+      if !savedGoogle.isEmpty || savedMS != nil {
+        var saved = SavedConnectionSettings(googleIDs: savedGoogle, microsoftID: savedMS)
         saved.save()
       }
     }
@@ -215,7 +224,8 @@
         expiresAt: Date().addingTimeInterval(3600),
         providerSubject: graphAccount.providerSubject,
         scope: "openid email",
-        clientID: UUID().uuidString.lowercased()
+        clientID: argument("-UITestSavedMicrosoftID") == "custom"
+          ? savedMicrosoftID : UUID().uuidString.lowercased()
       )
       // Not through `tokenManager`, which would report the account as signed in.
       try keychainStore.saveTokenBundle(gmailBundle, provider: .gmail)

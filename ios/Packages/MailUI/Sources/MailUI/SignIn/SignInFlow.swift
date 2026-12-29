@@ -207,21 +207,18 @@ struct SignInIDOptionRow: View {
   var showsFullID: Bool = false
   var showsBuiltInBadge: Bool = false
 
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
   var body: some View {
     VStack(alignment: .leading, spacing: 2) {
       if option.name != nil || (showsBuiltInBadge && option.isBuiltIn) {
-        HStack(spacing: 6) {
-          if let name = option.name {
-            Text(name)
-              .font(.headline)
+        if dynamicTypeSize.isAccessibilitySize {
+          VStack(alignment: .leading, spacing: 4) {
+            headerContent
           }
-          if showsBuiltInBadge && option.isBuiltIn {
-            Text("Built in")
-              .font(.caption2)
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 2)
-              .background(Color.secondary.opacity(0.15), in: Capsule())
+        } else {
+          HStack(spacing: 6) {
+            headerContent
           }
         }
       }
@@ -238,6 +235,23 @@ struct SignInIDOptionRow: View {
       Text(usage)
         .font(.footnote)
         .foregroundStyle(.secondary)
+    }
+    .accessibilityElement(children: .combine)
+  }
+
+  @ViewBuilder
+  private var headerContent: some View {
+    if let name = option.name {
+      Text(name)
+        .font(.headline)
+    }
+    if showsBuiltInBadge && option.isBuiltIn {
+      Text("Built in")
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.secondary.opacity(0.15), in: Capsule())
     }
   }
 

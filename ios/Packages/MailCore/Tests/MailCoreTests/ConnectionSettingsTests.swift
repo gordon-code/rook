@@ -121,6 +121,9 @@ final class ConnectionSettingsTests: XCTestCase {
         String(microsoftID.dropLast()),
         String(microsoftID.dropLast()) + "g",
         String(microsoftID.dropLast()) + "\u{FF11}",
+        // Cyrillic homoglyph ('а' U+0430) and interior invisible character.
+        "\u{0430}1b2c3d4-0000-4000-8000-00000000abcd",
+        "a1b2c3d4-0000-\u{200B}4000-8000-00000000abcd",
         "a1b2c3d-40000-4000-8000-00000000abcd",
       ]
     for text in refused {
@@ -283,7 +286,9 @@ final class ConnectionSettingsTests: XCTestCase {
   // MARK: - Mix-ups
 
   func testEmptyValuesAreRefused() {
-    for text in ["", " \n\t"] {
+    for text in [
+      "", " \n\t", "\u{200B}", "\u{FEFF}", "\u{200E}", "\u{00AD}", " \u{FEFF}\n\u{200B} ",
+    ] {
       assertRefused(.empty, text) { try GoogleSignInID($0) }
       assertRefused(.empty, text) { try MicrosoftSignInID($0) }
       assertRefused(.empty, text) { try RelayAddress($0) }
@@ -291,7 +296,12 @@ final class ConnectionSettingsTests: XCTestCase {
   }
 
   func testClientSecretHasItsOwnMessage() {
-    for text in ["GOCSPX-" + "made-up", " GOCSPX-", "GOCSPX-a\u{2026}"] {
+    for text in [
+      "GOCSPX-" + "made-up",
+      " GOCSPX-",
+      "\u{FEFF}GOCSPX-" + "made-up",
+      "GOCSPX-a\u{2026}",
+    ] {
       assertRefused(.clientSecret, text) { try GoogleSignInID($0) }
       assertRefused(.clientSecret, text) { try MicrosoftSignInID($0) }
       assertRefused(.clientSecret, text) { try RelayAddress($0) }
