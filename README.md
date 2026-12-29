@@ -41,6 +41,10 @@ npm --prefix worker test
 node --test scripts/smoke-relay.test.mjs
 ```
 
+### Unsigned IPA
+
+`scripts/package-ipa.sh` makes the Release build that SideStore signs on the phone, and `scripts/verify-ipa.sh` checks the finished file. See [Build an unsigned IPA](docs/setup.md#build-an-unsigned-ipa).
+
 ### SideStore Source
 
 `scripts/build-source.mjs` builds the file that SideStore reads to install and update Rook. It combines the store text in `release/source/listing.json` with every published GitHub release tagged `vX.Y.Z`; drafts and pre-releases are left out. If anything about a release does not add up, it writes nothing. It needs Node.js 24.2 or later.
@@ -74,6 +78,8 @@ GitHub cancels a macOS job that gets no runner within about 15 minutes, which fa
 - **`.github/workflows/security-ci.yml`** (gate `security`): Runs on every PR; repeats the secret, placeholder, WebKit store and licence text checks from `prek.toml` over all tracked files and the PR's commits.
 - **`.github/workflows/worker-ci.yml`** (gate `worker`): A `changes` job skips the checks on a pull request that touches nothing under `worker/`, `scripts/smoke-relay*.mjs`, or this workflow; otherwise `worker-checks` runs `npm ci`, `typecheck`, `lint`, `test`, and the tests of `scripts/smoke-relay.mjs` on `ubuntu-latest`.
 - **`.github/workflows/ios-ci.yml`** (gate `ios`): A `changes` job skips the iOS jobs on a pull request that touches nothing under `ios/`, `scripts/test-ios.sh`, `.swift-format`, or this workflow. Otherwise `swift-format` lints in a Swift container on Linux while `ios-unit-tests` and `ios-ui-tests` run in parallel on `macos-26`, each through `./scripts/test-ios.sh`.
+- **`.github/workflows/candidate.yml`** (no gate): Builds an IPA to try on a phone before a release. Start it by hand on `main`; it refuses any other branch. The version is `0.0.<run number>`, below every release. The app holds only the placeholder IDs, so it can't sign in. Don't install it over a Rook you use: it replaces that app, and the accounts in it stop working. The IPA and `rook-release.json` stay in the run's `rook-ipa` artifact for 14 days, and the debug symbols in `rook-symbols`. Download both if you install it: without the symbols, a crash report can't be read. On a pull request that touches the packaging, it makes and checks the same build but keeps nothing.
+- **`.github/workflows/build-ipa.yml`** (no gate): The build that `candidate.yml` calls: `scripts/package-ipa.sh`, then `scripts/verify-ipa.sh`, on `macos-26` and without a cache. It also fails if `ios/App/Info.plist` does not match `ios/project.yml`. On a pull request it runs `scripts/verify-ipa.test.sh` too.
 - **`.github/workflows/source.yml`** (no gate): Tests `scripts/build-source.mjs` and builds the SideStore source. On `main` it then publishes the result to GitHub Pages. It runs when the store text, the script or the workflow changes, and on demand. If `vX.Y.Z` tags exist but every release is missing, a draft or a pre-release, it refuses to publish an empty app list, because phones with Rook would lose their update source. If a release is still on its way, start a new run afterwards; to publish the empty list on purpose, start it with `allow_empty`. A failed run leaves the published site as it was. Start a new run then, too: re-running the old one could publish an outdated list.
 
 ## Documentation
