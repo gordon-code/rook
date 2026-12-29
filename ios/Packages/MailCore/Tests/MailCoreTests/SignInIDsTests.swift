@@ -133,6 +133,13 @@ final class SignInIDsTests: XCTestCase {
     )
     XCTAssertEqual(result.options.map(\.name), ["home", "typed"])
     XCTAssertEqual(result.options.map(\.isBuiltIn), [true, false])
+
+    let unnamed = ids(
+      for: .newAccount(.gmail),
+      saved: SavedConnectionSettings(googleIDs: [try GoogleSignInID(home, name: "mine")]),
+      builtIn: builtIn(home)
+    )
+    XCTAssertEqual(unnamed.options.map(\.name), ["mine"])
   }
 
   // MARK: - Signing in again

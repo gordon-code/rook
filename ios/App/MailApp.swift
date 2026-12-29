@@ -30,7 +30,7 @@ final class AppRuntime: ObservableObject {
   private(set) var syncEngine: SyncEngine?
   private(set) var relayClient: RelayClient?
   private var relayBaseURL: URL?
-  /// Only for new sign-ins. Each existing login refreshes with the ID stored in it.
+  /// Only for signing in. Each login refreshes with the ID stored in it.
   private let builtInSettings: BuiltInConnectionSettings
 
   @Published private(set) var isProtectedDataReady = false
@@ -410,7 +410,7 @@ final class AppRuntime: ObservableObject {
         guard let pkceAuthSession, let tokenManager, let syncEngine else { return nil }
         switch request {
         case .newAccount(let provider):
-          try await Self.performAddAccount(
+          return try await Self.performAddAccount(
             providerKind: provider,
             clientID: clientID,
             database: database,
@@ -419,7 +419,6 @@ final class AppRuntime: ObservableObject {
             syncEngine: syncEngine,
             relayClient: relayClient
           )
-          return nil
         case .again(let account):
           return try await Self.performSignInAgain(
             to: account,
@@ -684,6 +683,7 @@ final class AppRuntime: ObservableObject {
     )
   }
 
+  /// Adding an account that Rook already has replaces its login. An error after that is returned.
   private static func performAddAccount(
     providerKind: MailProviderKind,
     clientID: String,
@@ -692,7 +692,7 @@ final class AppRuntime: ObservableObject {
     tokenManager: TokenManager,
     syncEngine: SyncEngine,
     relayClient: RelayClient?
-  ) async throws {
+  ) async throws -> (any Error)? {
     let result = try await pkceAuthSession.signIn(
       provider: providerKind,
       clientID: clientID,
@@ -714,7 +714,12 @@ final class AppRuntime: ObservableObject {
       createdAt: existing?.createdAt ?? Date()
     )
     try await tokenManager.storeTokens(result.tokenBundle, for: account)
-    try await database.upsertAccount(account)
+    do {
+      try await database.upsertAccount(account)
+    } catch {
+      guard existing != nil else { throw error }
+      return error
+    }
 
     if AppSettings.load().pushBadgesEnabled, let relayClient {
       do {
@@ -732,6 +737,7 @@ final class AppRuntime: ObservableObject {
 
     // The sign-in is done, and loading a mailbox can take long.
     Task { try? await syncEngine.syncAccount(accountId: account.id) }
+    return nil
   }
 
   /// Returns an error from any step after the new login is saved, because the sign-in is done then.

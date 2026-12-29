@@ -188,30 +188,67 @@ final class SignInFlowTests: XCTestCase {
     )
   }
 
-  func testASecondSignInWaitsForTheFirst() async {
-    let (gate, open) = AsyncStream.makeStream(of: Void.self)
-    let (began, begin) = AsyncStream.makeStream(of: Void.self)
-    let count = OSAllocatedUnfairLock(initialState: 0)
-    let ids = SignInIDs(options: [option("one")], choice: .use("one"))
-    let flow = SignInFlow(
-      actions: SignInActions(
-        onLoadIDs: { _ in ids },
+  /// Asks for a new account and uses "one" for an existing one. Each sign-in runs until `open`.
+  private final class SlowSignIn: Sendable {
+    let began: AsyncStream<Void>
+    private let begin: AsyncStream<Void>.Continuation
+    private let gate: AsyncStream<Void>
+    private let gateContinuation: AsyncStream<Void>.Continuation
+    private let starts = OSAllocatedUnfairLock(initialState: 0)
+
+    init() {
+      (began, begin) = AsyncStream.makeStream()
+      (gate, gateContinuation) = AsyncStream.makeStream()
+    }
+
+    var count: Int { starts.withLock { $0 } }
+
+    func open() { gateContinuation.finish() }
+
+    func actions(options: [SignInIDOption]) -> SignInActions {
+      SignInActions(
+        onLoadIDs: { request in
+          if case .again = request { return SignInIDs(options: options, choice: .use("one")) }
+          return SignInIDs(options: options, choice: .ask)
+        },
         onSignIn: { _, _ in
-          count.withLock { $0 += 1 }
-          begin.finish()
-          for await _ in gate {}
+          self.starts.withLock { $0 += 1 }
+          self.begin.finish()
+          for await _ in self.gate {}
           return nil
         }
       )
-    )
-    let first = Task { await flow.start(request) }
-    for await _ in began {}
-    XCTAssertTrue(flow.isRunning)
-    let second = Task { await flow.start(request) }
-    // Both end only after this, so a second sign-in would be counted.
-    Task { open.finish() }
-    await first.value
-    await second.value
-    XCTAssertEqual(count.withLock { $0 }, 1)
+    }
+  }
+
+  func testOnlyOneSignInRunsAtATime() async throws {
+    let options = [option("one"), option("two")]
+    // Whether the first and the second sign-in come from the list of IDs.
+    for (firstIsPicked, secondIsPicked) in [(false, false), (true, false), (false, true)] {
+      let slow = SlowSignIn()
+      let flow = SignInFlow(actions: slow.actions(options: options))
+      if firstIsPicked || secondIsPicked {
+        await flow.start(request)
+        flow.answer(try XCTUnwrap(flow.question), with: options[1])
+      }
+      func signIn(isPicked: Bool) async {
+        if isPicked {
+          await flow.signInWithAnswer()
+        } else {
+          await flow.start(.again(account))
+        }
+      }
+
+      let first = Task { await signIn(isPicked: firstIsPicked) }
+      for await _ in slow.began {}
+      XCTAssertTrue(flow.isRunning)
+      let second = Task { await signIn(isPicked: secondIsPicked) }
+      // Both end only after this, so a second sign-in would be counted.
+      Task { slow.open() }
+      await first.value
+      await second.value
+      XCTAssertEqual(slow.count, 1, "\(firstIsPicked) \(secondIsPicked)")
+      XCTAssertFalse(flow.isRunning)
+    }
   }
 }

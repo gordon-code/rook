@@ -564,6 +564,11 @@
         return
       }
 
+      // With `-UITestGmail silent`, Gmail never answers, as during a very long first sync.
+      if UITestHarness.argument("-UITestGmail") == "silent", url.host == "gmail.googleapis.com" {
+        return
+      }
+
       let path = url.path
       let method = request.httpMethod ?? "GET"
       let (statusCode, jsonObject) = Self.buildResponse(

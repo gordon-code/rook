@@ -138,16 +138,16 @@ SideStore signs Rook on the phone, so the file it gets is not signed. On a Mac w
 
   | Variable | Value |
   | --- | --- |
-  | `ROOK_GOOGLE_IOS_CLIENT_IDS` | One or more Google IDs, written as in `GOOGLE_IOS_CLIENT_IDS` above, but without spaces around the commas or `=` |
-  | `ROOK_MICROSOFT_IOS_CLIENT_ID` | The Microsoft app ID |
-  | `ROOK_RELAY_HOST` | The relay's host name, without `https://` |
+  | `ROOK_GOOGLE_IOS_CLIENT_IDS` | One or more Google IDs, written as in `GOOGLE_IOS_CLIENT_IDS` above, but in lowercase except for the names, without spaces around the commas or `=`, and each ID only once |
+  | `ROOK_MICROSOFT_IOS_CLIENT_ID` | The Microsoft app ID, in lowercase |
+  | `ROOK_RELAY_HOST` | The relay's host name, in lowercase and without `https://` |
 
   The script stops at a value it can't use. **Everyone who has the IPA can read these values**, so never put a client secret there. GitHub also shows them in the public build log, even if the script stops: replace a secret that got in by mistake. An empty or missing variable leaves the placeholder. An app without sign-in IDs can't add an account. The relay's own IDs for push (`GOOGLE_WORKER_CLIENT_ID`, `MICROSOFT_WORKER_CLIENT_ID`) can't be set this way; for an app that has them too, follow Path B in the [install guide](bark-install-guide.md#path-b-sidestore).
 - An IPA you install replaces the Rook on the phone, with all its built-in values. Accounts you are signed in to keep the ID they were made with.
 - `package-ipa.sh` also writes `Rook-0.0.1.dSYM.zip` next to the IPA. To keep the download small, the app has no debug symbols, so a crash report can only be read together with this file from the same build. Keep it as long as anyone uses that build; running the script again with the same file name deletes both files first, even if the new build then fails. It holds file paths from your Mac, including your user name, so don't share it.
 - `verify-ipa.sh` reads only the finished file. It fails if the version, the bundle ID or the minimum iOS version is wrong, if the program is not built for iPhone, if the program still has debug symbols, if the badge shortcut is missing, or if the file holds an entitlement, a permission text, a provisioning profile or hidden macOS files. If all is well, it writes `rook-release.json` next to the IPA, with the version, size and SHA-256 that the SideStore source needs.
 
-After changing either script, build the IPA again and run `scripts/verify-ipa.test.sh <ipa> <version>`: it damages copies of a good IPA and expects each one to be refused, and it checks how `package-ipa.sh` handles its arguments and files. CI builds the IPA the same way; see `candidate.yml` in the [README](../README.md#ci-workflows).
+After changing either script, build the IPA again and run `scripts/verify-ipa.test.sh <ipa> <version>`: it damages copies of a good IPA and expects each one to be refused, and it checks how `package-ipa.sh` handles its arguments, files and built-in values. CI builds the IPA the same way; see `candidate.yml` in the [README](../README.md#ci-workflows).
 
 ## 5. Cloudflare D1 Database & Migrations
 

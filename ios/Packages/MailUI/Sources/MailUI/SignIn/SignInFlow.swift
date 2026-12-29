@@ -85,10 +85,10 @@ final class SignInFlow {
     }
     switch ids.choice {
     case .noID:
-      let provider = request.provider == .gmail ? "Google" : "Microsoft"
       problem = Problem(
         title: "No sign-in ID yet",
-        message: "Rook has no sign-in ID for \(provider), so it can't open the sign-in page."
+        message:
+          "Rook has no sign-in ID for \(request.provider.companyName), so it can't open the sign-in page."
       )
     case .use(let clientID) where !alwaysAsks:
       await signIn(request, clientID: clientID, options: ids.options)
@@ -184,7 +184,7 @@ private struct SignInIDList: View {
   @Environment(\.dismiss) private var dismiss
 
   private var provider: String {
-    question.request.provider == .gmail ? "Google" : "Microsoft"
+    question.request.provider.companyName
   }
 
   private var heading: String {

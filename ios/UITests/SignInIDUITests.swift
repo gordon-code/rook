@@ -17,9 +17,13 @@ final class SignInIDUITests: XCTestCase {
     googleIDs: String? = nil,
     gmailLogin: String? = nil,
     gmailPush: String? = nil,
+    isGmailSilent: Bool = false,
     signIns: String = ""
   ) {
     app.launchArguments = ["-UITesting", "-UITestSignIns", signIns]
+    if isGmailSilent {
+      app.launchArguments += ["-UITestGmail", "silent"]
+    }
     if let gmailPush {
       app.launchArguments += ["-UITestGmailPush", gmailPush]
     }
@@ -112,6 +116,18 @@ final class SignInIDUITests: XCTestCase {
     app.buttons["Cancel"].tap()
     XCTAssertTrue(app.buttons["sign-in-id-work"].waitForNonExistence(timeout: 5))
     XCTAssertFalse(app.alerts.firstMatch.waitForExistence(timeout: 1))
+  }
+
+  func testAnotherAccountCanBeAddedWhileTheFirstOneStillLoads() {
+    launch(googleIDs: "home,work", isGmailSilent: true, signIns: "signedIn")
+    openSettings()
+    addGoogleAccount()
+    expectID("work", "Not used yet")
+    pickID("work")
+    XCTAssertTrue(app.staticTexts["dana@gmail.com"].waitForExistence(timeout: 5))
+
+    addGoogleAccount()
+    expectID("work", "Used by dana@gmail.com")
   }
 
   func testSigningInAgainUsesTheOwnIDAndOffersAnotherAfterACancel() {

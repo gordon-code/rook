@@ -386,7 +386,7 @@ Set a reminder every 5 days: connect to Wi-Fi and LocalDevVPN, open SideStore > 
 
 Open Rook, tap **Add Account**, and choose **Google (Gmail / Workspace)** or **Microsoft (Outlook.com)**.
 
-You can build in several Google client IDs, for example one per Google account: `GOOGLE_IOS_CLIENT_IDS = home=<ID>,work=<ID>`. The names are only labels, see [Keep Real Values Out of Git](setup.md#keep-real-values-out-of-git). Rook then asks which ID to use and shows which account already uses one. Each account stays with the ID it signed in with. When it has to sign in again, Rook uses that ID, and asks if it was refused or is no longer built in. If a sign-in is cancelled or fails and there is another ID, tap **Use Another ID**.
+You can build in several Google client IDs, for example one per Google account: `GOOGLE_IOS_CLIENT_IDS = home=<ID>,work=<ID>`. The names are only labels, see [Keep Real Values Out of Git](setup.md#keep-real-values-out-of-git). Rook then asks which ID to use and shows which account already uses one. Each account stays with the ID it signed in with. When it has to sign in again, Rook uses that ID. If the ID was refused, or is missing while others are built in, Rook asks which one to use. If a sign-in is cancelled or fails and there is another ID, tap **Use Another ID**.
 
 > **Check before continuing**
 > - [ ] Rook opens and shows your mail
@@ -518,7 +518,7 @@ This live output shows request addresses, **including your secret Bark address**
 | Google sign-in stops working after 7 days | An app was left in **Testing** | **Publish app** in both projects, then sign in again |
 | **No sign-in ID yet** | Rook was built without a client ID for Google or Microsoft, or it can't read the one it has | Set `GOOGLE_IOS_CLIENT_IDS` or `MICROSOFT_IOS_CLIENT_ID` (Part 4), check the spelling and build again |
 | **Built-in Google IDs only work for the person who published this copy of Rook.** | Rook shows this after every cancelled or failed sign-in with a built-in Google ID, because it can't see Google's reason | If you cancelled, try again. If Google refused the account, choose the ID that was made for it with **Use Another ID**, or build Rook with your own ID |
-| **Google doesn't accept this sign-in ID.** | The client ID was deleted or switched off | Tap **Use Another ID**, or create a new client ID (Part 1) and build again |
+| **Google doesn't accept this sign-in ID.** | The client ID was deleted or switched off | Tap **Use Another ID** if Rook offers it, or create a new client ID (Part 1) and build again |
 | `AADSTS7000218` or **Microsoft doesn't accept this sign-in ID.** at Microsoft sign-in | App 1 uses the **Web** platform, or it was deleted | Move the redirect URI to **Mobile and desktop applications**, or register App 1 again (Part 2) and build with its new ID |
 | SideStore: **invalid format** | Hidden `._` files in the `.ipa` | Pack it again with the `zip` command in Part 4 |
 | **Failed to register bundle identifier** (Xcode) | The bundle ID is taken | Change `bundleIdPrefix` (Path A, step 2), and use the same ID in the Google iOS client |
