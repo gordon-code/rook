@@ -60,7 +60,7 @@ check_scheme_covers_test_targets() {
     package="$(basename "$(dirname "$(dirname "$dir")")")"
     if ! grep -Eq "^[[:space:]]*-[[:space:]]+package:[[:space:]]+${package}/${target}[[:space:]]*\$" \
       "$PROJECT_SPEC"; then
-      fail "ios/project.yml scheme.testTargets lacks '- package: ${package}/${target}'"
+      fail "ios/project.yml schemes.Rook.test.targets lacks '- package: ${package}/${target}'"
     fi
   done
 }
@@ -163,6 +163,14 @@ xcode() {
     "$@"
 }
 
+# Waits until the Simulator has finished booting. The limit is generous, because a first boot on
+# GitHub's Macs takes minutes.
+wait_for_simulator() {
+  echo "==> Waiting for Simulator $SIM_UDID"
+  /usr/bin/perl -e 'alarm shift; exec @ARGV' 600 xcrun simctl bootstatus "$SIM_UDID" -b ||
+    fail "Simulator $SIM_UDID did not finish booting"
+}
+
 SHUTDOWN_ON_EXIT=0
 cleanup() {
   local status=$?
@@ -239,6 +247,10 @@ if [[ "$booted_devices" != *"$SIM_UDID"* ]]; then
   SHUTDOWN_ON_EXIT=1
 fi
 trap cleanup EXIT
+# Booting now overlaps the boot with the build, so less of it is left when the first test starts.
+if [[ "$SHUTDOWN_ON_EXIT" -eq 1 ]]; then
+  xcrun simctl boot "$SIM_UDID"
+fi
 
 # ---- Project ----
 
@@ -250,18 +262,21 @@ cp "$PACKAGES_DIR/MailUI/Package.resolved" "$swiftpm_dir/Package.resolved"
 
 # ---- Tests ----
 
+echo "==> Building"
+xcode build-for-testing
+wait_for_simulator
+
 echo "==> Running tests on Simulator $SIM_UDID"
 case "$MODE" in
   all)
-    xcode build-for-testing
     xcode test-without-building -skip-testing:"$UI_SUITE"
     xcode test-without-building -only-testing:"$UI_SUITE"
     ;;
   unit)
-    xcode test -skip-testing:"$UI_SUITE"
+    xcode test-without-building -skip-testing:"$UI_SUITE"
     ;;
   suite)
-    xcode test "${SELECTORS[@]}"
+    xcode test-without-building "${SELECTORS[@]}"
     ;;
 esac
 
