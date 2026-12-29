@@ -1,11 +1,14 @@
 import Foundation
 import MailCore
 
-/// The client ID an account's login was made with.
-public struct LoginClientID: Sendable, Equatable {
-  public let id: String
-  /// The provider refused this ID during a refresh. Only a new sign-in clears this.
-  public let isRefused: Bool
+/// The user signed in again, but as somebody else.
+public struct WrongAccountError: LocalizedError, Equatable {
+  public let signedInAs: String
+  public let expected: String
+
+  public var errorDescription: String? {
+    "Signed in as \(signedInAs), which does not match \(expected). Please sign in with the original account."
+  }
 }
 
 public actor TokenManager {
@@ -66,13 +69,22 @@ public actor TokenManager {
     return LoginClientID(id: id, isRefused: bundle.isClientIDRefused == true)
   }
 
-  /// The client ID for signing in to an existing account again: always the one its login was made
-  /// with. `chosen` counts only if none is stored.
-  public func clientIDForSigningInAgain(
-    to account: Account,
-    chosen: String
-  ) throws -> String {
-    try loginClientID(for: account)?.id ?? chosen
+  /// Replaces the login of an existing account, together with its client ID. Stores nothing if the
+  /// sign-in belongs to somebody else.
+  public func replaceLogin(of account: Account, with result: OAuthSignInResult) throws {
+    guard result.claims.subject == account.providerSubject else {
+      throw WrongAccountError(signedInAs: result.claims.email, expected: account.email)
+    }
+    try storeTokens(result.tokenBundle, for: account)
+  }
+
+  /// The stored client IDs of those accounts that have one.
+  public func loginClientIDs(
+    of accounts: [Account]
+  ) throws -> [(account: Account, clientID: LoginClientID)] {
+    try accounts.compactMap { account in
+      try loginClientID(for: account).map { (account, $0) }
+    }
   }
 
   public func validAccessToken(for account: Account) async throws -> String {

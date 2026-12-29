@@ -87,9 +87,7 @@ You make two separate projects in the [Google Cloud console](https://console.clo
 2. Search the console for **Gmail API** and click **Enable**.
 3. Search for **Google Auth Platform** and click **Get started**. Enter an app name and your support email. For **Audience** choose **External**. Add your contact email, accept the terms and create.
 4. Open **Clients** > **Create client**. Application type **iOS**. Bundle ID: `<BUNDLE_ID>`. Create it.
-5. Write down:
-   - the **client ID**, like `<numbers-and-letters>.apps.googleusercontent.com`
-   - the **reversed client ID**, the same parts in reverse order: `com.googleusercontent.apps.<numbers-and-letters>`
+5. Write down the **client ID**, like `<numbers-and-letters>.apps.googleusercontent.com`.
 6. Open **Audience** and click **Publish app**, then confirm.
 
 ### Project 2: the relay
@@ -142,7 +140,7 @@ The first time you sign in with each project, Google shows a warning that it has
 
 > **Check before continuing**
 > - [ ] Both projects show **External** and **In production**
-> - [ ] You have: iOS client ID, reversed client ID, web client ID, web client secret
+> - [ ] You have: iOS client ID, web client ID, web client secret
 > - [ ] The topic lists `gmail-api-push@system.gserviceaccount.com` as **Pub/Sub Publisher**
 > - [ ] The push subscription has your endpoint, audience and service account
 
@@ -306,7 +304,7 @@ Apple's limits for a free Apple ID:
 1. In Xcode, **Settings** > **Accounts**, add your Apple ID.
 2. Edit your copy of `ios/project.yml`. **Do not commit these changes.** (`git restore ios/project.yml` undoes them.)
    - `bundleIdPrefix`: change `com.rookmail` to `com.<yourname>`. Without this, Apple can answer *Failed to register bundle identifier*.
-   - Under `settings` > `base`: `GOOGLE_IOS_CLIENT_ID`, `GOOGLE_IOS_REDIRECT_SCHEME` (the reversed client ID), `GOOGLE_WORKER_CLIENT_ID`, and for Outlook.com `MICROSOFT_IOS_CLIENT_ID` and `MICROSOFT_WORKER_CLIENT_ID`.
+   - Under `settings` > `base`: `GOOGLE_IOS_CLIENT_IDS`, `GOOGLE_WORKER_CLIENT_ID`, and for Outlook.com `MICROSOFT_IOS_CLIENT_ID` and `MICROSOFT_WORKER_CLIENT_ID`.
    - Under `settings` > `configs`: `WORKER_HOST` for **both** `Debug` and `Release`, set to `<WORKER_HOST>` without `https://`.
 
    The sign-in addresses that start with `com.rookmail.rook://` do not depend on the bundle ID. Leave them alone.
@@ -335,8 +333,7 @@ SideStore signs the app on the phone itself and renews it without a Mac. You nee
 1. Create `ios/Local.xcconfig.local` (git ignores it):
 
    ```text
-   GOOGLE_IOS_CLIENT_ID = <iOS client ID>
-   GOOGLE_IOS_REDIRECT_SCHEME = <reversed iOS client ID>
+   GOOGLE_IOS_CLIENT_IDS = <iOS client ID>
    GOOGLE_WORKER_CLIENT_ID = <web client ID>
    MICROSOFT_IOS_CLIENT_ID = <App 1 ID>
    MICROSOFT_WORKER_CLIENT_ID = <App 2 ID>
@@ -388,6 +385,8 @@ Set a reminder every 5 days: connect to Wi-Fi and LocalDevVPN, open SideStore > 
 ### Add your mail account
 
 Open Rook, tap **Add Account**, and choose **Google (Gmail / Workspace)** or **Microsoft (Outlook.com)**.
+
+You can build in several Google client IDs, for example one per Google account: set `GOOGLE_IOS_CLIENT_IDS` to `home=<ID>,work=<ID>`. The names are only labels, see [Keep Real Values Out of Git](setup.md#keep-real-values-out-of-git). Rook then asks which ID to use and shows which account already uses one. Each account stays with the ID it signed in with. When it has to sign in again, Rook uses that ID. If the ID was refused, or is missing while others are built in, Rook asks which one to use. If a sign-in is cancelled or fails and there is another ID, tap **Use Another ID**.
 
 > **Check before continuing**
 > - [ ] Rook opens and shows your mail
@@ -517,7 +516,10 @@ This live output shows request addresses, **including your secret Bark address**
 | **Finish Push Badge setup for …** | A sign-in was cancelled or failed | Tap **Retry Setup** |
 | **Push Badges paused for … — Re-authorize** | The relay's sign-in expired | Tap **Re-authorize** |
 | Google sign-in stops working after 7 days | An app was left in **Testing** | **Publish app** in both projects, then sign in again |
-| `AADSTS7000218` at Microsoft sign-in | App 1 uses the **Web** platform | Move the redirect URI to **Mobile and desktop applications** |
+| **No sign-in ID yet** | Rook was built without a client ID for Google or Microsoft, or it can't read the one it has | Set `GOOGLE_IOS_CLIENT_IDS` or `MICROSOFT_IOS_CLIENT_ID` (Part 4), check the spelling and build again |
+| **Built-in Google IDs only work for the person who published this copy of Rook.** | Rook shows this after every cancelled or failed sign-in with a built-in Google ID, because it can't see Google's reason | If you cancelled, try again. If Google refused the account, choose the ID that was made for it with **Use Another ID**, if Rook offers it, or build Rook with your own ID |
+| **Google doesn't accept this sign-in ID.** | The client ID was deleted or switched off | Tap **Use Another ID** if Rook offers it, or create a new client ID (Part 1) and build again |
+| `AADSTS7000218` or **Microsoft doesn't accept this sign-in ID.** at Microsoft sign-in | App 1 uses the **Web** platform, or it was deleted | Move the redirect URI to **Mobile and desktop applications**, or register App 1 again (Part 2) and build with its new ID |
 | SideStore: **invalid format** | Hidden `._` files in the `.ipa` | Pack it again with the `zip` command in Part 4 |
 | **Failed to register bundle identifier** (Xcode) | The bundle ID is taken | Change `bundleIdPrefix` (Path A, step 2), and use the same ID in the Google iOS client |
 | Rook no longer opens | The 7-day signature ended | Path A: press **Run** again. Path B: refresh in SideStore |

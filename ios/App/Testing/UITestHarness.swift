@@ -1,15 +1,25 @@
 #if DEBUG
+  import AuthenticationServices
   import Foundation
   import GRDB
   import MailCore
   import MailProviders
   import MailStore
+  import Security
 
   public final class UITestKeychainBacking: KeychainBacking, @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: Data] = [:]
+    private var isLocked = false
 
     public init() {}
+
+    /// From now on every read fails, as on a locked iPhone.
+    func lockReads() {
+      lock.lock()
+      defer { lock.unlock() }
+      isLocked = true
+    }
 
     private func key(_ service: String, _ account: String) -> String {
       "\(service)|\(account)"
@@ -18,6 +28,9 @@
     public func read(service: String, account: String) throws -> Data? {
       lock.lock()
       defer { lock.unlock() }
+      guard !isLocked else {
+        throw KeychainError.unexpectedStatus(errSecInteractionNotAllowed)
+      }
       return items[key(service, account)]
     }
 
@@ -55,6 +68,45 @@
       ProcessInfo.processInfo.arguments.contains("-UITesting")
     }
 
+    /// What follows `name` in the launch arguments.
+    static func argument(_ name: String) -> String? {
+      let arguments = ProcessInfo.processInfo.arguments
+      guard let index = arguments.firstIndex(of: name), index + 1 < arguments.count else {
+        return nil
+      }
+      return arguments[index + 1]
+    }
+
+    /// Made-up Google IDs, put together at run time because the placeholder check refuses anything
+    /// in a tracked file that looks like a real one. The sample Gmail account uses `home`.
+    private static func googleID(_ name: String) -> String {
+      let number = name == "home" ? "123456" : "234567"
+      return [number, "uitest.apps.googleusercontent.com"].joined(separator: "-")
+    }
+
+    /// `-UITestGoogleIDs home,work` builds in those IDs. Without it, the app uses what its own
+    /// `Info.plist` holds.
+    public static var builtInSettings: BuiltInConnectionSettings? {
+      guard isActive, let names = argument("-UITestGoogleIDs") else { return nil }
+      let list = names.split(separator: ",").map { "\($0)=\(googleID(String($0)))" }
+      return BuiltInConnectionSettings(
+        infoDictionary: ["GOOGLE_IOS_CLIENT_IDS": list.joined(separator: ",")]
+      )
+    }
+
+    /// `-UITestGmailLogin ended|refused|noID` makes the sample Gmail account ask for a new sign-in.
+    private static var gmailLogin: String? {
+      argument("-UITestGmailLogin")
+    }
+
+    /// Holds the logins. `-UITestKeychain locked` makes them unreadable once the samples are stored.
+    public static let keychainBacking = UITestKeychainBacking()
+
+    /// `-UITestGmailPush ended` makes it ask for a new push sign-in as well.
+    private static var gmailPushState: PushAuthState {
+      argument("-UITestGmailPush") == "ended" ? .needsReauth : .disabled
+    }
+
     public static let gmailAccountId = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
     public static let graphAccountId = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
 
@@ -86,7 +138,8 @@
     public static func seedFixtures(
       database: MailDatabase,
       bodyDiskStore: BodyDiskStore,
-      tokenManager: TokenManager
+      tokenManager: TokenManager,
+      keychainStore: KeychainStore
     ) async throws {
       let now = Date()
 
@@ -96,8 +149,8 @@
         providerSubject: "gmail-sub-1",
         email: "alice@gmail.com",
         displayName: "Alice Gmail",
-        authState: .active,
-        pushAuthState: .disabled,
+        authState: gmailLogin == nil ? .active : .needsReauth,
+        pushAuthState: gmailPushState,
         inboxUnreadCount: 3,
         createdAt: now.addingTimeInterval(-3600)
       )
@@ -114,12 +167,13 @@
       )
 
       let gmailBundle = OAuthTokenBundle(
-        accessToken: "uitest-access-token",
-        refreshToken: "uitest-refresh-token",
+        accessToken: gmailLogin == "ended" ? "" : "uitest-access-token",
+        refreshToken: gmailLogin == "ended" ? "" : "uitest-refresh-token",
         expiresAt: Date().addingTimeInterval(3600),
         providerSubject: gmailAccount.providerSubject,
         scope: "openid email",
-        clientID: ["123456", "uitest.apps.googleusercontent.com"].joined(separator: "-")
+        clientID: gmailLogin == "noID" ? nil : googleID("home"),
+        isClientIDRefused: gmailLogin == "refused" ? true : nil
       )
       let graphBundle = OAuthTokenBundle(
         accessToken: "uitest-access-token",
@@ -129,8 +183,12 @@
         scope: "openid email",
         clientID: UUID().uuidString.lowercased()
       )
-      try await tokenManager.storeTokens(gmailBundle, for: gmailAccount)
+      // Not through `tokenManager`, which would report the account as signed in.
+      try keychainStore.saveTokenBundle(gmailBundle, provider: .gmail)
       try await tokenManager.storeTokens(graphBundle, for: graphAccount)
+      if argument("-UITestKeychain") == "locked" {
+        keychainBacking.lockReads()
+      }
 
       let lightModeHTML = """
         <html>
@@ -426,12 +484,79 @@
     }
   }
 
+  // MARK: - Scripted Sign-In Page
+
+  /// Stands in for the provider's web page. `-UITestSignIns cancelled,signedIn` gives the result of
+  /// each sign-in in turn: `cancelled`, `failed`, `refused`, `stranger` or `signedIn`.
+  @MainActor
+  final class UITestWebAuthPresenter: WebAuthSessionPresenting {
+    private struct UnexpectedPage: LocalizedError {
+      let errorDescription: String? = "The test did not expect a sign-in page."
+    }
+
+    private var results =
+      UITestHarness.argument("-UITestSignIns")?.split(separator: ",").map(String.init) ?? []
+
+    nonisolated init() {}
+
+    func authenticate(
+      url: URL,
+      callback: ASWebAuthenticationSession.Callback,
+      prefersEphemeralWebBrowserSession: Bool
+    ) async throws -> URL {
+      guard !results.isEmpty else { throw UnexpectedPage() }
+      let result = results.removeFirst()
+      if result == "cancelled" { throw MailError.cancelled }
+      if result == "failed" { throw MailError.serverError(500) }
+
+      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      let query = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+      let person: (subject: String, email: String)
+      if result == "stranger" {
+        person = ("gmail-sub-stranger", "stranger@example.com")
+      } else if query["login_hint"] != nil {
+        person = ("gmail-sub-1", "alice@gmail.com")
+      } else {
+        person = ("gmail-sub-new", "dana@example.com")
+      }
+      let claims: [String: Any] = [
+        "iss": "https://accounts.google.com",
+        "aud": query["client_id"] ?? "",
+        "exp": Date().addingTimeInterval(3600).timeIntervalSince1970,
+        "nonce": query["nonce"] ?? "",
+        "sub": person.subject,
+        "email": person.email,
+        "email_verified": true,
+      ]
+      let payload = try JSONSerialization.data(withJSONObject: claims).base64URLEncodedString()
+      let tokens: [String: Any] = [
+        "access_token": "uitest-access-token",
+        "refresh_token": "uitest-refresh-token",
+        "expires_in": 3600,
+        "id_token": "header.\(payload).signature",
+      ]
+      UITestMockURLProtocol.setTokenAnswer(
+        result == "refused" ? (401, ["error": "invalid_client"]) : (200, tokens)
+      )
+      return URL(
+        string: "\(query["redirect_uri"] ?? "")?code=uitest&state=\(query["state"] ?? "")"
+      )!
+    }
+  }
+
   // MARK: - Hermetic Mock URLProtocol
 
   public final class UITestMockURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var messagesByThread: [String: [Message]] = [:]
     private nonisolated(unsafe) static var threadIdsFailingNextLoad: Set<String> = []
+    private nonisolated(unsafe) static var tokenAnswer: (Int, [String: Any]) = (500, [:])
+
+    static func setTokenAnswer(_ answer: (Int, [String: Any])) {
+      lock.lock()
+      tokenAnswer = answer
+      lock.unlock()
+    }
 
     public static func registerMessages(
       _ messages: [Message],
@@ -454,6 +579,11 @@
     public override func startLoading() {
       guard let url = request.url else {
         client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+        return
+      }
+
+      // With `-UITestGmail silent`, Gmail never answers, as during a very long first sync.
+      if UITestHarness.argument("-UITestGmail") == "silent", url.host == "gmail.googleapis.com" {
         return
       }
 
@@ -487,6 +617,11 @@
     ) -> (Int, Any) {
       let host = url.host?.lowercased() ?? ""
 
+      if host == "oauth2.googleapis.com" {
+        lock.lock()
+        defer { lock.unlock() }
+        return tokenAnswer
+      }
       if host.contains("googleapis.com") {
         if path.contains("/threads/") {
           let threadId = url.lastPathComponent

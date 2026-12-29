@@ -4,6 +4,14 @@ import Foundation
 public enum MailProviderKind: String, Codable, Hashable, Sendable, CaseIterable {
   case gmail = "gmail"
   case graph = "graph"
+
+  /// The company that accounts and sign-in IDs come from.
+  public var companyName: String {
+    switch self {
+    case .gmail: "Google"
+    case .graph: "Microsoft"
+    }
+  }
 }
 
 public struct FolderFlags: OptionSet, Codable, Hashable, Sendable {

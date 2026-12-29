@@ -334,13 +334,20 @@ public final class PKCEAuthSession: Sendable {
       prefersEphemeralWebBrowserSession: prefersEphemeralWebBrowserSession
     )
 
-    let code = try extractAndValidateAuthorizationCode(
-      from: callbackURL,
-      expectedState: pkce.state,
-      expectedScheme: authRequest.expectedCallbackScheme,
-      expectedHost: authRequest.expectedCallbackHost,
-      expectedPath: authRequest.expectedCallbackPath
-    )
+    let code: String
+    do {
+      code = try extractAndValidateAuthorizationCode(
+        from: callbackURL,
+        expectedState: pkce.state,
+        expectedScheme: authRequest.expectedCallbackScheme,
+        expectedHost: authRequest.expectedCallbackHost,
+        expectedPath: authRequest.expectedCallbackPath
+      )
+    } catch AuthError.authorizationError(let reason)
+      where Self.refusedClientIDErrors.contains(reason)
+    {
+      throw MailError.signInIDRefused(provider)
+    }
 
     return try await exchangeCodeForIOSTokens(
       provider: provider,
