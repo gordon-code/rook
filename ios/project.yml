@@ -85,15 +85,6 @@ targets:
           - CFBundleURLName: com.rookmail.Rook.deeplink
             CFBundleURLSchemes:
               - rook
-    scheme:
-      testTargets:
-        - package: MailCore/MailCoreTests
-        - package: MailStore/MailStoreTests
-        - package: MailProviders/MailProvidersTests
-        - package: MailSync/MailSyncTests
-        - package: MailRenderer/MailRendererTests
-        - package: MailUI/MailUITests
-        - RookUITests
   RookUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -105,3 +96,20 @@ targets:
     settings:
       base:
         TEST_TARGET_NAME: Rook
+schemes:
+  Rook:
+    build:
+      targets:
+        Rook: all
+    test:
+      # Tests don't need the debugger. On GitHub's Macs, app launches timed out when Xcode took about
+      # 60 seconds to prepare them. Going without the debugger may shorten that; it is not proven.
+      debugEnabled: false
+      targets:
+        - package: MailCore/MailCoreTests
+        - package: MailStore/MailStoreTests
+        - package: MailProviders/MailProvidersTests
+        - package: MailSync/MailSyncTests
+        - package: MailRenderer/MailRendererTests
+        - package: MailUI/MailUITests
+        - RookUITests
