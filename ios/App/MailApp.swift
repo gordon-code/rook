@@ -67,7 +67,7 @@ final class AppRuntime: ObservableObject {
 
     #if DEBUG
       if UITestHarness.isActive {
-        self.keychainStore = KeychainStore(backing: UITestKeychainBacking())
+        self.keychainStore = KeychainStore(backing: UITestHarness.keychainBacking)
         UITestHarness.resetAppSettings()
         let dirs = UITestHarness.prepareCleanDirectories()
         self.customBodiesDir = dirs.bodiesDir

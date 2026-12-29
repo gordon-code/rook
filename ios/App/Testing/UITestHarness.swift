@@ -5,12 +5,21 @@
   import MailCore
   import MailProviders
   import MailStore
+  import Security
 
   public final class UITestKeychainBacking: KeychainBacking, @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: Data] = [:]
+    private var isLocked = false
 
     public init() {}
+
+    /// From now on every read fails, as on a locked iPhone.
+    func lockReads() {
+      lock.lock()
+      defer { lock.unlock() }
+      isLocked = true
+    }
 
     private func key(_ service: String, _ account: String) -> String {
       "\(service)|\(account)"
@@ -19,6 +28,9 @@
     public func read(service: String, account: String) throws -> Data? {
       lock.lock()
       defer { lock.unlock() }
+      guard !isLocked else {
+        throw KeychainError.unexpectedStatus(errSecInteractionNotAllowed)
+      }
       return items[key(service, account)]
     }
 
@@ -86,6 +98,9 @@
     private static var gmailLogin: String? {
       argument("-UITestGmailLogin")
     }
+
+    /// Holds the logins. `-UITestKeychain locked` makes them unreadable once the samples are stored.
+    public static let keychainBacking = UITestKeychainBacking()
 
     /// `-UITestGmailPush ended` makes it ask for a new push sign-in as well.
     private static var gmailPushState: PushAuthState {
@@ -171,6 +186,9 @@
       // Not through `tokenManager`, which would report the account as signed in.
       try keychainStore.saveTokenBundle(gmailBundle, provider: .gmail)
       try await tokenManager.storeTokens(graphBundle, for: graphAccount)
+      if argument("-UITestKeychain") == "locked" {
+        keychainBacking.lockReads()
+      }
 
       let lightModeHTML = """
         <html>
@@ -495,11 +513,11 @@
       let query = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
       let person: (subject: String, email: String)
       if result == "stranger" {
-        person = ("gmail-sub-stranger", "stranger@gmail.com")
+        person = ("gmail-sub-stranger", "stranger@example.com")
       } else if query["login_hint"] != nil {
         person = ("gmail-sub-1", "alice@gmail.com")
       } else {
-        person = ("gmail-sub-new", "dana@gmail.com")
+        person = ("gmail-sub-new", "dana@example.com")
       }
       let claims: [String: Any] = [
         "iss": "https://accounts.google.com",

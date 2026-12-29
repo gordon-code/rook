@@ -44,7 +44,7 @@ public struct SignInIDOption: Identifiable, Hashable, Sendable {
   }
 }
 
-/// The IDs offered for one sign-in, and which of them to use.
+/// The IDs offered for one sign-in, and which ID to use.
 public struct SignInIDs: Hashable, Sendable {
   public enum Choice: Hashable, Sendable {
     case use(String)

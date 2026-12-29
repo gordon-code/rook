@@ -18,9 +18,13 @@ final class SignInIDUITests: XCTestCase {
     gmailLogin: String? = nil,
     gmailPush: String? = nil,
     isGmailSilent: Bool = false,
+    isKeychainLocked: Bool = false,
     signIns: String = ""
   ) {
     app.launchArguments = ["-UITesting", "-UITestSignIns", signIns]
+    if isKeychainLocked {
+      app.launchArguments += ["-UITestKeychain", "locked"]
+    }
     if isGmailSilent {
       app.launchArguments += ["-UITestGmail", "silent"]
     }
@@ -43,7 +47,14 @@ final class SignInIDUITests: XCTestCase {
   }
 
   private func addAccount(_ provider: String) {
-    app.buttons["settings-add-account-button"].tap()
+    let addButton = app.buttons["settings-add-account-button"]
+    // Off until an earlier sign-in is completely over.
+    let isReady = expectation(
+      for: NSPredicate(format: "isEnabled == true"),
+      evaluatedWith: addButton
+    )
+    wait(for: [isReady], timeout: 5)
+    addButton.tap()
     let button = app.buttons[provider]
     XCTAssertTrue(button.waitForExistence(timeout: 5))
     button.tap()
@@ -100,7 +111,7 @@ final class SignInIDUITests: XCTestCase {
     expectAlert("Sign-In Failed", "Google doesn't accept this sign-in ID")
 
     addGoogleAccount()
-    XCTAssertTrue(app.staticTexts["dana@gmail.com"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["dana@example.com"].waitForExistence(timeout: 5))
   }
 
   func testTwoIDsAreListedWithTheirUse() {
@@ -116,10 +127,10 @@ final class SignInIDUITests: XCTestCase {
       "The unused ID comes first"
     )
     pickID("work")
-    XCTAssertTrue(app.staticTexts["dana@gmail.com"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["dana@example.com"].waitForExistence(timeout: 5))
 
     addGoogleAccount()
-    expectID("work", "Used by dana@gmail.com")
+    expectID("work", "Used by dana@example.com")
     // Closing the list signs in to nothing.
     app.buttons["Cancel"].tap()
     XCTAssertTrue(app.buttons["sign-in-id-work"].waitForNonExistence(timeout: 5))
@@ -132,10 +143,10 @@ final class SignInIDUITests: XCTestCase {
     addGoogleAccount()
     expectID("work", "Not used yet")
     pickID("work")
-    XCTAssertTrue(app.staticTexts["dana@gmail.com"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["dana@example.com"].waitForExistence(timeout: 5))
 
     addGoogleAccount()
-    expectID("work", "Used by dana@gmail.com")
+    expectID("work", "Used by dana@example.com")
   }
 
   func testSigningInAgainUsesTheOwnIDAndOffersAnotherAfterACancel() {
@@ -155,7 +166,7 @@ final class SignInIDUITests: XCTestCase {
 
     expectAlert(
       "Sign-In Failed",
-      "Signed in as stranger@gmail.com, which does not match alice@gmail.com",
+      "Signed in as stranger@example.com, which does not match alice@gmail.com",
       tap: "Use Another ID"
     )
     // The stranger's sign-in changed nothing.
@@ -166,7 +177,7 @@ final class SignInIDUITests: XCTestCase {
 
     openSettings()
     XCTAssertTrue(app.staticTexts["alice@gmail.com"].waitForExistence(timeout: 5))
-    XCTAssertFalse(app.staticTexts["stranger@gmail.com"].exists)
+    XCTAssertFalse(app.staticTexts["stranger@example.com"].exists)
     addGoogleAccount()
     expectID("work", "Used by alice@gmail.com")
     expectID("home", "Not used yet")
@@ -217,5 +228,16 @@ final class SignInIDUITests: XCTestCase {
     expectID("home", "Not used yet")
     pickID("home")
     XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: 5))
+    // The account has no push, so a second page, for push, would be one too many and show an error.
+    XCTAssertFalse(app.alerts.firstMatch.waitForExistence(timeout: 3))
+  }
+
+  /// Otherwise the login would look like one without an ID, and Rook would offer another.
+  func testAnUnreadableKeychainStopsTheSignIn() {
+    launch(googleIDs: "home,work", gmailLogin: "refused", isKeychainLocked: true)
+    app.buttons["Re-auth"].tap()
+    expectAlert("Sign-In Failed", "The iPhone Keychain failed")
+    XCTAssertFalse(app.buttons["sign-in-id-work"].exists)
+    XCTAssertTrue(app.buttons["Re-auth"].exists)
   }
 }
