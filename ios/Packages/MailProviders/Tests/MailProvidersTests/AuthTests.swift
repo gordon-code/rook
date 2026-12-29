@@ -1555,7 +1555,7 @@ final class AuthTests: XCTestCase {
     XCTAssertNil(try keychain.loadTokenBundle(provider: .gmail, providerSubject: "removed"))
   }
 
-  func testSigningInAgainUsesTheStoredIDBeforeTheChosenOne() async throws {
+  func testTheStoredIDAndItsRefusalCanBeReadUnlessTheKeychainIsLocked() async throws {
     let backing = InMemoryKeychainBacking()
     let keychain = KeychainStore(backing: backing)
     let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
@@ -1576,26 +1576,79 @@ final class AuthTests: XCTestCase {
       synchronizable: false
     )
 
-    func clientID(for account: Account) async throws -> String {
-      try await manager.clientIDForSigningInAgain(to: account, chosen: TestSignInID.otherGoogle)
-    }
-    let forKnown = try await clientID(for: known)
-    XCTAssertEqual(forKnown, TestSignInID.google)
-    let forRefused = try await clientID(for: refused)
-    XCTAssertEqual(forRefused, TestSignInID.google)
-    let forUnknown = try await clientID(for: unknown)
-    XCTAssertEqual(forUnknown, TestSignInID.otherGoogle)
-    let forUnreadable = try await clientID(for: unreadable)
-    XCTAssertEqual(forUnreadable, TestSignInID.otherGoogle)
+    let ofKnown = try await manager.loginClientID(for: known)
+    XCTAssertEqual(ofKnown, LoginClientID(id: TestSignInID.google, isRefused: false))
+    let ofRefused = try await manager.loginClientID(for: refused)
+    XCTAssertEqual(ofRefused, LoginClientID(id: TestSignInID.google, isRefused: true))
+    let ofUnknown = try await manager.loginClientID(for: unknown)
+    XCTAssertNil(ofUnknown)
+    let ofUnreadable = try await manager.loginClientID(for: unreadable)
+    XCTAssertNil(ofUnreadable)
+    let ofAll = try await manager.loginClientIDs(of: [known, unknown, refused, unreadable])
+    XCTAssertEqual(ofAll.map(\.account), [known, refused])
+    XCTAssertEqual(ofAll.map(\.clientID), [ofKnown, ofRefused])
 
     // A Keychain that can't be read right now is no reason to use another ID.
     backing.setLocked(true)
     do {
-      _ = try await clientID(for: unreadable)
-      XCTFail("A locked Keychain fell back to the chosen ID")
+      _ = try await manager.loginClientID(for: unreadable)
+      XCTFail("A locked Keychain looked like a login without an ID")
     } catch {
       XCTAssertEqual(error as? KeychainError, .unexpectedStatus(errSecInteractionNotAllowed))
     }
+    do {
+      _ = try await manager.loginClientIDs(of: [known, unreadable])
+      XCTFail("A login that can't be read was left out")
+    } catch {
+      XCTAssertEqual(error as? KeychainError, .unexpectedStatus(errSecInteractionNotAllowed))
+    }
+  }
+
+  func testOnlyTheSamePersonReplacesALoginAndItsID() async throws {
+    let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+    let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+    let account = try makeLogin("owner", clientID: TestSignInID.google, in: keychain)
+    let before = try record(of: account, in: keychain)
+    let stranger = Account(
+      provider: .gmail,
+      providerSubject: "stranger",
+      email: "stranger@example.com",
+      displayName: "stranger"
+    )
+    func signIn(as person: Account) -> OAuthSignInResult {
+      OAuthSignInResult(
+        provider: .gmail,
+        tokenBundle: makeBundle(
+          for: person,
+          clientID: TestSignInID.otherGoogle,
+          expiresAt: .distantFuture
+        ),
+        claims: VerifiedOIDCClaims(
+          issuer: "https://accounts.google.com",
+          audience: TestSignInID.otherGoogle,
+          subject: person.providerSubject,
+          email: person.email,
+          name: nil,
+          nonce: "nonce",
+          expiresAt: .distantFuture
+        )
+      )
+    }
+
+    do {
+      try await manager.replaceLogin(of: account, with: signIn(as: stranger))
+      XCTFail("Somebody else's sign-in was accepted")
+    } catch {
+      XCTAssertEqual(
+        error as? WrongAccountError,
+        WrongAccountError(signedInAs: "stranger@example.com", expected: "owner@example.com")
+      )
+    }
+    XCTAssertEqual(try record(of: account, in: keychain), before)
+    XCTAssertNil(try keychain.loadTokenBundle(provider: .gmail, providerSubject: "stranger"))
+
+    try await manager.replaceLogin(of: account, with: signIn(as: account))
+    XCTAssertEqual(try record(of: account, in: keychain).clientID, TestSignInID.otherGoogle)
   }
 
   func testSignInUsesTheGivenIDInEveryStepAndStoresIt() async throws {
@@ -1698,6 +1751,37 @@ final class AuthTests: XCTestCase {
           XCTFail("Expected a refusal for \(code)")
         } catch {
           XCTAssertEqual(error as? MailError, .signInIDRefused(provider), code)
+        }
+      }
+    }
+  }
+
+  func testARefusalOnTheWebPageNamesTheSignInID() async throws {
+    let cases: [(MailProviderKind, String, String)] = [
+      (.gmail, TestSignInID.google, "\(TestSignInID.googleScheme):/oauth2redirect"),
+      (.graph, TestSignInID.microsoft, "com.rookmail.rook://oauth/microsoft/ios"),
+    ]
+    for (provider, clientID, redirectURI) in cases {
+      for reason in Self.refusals + ["server_error"] {
+        let session = PKCEAuthSession(
+          configuration: testConfig,
+          presenter: MockWebAuthPresenter { url, _, _ in
+            let state =
+              URLComponents(url: url, resolvingAgainstBaseURL: false)?
+              .queryItems?.first { $0.name == "state" }?.value ?? ""
+            return URL(string: "\(redirectURI)?error=\(reason)&state=\(state)")!
+          },
+          urlSession: makeMockURLSession()
+        )
+        do {
+          _ = try await session.signIn(provider: provider, clientID: clientID)
+          XCTFail("Expected an error for \(reason)")
+        } catch {
+          if reason == "server_error" {
+            XCTAssertEqual(error as? AuthError, .authorizationError(reason))
+          } else {
+            XCTAssertEqual(error as? MailError, .signInIDRefused(provider), reason)
+          }
         }
       }
     }

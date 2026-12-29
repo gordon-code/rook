@@ -22,14 +22,6 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>com.rookmail.Rook.oauth</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>$(GOOGLE_IOS_REDIRECT_SCHEME)</string>
-			</array>
-		</dict>
-		<dict>
-			<key>CFBundleURLName</key>
 			<string>com.rookmail.Rook.oauthCallback</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
@@ -47,10 +39,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
-	<key>GOOGLE_IOS_CLIENT_ID</key>
-	<string>$(GOOGLE_IOS_CLIENT_ID)</string>
-	<key>GOOGLE_IOS_REDIRECT_SCHEME</key>
-	<string>$(GOOGLE_IOS_REDIRECT_SCHEME)</string>
+	<key>GOOGLE_IOS_CLIENT_IDS</key>
+	<string>$(GOOGLE_IOS_CLIENT_IDS)</string>
 	<key>GOOGLE_WORKER_CLIENT_ID</key>
 	<string>$(GOOGLE_WORKER_CLIENT_ID)</string>
 	<key>MICROSOFT_IOS_CLIENT_ID</key>

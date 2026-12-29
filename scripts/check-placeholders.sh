@@ -39,11 +39,10 @@ URL_HOSTS = HOSTS | {"api.push.apple.com"}
 UUIDS = {f"00000000-0000-0000-0000-00000000000{n}" for n in range(3)}
 # Microsoft's shared tenant for personal accounts; the same for every app.
 PUBLIC_UUIDS = {"9188040d-6c67-4c5b-b112-36a304b66dad"}
-URL_SCHEMES = {"$(GOOGLE_IOS_REDIRECT_SCHEME)", "com.rookmail.rook", "rook"}
+URL_SCHEMES = {"com.rookmail.rook", "rook"}
 
 PLACEHOLDERS = {
-    "GOOGLE_IOS_CLIENT_ID": "PLACEHOLDER_GOOGLE_IOS_CLIENT_ID.apps.googleusercontent.com",
-    "GOOGLE_IOS_REDIRECT_SCHEME": "com.googleusercontent.apps.PLACEHOLDER_GOOGLE_IOS_CLIENT_ID",
+    "GOOGLE_IOS_CLIENT_IDS": "PLACEHOLDER_GOOGLE_IOS_CLIENT_ID.apps.googleusercontent.com",
     "GOOGLE_WORKER_CLIENT_ID": "PLACEHOLDER_GOOGLE_WORKER_CLIENT_ID.apps.googleusercontent.com",
     "MICROSOFT_IOS_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
     "MICROSOFT_WORKER_CLIENT_ID": "00000000-0000-0000-0000-000000000002",
