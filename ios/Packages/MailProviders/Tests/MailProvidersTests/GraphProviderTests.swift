@@ -6,15 +6,6 @@ import os
 @testable import MailProviders
 
 final class GraphProviderTests: XCTestCase {
-  private let testConfig = OAuthClientConfiguration(
-    googleIOSClientID: "google-ios-client-id",
-    googleIOSRedirectScheme: "com.googleusercontent.apps.google-ios-client-id",
-    googleWorkerClientID: "google-worker-client-id",
-    microsoftIOSClientID: "00000000-0000-0000-0000-000000000001",
-    microsoftWorkerClientID: "00000000-0000-0000-0000-000000000002",
-    workerHost: "relay.example.com"
-  )
-
   override func tearDown() {
     GraphMockURLProtocol.reset()
     super.tearDown()
@@ -1006,7 +997,8 @@ final class GraphProviderTests: XCTestCase {
         refreshToken: "stub-refresh-token",
         expiresAt: Date().addingTimeInterval(3600),
         providerSubject: "oid-123",
-        scope: PKCEAuthSession.microsoftIOSScopes
+        scope: PKCEAuthSession.microsoftIOSScopes,
+        clientID: TestSignInID.microsoft
       ),
       provider: .graph
     )
@@ -1020,7 +1012,6 @@ final class GraphProviderTests: XCTestCase {
     )
     let tokenManager = TokenManager(
       keychainStore: keychain,
-      configuration: testConfig,
       urlSession: session
     )
     return (

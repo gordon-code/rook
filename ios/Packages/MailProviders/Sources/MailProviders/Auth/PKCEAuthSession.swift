@@ -5,35 +5,23 @@ import Security
 import UIKit
 import os
 
+/// What is the same for every sign-in. The client ID for mail access is passed to `signIn`.
 public struct OAuthClientConfiguration: Sendable, Equatable {
-  public let googleIOSClientID: String
-  public let googleIOSRedirectScheme: String
   public let googleWorkerClientID: String
-  public let microsoftIOSClientID: String
   public let microsoftWorkerClientID: String
   public let workerHost: String
   public let oauthCallbackScheme: String
 
   public init(
-    googleIOSClientID: String,
-    googleIOSRedirectScheme: String,
     googleWorkerClientID: String,
-    microsoftIOSClientID: String,
     microsoftWorkerClientID: String,
     workerHost: String,
     oauthCallbackScheme: String = "com.rookmail.rook"
   ) {
-    self.googleIOSClientID = googleIOSClientID
-    self.googleIOSRedirectScheme = googleIOSRedirectScheme
     self.googleWorkerClientID = googleWorkerClientID
-    self.microsoftIOSClientID = microsoftIOSClientID
     self.microsoftWorkerClientID = microsoftWorkerClientID
     self.workerHost = workerHost
     self.oauthCallbackScheme = oauthCallbackScheme
-  }
-
-  public var googleIOSRedirectURI: String {
-    "\(googleIOSRedirectScheme):/oauth2redirect"
   }
 
   public var microsoftIOSRedirectURI: String {
@@ -326,13 +314,16 @@ public final class PKCEAuthSession: Sendable {
 
   // MARK: - Mode 1: Default iOS Full-Access Sign-In
 
+  /// The result holds `clientID` next to the tokens, because only that ID can refresh them.
   public func signIn(
     provider: MailProviderKind,
+    clientID: String,
     intent: OAuthSignInIntent = .addAccount
   ) async throws -> OAuthSignInResult {
     let pkce = try Self.generatePKCEParameters()
     let authRequest = try buildIOSAuthorizationRequest(
       provider: provider,
+      clientID: clientID,
       intent: intent,
       pkce: pkce
     )
@@ -409,6 +400,7 @@ public final class PKCEAuthSession: Sendable {
 
   func buildIOSAuthorizationRequest(
     provider: MailProviderKind,
+    clientID: String,
     intent: OAuthSignInIntent,
     pkce: PKCEParameters
   ) throws -> AuthorizationRequest {
@@ -416,9 +408,10 @@ public final class PKCEAuthSession: Sendable {
 
     switch provider {
     case .gmail:
-      let redirectURI = configuration.googleIOSRedirectURI
+      let signInID = try GoogleSignInID(clientID)
+      let redirectURI = "\(signInID.callbackScheme):/oauth2redirect"
       var items: [URLQueryItem] = [
-        URLQueryItem(name: "client_id", value: configuration.googleIOSClientID),
+        URLQueryItem(name: "client_id", value: signInID.id),
         URLQueryItem(name: "redirect_uri", value: redirectURI),
         URLQueryItem(name: "response_type", value: "code"),
         URLQueryItem(name: "scope", value: Self.googleIOSScopes),
@@ -442,18 +435,19 @@ public final class PKCEAuthSession: Sendable {
       )
       return AuthorizationRequest(
         url: url,
-        callback: .customScheme(configuration.googleIOSRedirectScheme),
+        callback: .customScheme(signInID.callbackScheme),
         redirectURI: redirectURI,
-        clientID: configuration.googleIOSClientID,
-        expectedCallbackScheme: configuration.googleIOSRedirectScheme,
+        clientID: signInID.id,
+        expectedCallbackScheme: signInID.callbackScheme,
         expectedCallbackHost: nil,
         expectedCallbackPath: "/oauth2redirect"
       )
 
     case .graph:
+      let signInID = try MicrosoftSignInID(clientID)
       let redirectURI = configuration.microsoftIOSRedirectURI
       var items: [URLQueryItem] = [
-        URLQueryItem(name: "client_id", value: configuration.microsoftIOSClientID),
+        URLQueryItem(name: "client_id", value: signInID.id),
         URLQueryItem(name: "redirect_uri", value: redirectURI),
         URLQueryItem(name: "response_type", value: "code"),
         URLQueryItem(name: "scope", value: Self.microsoftIOSScopes),
@@ -476,7 +470,7 @@ public final class PKCEAuthSession: Sendable {
         url: url,
         callback: .customScheme(configuration.oauthCallbackScheme),
         redirectURI: redirectURI,
-        clientID: configuration.microsoftIOSClientID,
+        clientID: signInID.id,
         expectedCallbackScheme: configuration.oauthCallbackScheme,
         expectedCallbackHost: "oauth",
         expectedCallbackPath: "/microsoft/ios"
@@ -657,7 +651,11 @@ public final class PKCEAuthSession: Sendable {
     }
 
     if httpResponse.statusCode != 200 {
-      throw Self.mapOAuthTokenError(statusCode: httpResponse.statusCode, data: data)
+      throw Self.mapOAuthTokenError(
+        statusCode: httpResponse.statusCode,
+        data: data,
+        provider: provider
+      )
     }
 
     let tokenResponse = try JSONDecoder().decode(OAuthTokenResponse.self, from: data)
@@ -682,7 +680,8 @@ public final class PKCEAuthSession: Sendable {
       refreshToken: refreshToken,
       expiresAt: now().addingTimeInterval(expiresIn),
       providerSubject: claims.subject,
-      scope: tokenResponse.scope ?? ""
+      scope: tokenResponse.scope ?? "",
+      clientID: clientID
     )
     return OAuthSignInResult(
       provider: provider,
@@ -769,11 +768,19 @@ public final class PKCEAuthSession: Sendable {
     )
   }
 
+  private static let refusedClientIDErrors: Set<String> = [
+    "invalid_client", "unauthorized_client", "deleted_client", "disabled_client",
+  ]
+
   static func mapOAuthTokenError(
     statusCode: Int,
-    data: Data
+    data: Data,
+    provider: MailProviderKind
   ) -> Error {
     if let errPayload = try? JSONDecoder().decode(OAuthErrorResponse.self, from: data) {
+      if refusedClientIDErrors.contains(errPayload.error) {
+        return MailError.signInIDRefused(provider)
+      }
       if errPayload.error == "admin_policy_enforced" {
         return MailError.adminPolicyEnforced
       }

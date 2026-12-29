@@ -242,6 +242,7 @@ final class ModelsTests: XCTestCase {
     XCTAssertTrue(MailError.serverError(429).isRetryable)
 
     XCTAssertFalse(MailError.invalidGrant.isRetryable)
+    XCTAssertFalse(MailError.signInIDRefused(.gmail).isRetryable)
     XCTAssertFalse(MailError.adminPolicyEnforced.isRetryable)
     XCTAssertFalse(MailError.cursorExpired(scope: "inbox").isRetryable)
     XCTAssertFalse(MailError.sendAsDenied.isRetryable)
@@ -258,6 +259,15 @@ final class ModelsTests: XCTestCase {
     XCTAssertTrue(adminDescription.contains("App access control"))
     XCTAssertTrue(adminDescription.contains("Rook iOS"))
     XCTAssertTrue(adminDescription.contains("Rook Push Relay"))
+
+    XCTAssertEqual(
+      MailError.signInIDRefused(.gmail).localizedDescription,
+      "Google doesn't accept this sign-in ID. Choose another one."
+    )
+    XCTAssertEqual(
+      MailError.signInIDRefused(.graph).localizedDescription,
+      "Microsoft doesn't accept this sign-in ID. Choose another one."
+    )
 
     let allCases: [MailError] = [
       .invalidGrant,
