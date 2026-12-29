@@ -278,6 +278,7 @@ public struct ConnectionSettingsView: View {
   private let onDismiss: (() -> Void)?
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @State private var editor: ConnectionSettingsEditor?
   @State private var loadError: String?
 
@@ -422,7 +423,8 @@ public struct ConnectionSettingsView: View {
           text: $editor.newGoogleIDText,
           fieldID: "google-id-input-field",
           pasteID: "google-id-paste-button",
-          pasteLabel: "Paste Google sign-in ID"
+          pasteLabel: "Paste Google sign-in ID",
+          error: editor.googleInputError
         )
 
         TextField("Optional name (e.g. home, work)", text: $editor.newGoogleNameText)
@@ -473,7 +475,8 @@ public struct ConnectionSettingsView: View {
           text: $editor.microsoftIDText,
           fieldID: "microsoft-id-input-field",
           pasteID: "microsoft-id-paste-button",
-          pasteLabel: "Paste Microsoft sign-in ID"
+          pasteLabel: "Paste Microsoft sign-in ID",
+          error: editor.microsoftError
         )
 
         if let error = editor.microsoftError {
@@ -498,28 +501,46 @@ public struct ConnectionSettingsView: View {
     }
   }
 
+  @ViewBuilder
   private func idInputRow(
     title: String,
     text: Binding<String>,
     fieldID: String,
     pasteID: String,
-    pasteLabel: String
+    pasteLabel: String,
+    error: String?
   ) -> some View {
-    HStack(spacing: 8) {
-      TextField(title, text: text)
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .font(.footnote.monospaced())
-        .accessibilityIdentifier(fieldID)
-
-      PasteButton(payloadType: String.self) { items in
-        if let pasted = items.first {
-          text.wrappedValue = pasted
+    let field = TextField(title, text: text)
+      .textInputAutocapitalization(.never)
+      .autocorrectionDisabled()
+      .font(.footnote.monospaced())
+      .accessibilityHint(error ?? "")
+      .accessibilityIdentifier(fieldID)
+      .onChange(of: error) { _, newValue in
+        if let newValue {
+          AccessibilityNotification.Announcement(newValue).post()
         }
       }
-      .labelStyle(.titleOnly)
-      .accessibilityLabel(pasteLabel)
-      .accessibilityIdentifier(pasteID)
+
+    let pasteButton = PasteButton(payloadType: String.self) { items in
+      if let pasted = items.first {
+        text.wrappedValue = pasted
+      }
+    }
+    .labelStyle(.titleOnly)
+    .accessibilityLabel(pasteLabel)
+    .accessibilityIdentifier(pasteID)
+
+    if dynamicTypeSize.isAccessibilitySize {
+      VStack(alignment: .leading, spacing: 8) {
+        field
+        pasteButton
+      }
+    } else {
+      HStack(spacing: 8) {
+        field
+        pasteButton
+      }
     }
   }
 

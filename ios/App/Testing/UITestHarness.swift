@@ -101,7 +101,7 @@
     public static var builtInSettings: BuiltInConnectionSettings? {
       let googleNames = argument("-UITestGoogleIDs")
       let microsoftFlag = argument("-UITestMicrosoftID")
-      guard isActive, googleNames != nil || microsoftFlag != nil else { return nil }
+      guard isActive, googleNames != nil || microsoftFlag == "built-in" else { return nil }
       var info: [String: Any] = [:]
       if let googleNames {
         let list = googleNames.split(separator: ",").map { "\($0)=\(googleID(String($0)))" }

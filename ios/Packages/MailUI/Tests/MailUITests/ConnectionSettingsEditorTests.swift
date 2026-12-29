@@ -254,6 +254,30 @@ final class ConnectionSettingsEditorTests: XCTestCase {
     XCTAssertTrue(editor.save(to: defaults, confirmedMicrosoftRemoval: true))
     XCTAssertNil(SavedConnectionSettings.load(from: defaults).microsoftID)
 
+    // Replacing an in-use custom Microsoft ID with a different custom ID also asks for confirmation.
+    let otherMicrosoft = "c3d4e5f6-0000-4000-8000-00000000cdef"
+    var replaceSaved = SavedConnectionSettings(microsoftID: try MicrosoftSignInID(ownMicrosoft))
+    replaceSaved.save(to: defaults)
+    let replaceEditor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtIn(microsoft: builtInMicrosoft),
+        saved: SavedConnectionSettings.load(from: defaults),
+        hasAccounts: true,
+        logins: [
+          AccountLoginID(
+            email: "bob@example.com",
+            provider: .graph,
+            clientID: LoginClientID(id: ownMicrosoft, isRefused: false)
+          )
+        ]
+      )
+    )
+    replaceEditor.microsoftIDText = otherMicrosoft
+    XCTAssertFalse(replaceEditor.save(to: defaults))
+    XCTAssertEqual(replaceEditor.pendingRemoval, .microsoftID(usedBy: ["bob@example.com"]))
+    XCTAssertTrue(replaceEditor.save(to: defaults, confirmedMicrosoftRemoval: true))
+    XCTAssertEqual(SavedConnectionSettings.load(from: defaults).microsoftID?.id, otherMicrosoft)
+
     // Clearing an unused custom Microsoft ID saves immediately without confirmation.
     var unusedSaved = SavedConnectionSettings(microsoftID: try MicrosoftSignInID(ownMicrosoft))
     unusedSaved.save(to: defaults)
