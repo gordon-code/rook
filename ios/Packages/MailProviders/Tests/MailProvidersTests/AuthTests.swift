@@ -7,12 +7,26 @@ import os
 
 @testable import MailProviders
 
+/// Made-up sign-in IDs, put together at run time because the placeholder check refuses anything in
+/// a tracked file that looks like a real one.
+enum TestSignInID {
+  static let google = makeGoogle("123456", "first")
+  static let otherGoogle = makeGoogle("654321", "second")
+  static let googleScheme =
+    "com.googleusercontent.apps." + ["123456", "first"].joined(separator: "-")
+  static let otherGoogleScheme =
+    "com.googleusercontent.apps." + ["654321", "second"].joined(separator: "-")
+  static let microsoft = "a1b2c3d4-0000-4000-8000-00000000abcd"
+  static let otherMicrosoft = "a1b2c3d4-0000-4000-8000-00000000abce"
+
+  private static func makeGoogle(_ number: String, _ rest: String) -> String {
+    [number, "\(rest).apps.googleusercontent.com"].joined(separator: "-")
+  }
+}
+
 final class AuthTests: XCTestCase {
   private let testConfig = OAuthClientConfiguration(
-    googleIOSClientID: "google-ios-client-id",
-    googleIOSRedirectScheme: "com.googleusercontent.apps.google-ios-client-id",
     googleWorkerClientID: "google-worker-client-id",
-    microsoftIOSClientID: "00000000-0000-0000-0000-000000000001",
     microsoftWorkerClientID: "00000000-0000-0000-0000-000000000002",
     workerHost: "relay.example.com"
   )
@@ -41,7 +55,8 @@ final class AuthTests: XCTestCase {
       refreshToken: "refresh-456",
       expiresAt: Date().addingTimeInterval(3600),
       providerSubject: "sub-1",
-      scope: "openid email"
+      scope: "openid email",
+      clientID: TestSignInID.google
     )
     try store.saveTokenBundle(bundle, provider: .gmail)
 
@@ -204,7 +219,6 @@ final class AuthTests: XCTestCase {
 
     // 2. Google Add Account URL & missing refresh_token rejection
     let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
-    let config = testConfig
     let presenter = MockWebAuthPresenter { url, _, prefersEphemeral in
       XCTAssertFalse(prefersEphemeral)
       let components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
@@ -216,7 +230,7 @@ final class AuthTests: XCTestCase {
       XCTAssertEqual(query["prompt"], "select_account consent")
       XCTAssertEqual(query["code_challenge_method"], "S256")
 
-      var cb = URLComponents(string: "\(config.googleIOSRedirectScheme):/oauth2redirect")!
+      var cb = URLComponents(string: "\(TestSignInID.googleScheme):/oauth2redirect")!
       cb.queryItems = [
         URLQueryItem(name: "code", value: "google-code-1"),
         URLQueryItem(name: "state", value: query["state"]),
@@ -240,7 +254,7 @@ final class AuthTests: XCTestCase {
       return (200, [:], Data(body.utf8))
     }
     do {
-      _ = try await session.signIn(provider: .gmail, intent: .addAccount)
+      _ = try await session.signIn(provider: .gmail, clientID: TestSignInID.google)
       XCTFail("Expected missingRefreshToken")
     } catch let error as AuthError {
       XCTAssertEqual(error, .missingRefreshToken)
@@ -248,7 +262,7 @@ final class AuthTests: XCTestCase {
 
     // 3. State mismatch rejection
     let badStatePresenter = MockWebAuthPresenter { _, _, _ in
-      URL(string: "\(config.googleIOSRedirectScheme):/oauth2redirect?code=c&state=wrong")!
+      URL(string: "\(TestSignInID.googleScheme):/oauth2redirect?code=c&state=wrong")!
     }
     let badStateSession = PKCEAuthSession(
       configuration: testConfig,
@@ -257,7 +271,7 @@ final class AuthTests: XCTestCase {
       now: { fixedNow }
     )
     do {
-      _ = try await badStateSession.signIn(provider: .gmail, intent: .addAccount)
+      _ = try await badStateSession.signIn(provider: .gmail, clientID: TestSignInID.google)
       XCTFail("Expected stateMismatch")
     } catch let error as AuthError {
       XCTAssertEqual(error, .stateMismatch)
@@ -269,7 +283,7 @@ final class AuthTests: XCTestCase {
       let state = query.first(where: { $0.name == "state" })?.value ?? ""
       return URL(
         string:
-          "\(config.googleIOSRedirectScheme):/oauth2redirect?error=admin_policy_enforced&state=\(state)"
+          "\(TestSignInID.googleScheme):/oauth2redirect?error=admin_policy_enforced&state=\(state)"
       )!
     }
     let adminSession = PKCEAuthSession(
@@ -279,7 +293,7 @@ final class AuthTests: XCTestCase {
       now: { fixedNow }
     )
     do {
-      _ = try await adminSession.signIn(provider: .gmail, intent: .addAccount)
+      _ = try await adminSession.signIn(provider: .gmail, clientID: TestSignInID.google)
       XCTFail("Expected adminPolicyEnforced")
     } catch let error as MailError {
       XCTAssertEqual(error, .adminPolicyEnforced)
@@ -297,7 +311,7 @@ final class AuthTests: XCTestCase {
       let nonce = query["nonce"] ?? ""
       let idToken = Self.makeJWT(payload: [
         "iss": PKCEAuthSession.microsoftConsumerIssuer,
-        "aud": config.microsoftIOSClientID,
+        "aud": TestSignInID.microsoft,
         "exp": fixedNow.addingTimeInterval(3600).timeIntervalSince1970,
         "nonce": nonce,
         "oid": "ABCDEF12-3456-7890-ABCD-EF1234567890",
@@ -330,7 +344,7 @@ final class AuthTests: XCTestCase {
       urlSession: makeMockURLSession(),
       now: { fixedNow }
     )
-    let msResult = try await msSession.signIn(provider: .graph, intent: .addAccount)
+    let msResult = try await msSession.signIn(provider: .graph, clientID: TestSignInID.microsoft)
     XCTAssertEqual(msResult.claims.subject, "abcdef12-3456-7890-abcd-ef1234567890")
     XCTAssertEqual(msResult.tokenBundle.providerSubject, "abcdef12-3456-7890-abcd-ef1234567890")
     XCTAssertEqual(msResult.claims.email, "user@outlook.com")
@@ -338,7 +352,7 @@ final class AuthTests: XCTestCase {
     // Reject wrong Microsoft issuer
     let badIssJWT = Self.makeJWT(payload: [
       "iss": "https://login.microsoftonline.com/common/v2.0",
-      "aud": testConfig.microsoftIOSClientID,
+      "aud": TestSignInID.microsoft,
       "exp": fixedNow.addingTimeInterval(3600).timeIntervalSince1970,
       "nonce": "n1",
       "oid": "abc",
@@ -348,7 +362,7 @@ final class AuthTests: XCTestCase {
       try msSession.validateIDToken(
         badIssJWT,
         provider: .graph,
-        expectedAudience: testConfig.microsoftIOSClientID,
+        expectedAudience: TestSignInID.microsoft,
         expectedNonce: "n1"
       )
     )
@@ -356,7 +370,7 @@ final class AuthTests: XCTestCase {
     // Reject expired id_token
     let expiredJWT = Self.makeJWT(payload: [
       "iss": PKCEAuthSession.microsoftConsumerIssuer,
-      "aud": testConfig.microsoftIOSClientID,
+      "aud": TestSignInID.microsoft,
       "exp": fixedNow.addingTimeInterval(-10).timeIntervalSince1970,
       "nonce": "n1",
       "oid": "abc",
@@ -366,7 +380,7 @@ final class AuthTests: XCTestCase {
       try msSession.validateIDToken(
         expiredJWT,
         provider: .graph,
-        expectedAudience: testConfig.microsoftIOSClientID,
+        expectedAudience: TestSignInID.microsoft,
         expectedNonce: "n1"
       )
     )
@@ -374,7 +388,7 @@ final class AuthTests: XCTestCase {
     // Reject nonce mismatch
     let badNonceJWT = Self.makeJWT(payload: [
       "iss": PKCEAuthSession.microsoftConsumerIssuer,
-      "aud": testConfig.microsoftIOSClientID,
+      "aud": TestSignInID.microsoft,
       "exp": fixedNow.addingTimeInterval(3600).timeIntervalSince1970,
       "nonce": "wrong-nonce",
       "oid": "abc",
@@ -384,7 +398,7 @@ final class AuthTests: XCTestCase {
       try msSession.validateIDToken(
         badNonceJWT,
         provider: .graph,
-        expectedAudience: testConfig.microsoftIOSClientID,
+        expectedAudience: TestSignInID.microsoft,
         expectedNonce: "n1"
       )
     )
@@ -434,11 +448,12 @@ final class AuthTests: XCTestCase {
   func testCallbackRouteValidationForEveryFlow() throws {
     let session = PKCEAuthSession(configuration: testConfig)
     let pkce = try PKCEAuthSession.generatePKCEParameters()
-    let googleScheme = testConfig.googleIOSRedirectScheme
+    let googleScheme = TestSignInID.googleScheme
     let flows: [(PKCEAuthSession.AuthorizationRequest, String)] = [
       (
         try session.buildIOSAuthorizationRequest(
           provider: .gmail,
+          clientID: TestSignInID.google,
           intent: .addAccount,
           pkce: pkce
         ),
@@ -447,6 +462,7 @@ final class AuthTests: XCTestCase {
       (
         try session.buildIOSAuthorizationRequest(
           provider: .graph,
+          clientID: TestSignInID.microsoft,
           intent: .addAccount,
           pkce: pkce
         ),
@@ -523,7 +539,7 @@ final class AuthTests: XCTestCase {
     }
 
     do {
-      _ = try await session.signIn(provider: .graph, intent: .addAccount)
+      _ = try await session.signIn(provider: .graph, clientID: TestSignInID.microsoft)
       XCTFail("Expected invalidCallbackRoute")
     } catch let error as AuthError {
       XCTAssertEqual(error, .invalidCallbackRoute)
@@ -557,7 +573,8 @@ final class AuthTests: XCTestCase {
       refreshToken: "old-rt",
       expiresAt: fixedNow.addingTimeInterval(-60),
       providerSubject: "oid-123",
-      scope: PKCEAuthSession.microsoftIOSScopes
+      scope: PKCEAuthSession.microsoftIOSScopes,
+      clientID: TestSignInID.microsoft
     )
     try keychain.saveTokenBundle(expiredBundle, provider: .graph)
 
@@ -583,7 +600,6 @@ final class AuthTests: XCTestCase {
 
     let manager = TokenManager(
       keychainStore: keychain,
-      configuration: testConfig,
       urlSession: makeMockURLSession(),
       now: { fixedNow }
     )
@@ -624,7 +640,7 @@ final class AuthTests: XCTestCase {
     XCTAssertEqual(persisted.refreshToken, "rotated-rt")
   }
 
-  func testInvalidGrantTerminalFailurePurgesKeychainAndEmitsNeedsReauth() async throws {
+  func testInvalidGrantErasesTheTokensKeepsTheIDAndEmitsNeedsReauth() async throws {
     let backing = InMemoryKeychainBacking()
     let keychain = KeychainStore(backing: backing)
     let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
@@ -640,7 +656,8 @@ final class AuthTests: XCTestCase {
       refreshToken: "test-expired",
       expiresAt: fixedNow.addingTimeInterval(-60),
       providerSubject: "google-sub-1",
-      scope: PKCEAuthSession.googleIOSScopes
+      scope: PKCEAuthSession.googleIOSScopes,
+      clientID: TestSignInID.google
     )
     try keychain.saveTokenBundle(expiredBundle, provider: .gmail)
 
@@ -655,7 +672,6 @@ final class AuthTests: XCTestCase {
 
     let manager = TokenManager(
       keychainStore: keychain,
-      configuration: testConfig,
       urlSession: makeMockURLSession(),
       now: { fixedNow }
     )
@@ -670,7 +686,13 @@ final class AuthTests: XCTestCase {
     }
 
     XCTAssertEqual(requestCount.withLock { $0 }, 1)
-    XCTAssertNil(try keychain.loadTokenBundle(provider: .gmail, providerSubject: "google-sub-1"))
+    let record = try XCTUnwrap(
+      keychain.loadTokenBundle(provider: .gmail, providerSubject: "google-sub-1")
+    )
+    XCTAssertEqual(record.accessToken, "")
+    XCTAssertEqual(record.refreshToken, "")
+    XCTAssertEqual(record.clientID, TestSignInID.google)
+    XCTAssertNil(record.isClientIDRefused)
 
     let stateEvent = await iterator.next()
     XCTAssertEqual(stateEvent?.0, account.id)
@@ -691,7 +713,8 @@ final class AuthTests: XCTestCase {
       refreshToken: "rt-bob",
       expiresAt: Date().addingTimeInterval(3600),
       providerSubject: "google-sub-2",
-      scope: PKCEAuthSession.googleIOSScopes
+      scope: PKCEAuthSession.googleIOSScopes,
+      clientID: TestSignInID.google
     )
     try keychain.saveTokenBundle(bundle, provider: .gmail)
 
@@ -704,7 +727,6 @@ final class AuthTests: XCTestCase {
 
     let manager = TokenManager(
       keychainStore: keychain,
-      configuration: testConfig,
       urlSession: makeMockURLSession()
     )
     var iterator = manager.authStateUpdates.makeAsyncIterator()
@@ -746,7 +768,8 @@ final class AuthTests: XCTestCase {
         refreshToken: "stub+plus+val",
         expiresAt: fixedNow.addingTimeInterval(-60),
         providerSubject: "sub-plus",
-        scope: PKCEAuthSession.googleIOSScopes
+        scope: PKCEAuthSession.googleIOSScopes,
+        clientID: TestSignInID.google
       ),
       provider: .gmail
     )
@@ -762,7 +785,6 @@ final class AuthTests: XCTestCase {
 
     let manager = TokenManager(
       keychainStore: keychain,
-      configuration: testConfig,
       urlSession: makeMockURLSession(),
       now: { fixedNow }
     )
@@ -784,7 +806,7 @@ final class AuthTests: XCTestCase {
     // 1. email_verified == false must fail
     let unverifiedJWT = Self.makeJWT(payload: [
       "iss": "https://accounts.google.com",
-      "aud": testConfig.googleIOSClientID,
+      "aud": TestSignInID.google,
       "exp": fixedNow.addingTimeInterval(3600).timeIntervalSince1970,
       "nonce": "n1",
       "sub": "google-sub-1",
@@ -795,7 +817,7 @@ final class AuthTests: XCTestCase {
       try session.validateIDToken(
         unverifiedJWT,
         provider: .gmail,
-        expectedAudience: testConfig.googleIOSClientID,
+        expectedAudience: TestSignInID.google,
         expectedNonce: "n1"
       )
     ) { error in
@@ -805,7 +827,7 @@ final class AuthTests: XCTestCase {
     // 2. email_verified == nil (absent) must fail
     let missingVerifiedJWT = Self.makeJWT(payload: [
       "iss": "https://accounts.google.com",
-      "aud": testConfig.googleIOSClientID,
+      "aud": TestSignInID.google,
       "exp": fixedNow.addingTimeInterval(3600).timeIntervalSince1970,
       "nonce": "n1",
       "sub": "google-sub-1",
@@ -815,7 +837,7 @@ final class AuthTests: XCTestCase {
       try session.validateIDToken(
         missingVerifiedJWT,
         provider: .gmail,
-        expectedAudience: testConfig.googleIOSClientID,
+        expectedAudience: TestSignInID.google,
         expectedNonce: "n1"
       )
     ) { error in
@@ -825,7 +847,7 @@ final class AuthTests: XCTestCase {
     // 3. email_verified == true succeeds
     let verifiedJWT = Self.makeJWT(payload: [
       "iss": "https://accounts.google.com",
-      "aud": testConfig.googleIOSClientID,
+      "aud": TestSignInID.google,
       "exp": fixedNow.addingTimeInterval(3600).timeIntervalSince1970,
       "nonce": "n1",
       "sub": "google-sub-1",
@@ -835,7 +857,7 @@ final class AuthTests: XCTestCase {
     let claims = try session.validateIDToken(
       verifiedJWT,
       provider: .gmail,
-      expectedAudience: testConfig.googleIOSClientID,
+      expectedAudience: TestSignInID.google,
       expectedNonce: "n1"
     )
     XCTAssertEqual(claims.subject, "google-sub-1")
@@ -859,7 +881,8 @@ final class AuthTests: XCTestCase {
         refreshToken: "rt-500",
         expiresAt: Date().addingTimeInterval(3600),
         providerSubject: "google-sub-500",
-        scope: PKCEAuthSession.googleIOSScopes
+        scope: PKCEAuthSession.googleIOSScopes,
+        clientID: TestSignInID.google
       ),
       provider: .gmail
     )
@@ -868,7 +891,6 @@ final class AuthTests: XCTestCase {
 
     let manager = TokenManager(
       keychainStore: keychain,
-      configuration: testConfig,
       urlSession: makeMockURLSession()
     )
     var iterator = manager.authStateUpdates.makeAsyncIterator()
@@ -894,7 +916,8 @@ final class AuthTests: XCTestCase {
         refreshToken: "rt-net",
         expiresAt: Date().addingTimeInterval(3600),
         providerSubject: "google-sub-net",
-        scope: PKCEAuthSession.googleIOSScopes
+        scope: PKCEAuthSession.googleIOSScopes,
+        clientID: TestSignInID.google
       ),
       provider: .gmail
     )
@@ -929,7 +952,8 @@ final class AuthTests: XCTestCase {
         refreshToken: "old-rt",
         expiresAt: fixedNow.addingTimeInterval(-60),
         providerSubject: "oid-race",
-        scope: PKCEAuthSession.microsoftIOSScopes
+        scope: PKCEAuthSession.microsoftIOSScopes,
+        clientID: TestSignInID.microsoft
       ),
       provider: .graph
     )
@@ -953,7 +977,6 @@ final class AuthTests: XCTestCase {
 
     let manager = TokenManager(
       keychainStore: keychain,
-      configuration: testConfig,
       urlSession: makeMockURLSession(),
       now: { fixedNow }
     )
@@ -1011,7 +1034,6 @@ final class AuthTests: XCTestCase {
     )
     let manager = TokenManager(
       keychainStore: keychain,
-      configuration: testConfig,
       urlSession: makeMockURLSession(),
       now: { fixedNow }
     )
@@ -1035,7 +1057,8 @@ final class AuthTests: XCTestCase {
         refreshToken: "old-rt",
         expiresAt: fixedNow.addingTimeInterval(-60),
         providerSubject: "oid-reauth",
-        scope: PKCEAuthSession.microsoftIOSScopes
+        scope: PKCEAuthSession.microsoftIOSScopes,
+        clientID: TestSignInID.microsoft
       ),
       provider: .graph
     )
@@ -1067,7 +1090,8 @@ final class AuthTests: XCTestCase {
       refreshToken: "fresh-rt",
       expiresAt: fixedNow.addingTimeInterval(3600),
       providerSubject: "oid-reauth",
-      scope: PKCEAuthSession.microsoftIOSScopes
+      scope: PKCEAuthSession.microsoftIOSScopes,
+      clientID: TestSignInID.microsoft
     )
     try await manager.storeTokens(freshBundle, for: account)
     allowStaleResponse.signal()
@@ -1105,7 +1129,7 @@ final class AuthTests: XCTestCase {
       let nonce = query["nonce"] ?? ""
       let idToken = Self.makeJWT(payload: [
         "iss": "https://accounts.google.com",
-        "aud": config.googleIOSClientID,
+        "aud": TestSignInID.google,
         "exp": fixedNow.addingTimeInterval(3600).timeIntervalSince1970,
         "nonce": nonce,
         "sub": "google-sub-alice",
@@ -1127,7 +1151,7 @@ final class AuthTests: XCTestCase {
         return (200, [:], Data(json.utf8))
       }
 
-      var cb = URLComponents(string: "\(config.googleIOSRedirectScheme):/oauth2redirect")!
+      var cb = URLComponents(string: "\(TestSignInID.googleScheme):/oauth2redirect")!
       cb.queryItems = [
         URLQueryItem(name: "code", value: "4/0A+code+with+plus"),
         URLQueryItem(name: "state", value: query["state"]),
@@ -1143,6 +1167,7 @@ final class AuthTests: XCTestCase {
     )
     let googleResult = try await googleSession.signIn(
       provider: .gmail,
+      clientID: TestSignInID.google,
       intent: .reauth(loginHint: "alice@gmail.com")
     )
     XCTAssertEqual(googleResult.provider, .gmail)
@@ -1189,6 +1214,493 @@ final class AuthTests: XCTestCase {
     XCTAssertEqual(msHandoff.authCode, "ms-worker-code-77")
     XCTAssertEqual(msHandoff.redirectURI, "https://relay.example.com/oauth/microsoft/worker")
     XCTAssertEqual(msHandoff.codeVerifier.count, 43)
+  }
+
+  // MARK: - The client ID of each login
+
+  private static let refusals = [
+    "invalid_client", "unauthorized_client", "deleted_client", "disabled_client",
+  ]
+
+  private func makeLogin(
+    _ subject: String,
+    provider: MailProviderKind = .gmail,
+    clientID: String?,
+    expiresAt: Date = .distantPast,
+    in keychain: KeychainStore
+  ) throws -> Account {
+    let account = Account(
+      provider: provider,
+      providerSubject: subject,
+      email: "\(subject)@example.com",
+      displayName: subject
+    )
+    try keychain.saveTokenBundle(
+      makeBundle(for: account, clientID: clientID, expiresAt: expiresAt),
+      provider: provider
+    )
+    return account
+  }
+
+  private func makeBundle(
+    for account: Account,
+    clientID: String?,
+    expiresAt: Date = .distantPast,
+    refreshToken: String = "old-rt"
+  ) -> OAuthTokenBundle {
+    OAuthTokenBundle(
+      accessToken: "old-at",
+      refreshToken: refreshToken,
+      expiresAt: expiresAt,
+      providerSubject: account.providerSubject,
+      scope: "openid",
+      clientID: clientID
+    )
+  }
+
+  private func record(of account: Account, in keychain: KeychainStore) throws -> OAuthTokenBundle {
+    try XCTUnwrap(
+      keychain.loadTokenBundle(
+        provider: account.provider,
+        providerSubject: account.providerSubject
+      )
+    )
+  }
+
+  /// Answers every request with the same status and body, and returns the bodies it received.
+  private func answerTokenRequests(
+    status: Int = 200,
+    _ json: String
+  ) -> OSAllocatedUnfairLock<[String]> {
+    let bodies = OSAllocatedUnfairLock<[String]>(initialState: [])
+    MockURLProtocol.setHandler { request in
+      let body = Self.bodyString(from: request) ?? ""
+      bodies.withLock { $0.append(body) }
+      return (status, [:], Data(json.utf8))
+    }
+    return bodies
+  }
+
+  private func assertAsksForSignIn(
+    _ manager: TokenManager,
+    _ account: Account,
+    _ message: String = "",
+    line: UInt = #line,
+    when call: () async throws -> Void
+  ) async {
+    do {
+      try await call()
+      XCTFail("Expected invalidGrant \(message)", line: line)
+      return
+    } catch {
+      XCTAssertEqual(error as? MailError, .invalidGrant, message, line: line)
+    }
+    let updates = manager.authStateUpdates
+    let firstUpdate = Task { await updates.first { _ in true } }
+    let timeLimit = Task {
+      try await Task.sleep(for: .seconds(5))
+      firstUpdate.cancel()
+    }
+    let update = await firstUpdate.value
+    timeLimit.cancel()
+    XCTAssertEqual(update?.0, account.id, message, line: line)
+    XCTAssertEqual(update?.1, .needsReauth, message, line: line)
+  }
+
+  func testEachLoginRefreshesWithItsOwnIDEveryTime() async throws {
+    let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+    let logins = [
+      (try makeLogin("one", clientID: TestSignInID.google, in: keychain), TestSignInID.google),
+      (
+        try makeLogin("two", clientID: TestSignInID.otherGoogle, in: keychain),
+        TestSignInID.otherGoogle
+      ),
+      (
+        try makeLogin(
+          "three",
+          provider: .graph,
+          clientID: TestSignInID.otherMicrosoft,
+          in: keychain
+        ),
+        TestSignInID.otherMicrosoft
+      ),
+    ]
+    let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+
+    for round in 1...2 {
+      for (account, clientID) in logins {
+        let access = "at-\(round)"
+        let renewal = "rt-\(round)"
+        let bodies = answerTokenRequests(
+          #"{"access_token":"\#(access)","refresh_token":"\#(renewal)","expires_in":1}"#
+        )
+        let token = try await manager.validAccessToken(for: account)
+        XCTAssertEqual(token, access)
+        let sent = bodies.withLock { $0 }
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertTrue(sent[0].hasSuffix("&client_id=\(clientID)"), sent[0])
+        let saved = try record(of: account, in: keychain)
+        XCTAssertEqual(saved.refreshToken, renewal)
+        XCTAssertEqual(saved.clientID, clientID)
+      }
+    }
+  }
+
+  func testARefreshAfterANewSignInUsesTheNewLoginsID() async throws {
+    let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+    let oldValue = try makeLogin("again", clientID: TestSignInID.google, in: keychain)
+    let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+    try await manager.storeTokens(
+      makeBundle(for: oldValue, clientID: TestSignInID.otherGoogle, refreshToken: "new-rt"),
+      for: oldValue
+    )
+    let bodies = answerTokenRequests(#"{"access_token":"at","expires_in":3600}"#)
+
+    // Both providers do this after a 401, with the account they were called with.
+    _ = try await manager.refreshToken(for: oldValue)
+
+    XCTAssertEqual(
+      bodies.withLock { $0 },
+      ["grant_type=refresh_token&refresh_token=new-rt&client_id=\(TestSignInID.otherGoogle)"]
+    )
+  }
+
+  func testALateRefusalLeavesANewSignInAlone() async throws {
+    for code in ["invalid_grant", "invalid_client"] {
+      let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+      let account = try makeLogin("late", clientID: TestSignInID.google, in: keychain)
+      let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+      let (requests, continuation) = AsyncStream.makeStream(of: Void.self)
+      let isSignedIn = DispatchSemaphore(value: 0)
+      MockURLProtocol.setHandler { _ in
+        continuation.finish()
+        _ = isSignedIn.wait(timeout: .now() + 5)
+        return (400, [:], Data(#"{"error":"\#(code)"}"#.utf8))
+      }
+      let refresh = Task { try await manager.validAccessToken(for: account) }
+      for await _ in requests {}
+      let newLogin = makeBundle(
+        for: account,
+        clientID: TestSignInID.otherGoogle,
+        expiresAt: Date(timeIntervalSince1970: 4_000_000_000)
+      )
+
+      try await manager.storeTokens(newLogin, for: account)
+      isSignedIn.signal()
+      _ = await refresh.result
+
+      XCTAssertEqual(try record(of: account, in: keychain), newLogin, code)
+    }
+  }
+
+  func testALoginWithoutAnIDAsksForSignInWithoutARequestOrADeletion() async throws {
+    for clientID in [nil, ""] {
+      let backing = InMemoryKeychainBacking()
+      let keychain = KeychainStore(backing: backing)
+      let account = try makeLogin(
+        "old",
+        clientID: clientID,
+        expiresAt: .distantFuture,
+        in: keychain
+      )
+      let before = try record(of: account, in: keychain)
+      let bodies = answerTokenRequests(#"{"access_token":"at","expires_in":3600}"#)
+
+      for call in [
+        { (manager: TokenManager) in _ = try await manager.validAccessToken(for: account) },
+        { (manager: TokenManager) in _ = try await manager.refreshToken(for: account) },
+      ] {
+        let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+        await assertAsksForSignIn(manager, account) { try await call(manager) }
+        let stored = try await manager.loginClientID(for: account)
+        XCTAssertNil(stored)
+      }
+
+      XCTAssertEqual(bodies.withLock { $0 }, [])
+      XCTAssertEqual(try record(of: account, in: keychain), before)
+    }
+  }
+
+  func testARecordWrittenBeforeIDsWereStoredCanBeRead() throws {
+    let json = """
+      {"accessToken":"a","refreshToken":"r","expiresAt":0,"providerSubject":"s","scope":"openid"}
+      """
+    let bundle = try JSONDecoder().decode(OAuthTokenBundle.self, from: Data(json.utf8))
+    XCTAssertEqual(bundle.refreshToken, "r")
+    XCTAssertNil(bundle.clientID)
+    XCTAssertNil(bundle.isClientIDRefused)
+  }
+
+  func testARefusedIDKeepsTheTokensAndIsRememberedUntilTheNextSignIn() async throws {
+    let logins: [(MailProviderKind, String)] = [
+      (.gmail, TestSignInID.google), (.graph, TestSignInID.microsoft),
+    ]
+    for (provider, clientID) in logins {
+      for code in Self.refusals {
+        for status in [400, 401, 403, 429, 500] {
+          let message = "\(provider) \(code) \(status)"
+          let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+          let account = try makeLogin(
+            "refused",
+            provider: provider,
+            clientID: clientID,
+            in: keychain
+          )
+          let bodies = answerTokenRequests(status: status, #"{"error":"\#(code)"}"#)
+          let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+
+          await assertAsksForSignIn(manager, account, message) {
+            _ = try await manager.validAccessToken(for: account)
+          }
+
+          let saved = try record(of: account, in: keychain)
+          XCTAssertEqual(saved.accessToken, "old-at", message)
+          XCTAssertEqual(saved.refreshToken, "old-rt", message)
+          XCTAssertEqual(bodies.withLock { $0.count }, 1, message)
+
+          // The next launch still knows it, and doesn't ask the provider again.
+          let relaunched = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+          let refused = try await relaunched.loginClientID(for: account)
+          XCTAssertEqual(refused, LoginClientID(id: clientID, isRefused: true), message)
+          await assertAsksForSignIn(relaunched, account, message) {
+            _ = try await relaunched.validAccessToken(for: account)
+          }
+          XCTAssertEqual(bodies.withLock { $0.count }, 1, message)
+
+          try await relaunched.storeTokens(
+            makeBundle(for: account, clientID: clientID, expiresAt: .distantFuture),
+            for: account
+          )
+          let accepted = try await relaunched.loginClientID(for: account)
+          XCTAssertEqual(accepted, LoginClientID(id: clientID, isRefused: false), message)
+          let token = try await relaunched.validAccessToken(for: account)
+          XCTAssertEqual(token, "old-at", message)
+        }
+      }
+    }
+  }
+
+  func testAnEndedLoginNeverHandsOutItsErasedToken() async throws {
+    let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+    // Ended after a 401, while the access token still looked valid.
+    let account = try makeLogin(
+      "ended",
+      clientID: TestSignInID.google,
+      expiresAt: .distantFuture,
+      in: keychain
+    )
+    let bodies = answerTokenRequests(status: 400, #"{"error":"invalid_grant"}"#)
+    let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+    await assertAsksForSignIn(manager, account) {
+      _ = try await manager.refreshToken(for: account)
+    }
+
+    await assertAsksForSignIn(manager, account) {
+      _ = try await manager.validAccessToken(for: account)
+    }
+    await assertAsksForSignIn(manager, account) {
+      _ = try await manager.refreshToken(for: account)
+    }
+
+    XCTAssertEqual(bodies.withLock { $0.count }, 1)
+    let stored = try await manager.loginClientID(for: account)
+    XCTAssertEqual(stored, LoginClientID(id: TestSignInID.google, isRefused: false))
+  }
+
+  func testRemovingAnEndedLoginDeletesItsRecordWithoutARequest() async throws {
+    let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+    let account = try makeLogin("gone", clientID: TestSignInID.google, in: keychain)
+    try keychain.saveTokenBundle(
+      record(of: account, in: keychain).withoutTokens(),
+      provider: .gmail
+    )
+    let bodies = answerTokenRequests("{}")
+    let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+
+    try await manager.revokeAndClear(account: account)
+
+    XCTAssertNil(try keychain.loadTokenBundle(provider: .gmail, providerSubject: "gone"))
+    XCTAssertEqual(bodies.withLock { $0 }, [])
+  }
+
+  func testARefreshStartedWhileAnAccountIsRemovedLeavesNoRecordBehind() async throws {
+    let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+    let account = try makeLogin("removed", clientID: TestSignInID.google, in: keychain)
+    let refreshBegan = DispatchSemaphore(value: 0)
+    let recordIsDeleted = DispatchSemaphore(value: 0)
+    let manager = TokenManager(
+      keychainStore: keychain,
+      urlSession: makeMockURLSession(),
+      now: {
+        refreshBegan.signal()
+        return Date()
+      }
+    )
+    let refresh = OSAllocatedUnfairLock<Task<String, any Error>?>(initialState: nil)
+    MockURLProtocol.setHandler { request in
+      if request.url?.path == "/revoke" {
+        refresh.withLock { $0 = Task { try await manager.validAccessToken(for: account) } }
+        _ = refreshBegan.wait(timeout: .now() + 5)
+        return (200, [:], Data())
+      }
+      _ = recordIsDeleted.wait(timeout: .now() + 5)
+      return (400, [:], Data(#"{"error":"invalid_grant"}"#.utf8))
+    }
+
+    try await manager.revokeAndClear(account: account)
+    recordIsDeleted.signal()
+    let running = try XCTUnwrap(refresh.withLock { $0 })
+    _ = await running.result
+
+    XCTAssertNil(try keychain.loadTokenBundle(provider: .gmail, providerSubject: "removed"))
+  }
+
+  func testSigningInAgainUsesTheStoredIDBeforeTheChosenOne() async throws {
+    let backing = InMemoryKeychainBacking()
+    let keychain = KeychainStore(backing: backing)
+    let manager = TokenManager(keychainStore: keychain, urlSession: makeMockURLSession())
+    let known = try makeLogin("known", clientID: TestSignInID.google, in: keychain)
+    let unknown = try makeLogin("unknown", clientID: nil, in: keychain)
+    let refused = try makeLogin("refused", clientID: TestSignInID.google, in: keychain)
+    try keychain.saveTokenBundle(
+      record(of: refused, in: keychain).withRefusedClientID(),
+      provider: .gmail
+    )
+    let unreadable = try makeLogin("unreadable", clientID: TestSignInID.google, in: keychain)
+    let key = KeychainStore.accountKey(provider: .gmail, providerSubject: "unreadable")
+    try backing.write(
+      Data("damaged".utf8),
+      service: KeychainStore.defaultService,
+      account: key,
+      accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+      synchronizable: false
+    )
+
+    func clientID(for account: Account) async throws -> String {
+      try await manager.clientIDForSigningInAgain(to: account, chosen: TestSignInID.otherGoogle)
+    }
+    let forKnown = try await clientID(for: known)
+    XCTAssertEqual(forKnown, TestSignInID.google)
+    let forRefused = try await clientID(for: refused)
+    XCTAssertEqual(forRefused, TestSignInID.google)
+    let forUnknown = try await clientID(for: unknown)
+    XCTAssertEqual(forUnknown, TestSignInID.otherGoogle)
+    let forUnreadable = try await clientID(for: unreadable)
+    XCTAssertEqual(forUnreadable, TestSignInID.otherGoogle)
+
+    // A Keychain that can't be read right now is no reason to use another ID.
+    backing.setLocked(true)
+    do {
+      _ = try await clientID(for: unreadable)
+      XCTFail("A locked Keychain fell back to the chosen ID")
+    } catch {
+      XCTAssertEqual(error as? KeychainError, .unexpectedStatus(errSecInteractionNotAllowed))
+    }
+  }
+
+  func testSignInUsesTheGivenIDInEveryStepAndStoresIt() async throws {
+    let cases: [(MailProviderKind, String, String)] = [
+      (.gmail, TestSignInID.google, "\(TestSignInID.googleScheme):/oauth2redirect"),
+      (.gmail, TestSignInID.otherGoogle, "\(TestSignInID.otherGoogleScheme):/oauth2redirect"),
+      (.graph, TestSignInID.microsoft, "com.rookmail.rook://oauth/microsoft/ios"),
+      (.graph, TestSignInID.otherMicrosoft, "com.rookmail.rook://oauth/microsoft/ios"),
+    ]
+    for (provider, clientID, redirectURI) in cases {
+      let bodies = OSAllocatedUnfairLock<[String]>(initialState: [])
+      let presenter = MockWebAuthPresenter { url, callback, _ in
+        let query = Dictionary(
+          uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems ?? []).map { ($0.name, $0.value ?? "") }
+        )
+        XCTAssertEqual(query["client_id"], clientID)
+        XCTAssertEqual(query["redirect_uri"], redirectURI)
+        XCTAssertTrue(callback.matchesURL(URL(string: redirectURI)!))
+        let idToken = Self.makeJWT(payload: [
+          "iss": provider == .gmail
+            ? "https://accounts.google.com" : PKCEAuthSession.microsoftConsumerIssuer,
+          "aud": clientID,
+          "exp": Date().addingTimeInterval(3600).timeIntervalSince1970,
+          "nonce": query["nonce"] ?? "",
+          "sub": "subject",
+          "oid": "subject",
+          "email": "a@example.com",
+          "email_verified": true,
+        ])
+        MockURLProtocol.setHandler { request in
+          let body = Self.bodyString(from: request) ?? ""
+          bodies.withLock { $0.append(body) }
+          let json = #"{"access_token":"at","refresh_token":"rt","id_token":"\#(idToken)"}"#
+          return (200, [:], Data(json.utf8))
+        }
+        return URL(string: "\(redirectURI)?code=c&state=\(query["state"] ?? "")")!
+      }
+      let session = PKCEAuthSession(
+        configuration: testConfig,
+        presenter: presenter,
+        urlSession: makeMockURLSession()
+      )
+
+      let result = try await session.signIn(provider: provider, clientID: " \(clientID)\n")
+
+      XCTAssertEqual(result.tokenBundle.clientID, clientID)
+      XCTAssertNil(result.tokenBundle.isClientIDRefused)
+      let sent = bodies.withLock { $0 }
+      XCTAssertEqual(sent.count, 1)
+      XCTAssertTrue(sent[0].contains("&client_id=\(clientID)&"), sent[0])
+    }
+  }
+
+  func testSignInWithSomethingThatIsNoIDOpensNoWebPage() async throws {
+    let session = PKCEAuthSession(
+      configuration: testConfig,
+      presenter: MockWebAuthPresenter { _, _, _ in
+        XCTFail("A web page was opened")
+        throw MailError.cancelled
+      },
+      urlSession: makeMockURLSession()
+    )
+    let cases: [(MailProviderKind, String, ConnectionValueError)] = [
+      (.gmail, "PLACEHOLDER_GOOGLE_IOS_CLIENT_ID.apps.googleusercontent.com", .notAGoogleID),
+      (.gmail, "", .empty),
+      (.graph, "00000000-0000-0000-0000-000000000001", .notAMicrosoftID),
+      (.graph, TestSignInID.google, .googleIDInWrongField),
+    ]
+    for (provider, clientID, expected) in cases {
+      do {
+        _ = try await session.signIn(provider: provider, clientID: clientID)
+        XCTFail("Accepted \(clientID)")
+      } catch {
+        XCTAssertEqual(error as? ConnectionValueError, expected)
+      }
+    }
+  }
+
+  func testARefusedIDAtSignInHasItsOwnError() async throws {
+    let cases: [(MailProviderKind, String, String)] = [
+      (.gmail, TestSignInID.google, "\(TestSignInID.googleScheme):/oauth2redirect"),
+      (.graph, TestSignInID.microsoft, "com.rookmail.rook://oauth/microsoft/ios"),
+    ]
+    for (provider, clientID, redirectURI) in cases {
+      let session = PKCEAuthSession(
+        configuration: testConfig,
+        presenter: MockWebAuthPresenter { url, _, _ in
+          let state =
+            URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "state" }?.value ?? ""
+          return URL(string: "\(redirectURI)?code=c&state=\(state)")!
+        },
+        urlSession: makeMockURLSession()
+      )
+      for code in Self.refusals {
+        _ = answerTokenRequests(status: 401, #"{"error":"\#(code)"}"#)
+        do {
+          _ = try await session.signIn(provider: provider, clientID: clientID)
+          XCTFail("Expected a refusal for \(code)")
+        } catch {
+          XCTAssertEqual(error as? MailError, .signInIDRefused(provider), code)
+        }
+      }
+    }
   }
 
   // MARK: - Helpers

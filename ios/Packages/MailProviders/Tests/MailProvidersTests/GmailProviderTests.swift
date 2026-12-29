@@ -6,15 +6,6 @@ import os
 @testable import MailProviders
 
 final class GmailProviderTests: XCTestCase {
-  private let testConfig = OAuthClientConfiguration(
-    googleIOSClientID: "google-ios-client-id",
-    googleIOSRedirectScheme: "com.googleusercontent.apps.google-ios-client-id",
-    googleWorkerClientID: "google-worker-client-id",
-    microsoftIOSClientID: "00000000-0000-0000-0000-000000000001",
-    microsoftWorkerClientID: "00000000-0000-0000-0000-000000000002",
-    workerHost: "relay.example.com"
-  )
-
   override func tearDown() {
     GmailMockURLProtocol.reset()
     super.tearDown()
@@ -829,7 +820,8 @@ final class GmailProviderTests: XCTestCase {
         refreshToken: "stub-refresh-token",
         expiresAt: Date().addingTimeInterval(3600),
         providerSubject: "google-sub-1",
-        scope: PKCEAuthSession.googleIOSScopes
+        scope: PKCEAuthSession.googleIOSScopes,
+        clientID: TestSignInID.google
       ),
       provider: .gmail
     )
@@ -843,7 +835,6 @@ final class GmailProviderTests: XCTestCase {
     )
     let tokenManager = TokenManager(
       keychainStore: keychain,
-      configuration: testConfig,
       urlSession: session
     )
     return (GmailProvider(tokenManager: tokenManager, urlSession: session), account)

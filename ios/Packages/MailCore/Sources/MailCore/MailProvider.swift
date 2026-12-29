@@ -2,6 +2,8 @@ import Foundation
 
 public enum MailError: Error, LocalizedError, Sendable, Hashable {
   case invalidGrant
+  /// The provider refused the client ID at sign-in. A refused refresh is `.invalidGrant` instead.
+  case signInIDRefused(MailProviderKind)
   case adminPolicyEnforced
   case cursorExpired(scope: String)
   case rateLimited(retryAfter: TimeInterval?)
@@ -17,6 +19,13 @@ public enum MailError: Error, LocalizedError, Sendable, Hashable {
     switch self {
     case .invalidGrant:
       return "Your sign-in session expired or was revoked. Please re-authenticate your account."
+    case .signInIDRefused(let provider):
+      let name =
+        switch provider {
+        case .gmail: "Google"
+        case .graph: "Microsoft"
+        }
+      return "\(name) doesn't accept this sign-in ID. Choose another one."
     case .adminPolicyEnforced:
       return
         "Your Google Workspace administrator blocked access (admin_policy_enforced). Allowlist both the Rook iOS and Rook Push Relay OAuth Client IDs in Google Workspace Admin Console under Security > Access and data control > API controls > App access control."
@@ -51,6 +60,7 @@ public enum MailError: Error, LocalizedError, Sendable, Hashable {
     case .serverError(let statusCode):
       return statusCode >= 500 || statusCode == 408 || statusCode == 424 || statusCode == 429
     case .invalidGrant,
+      .signInIDRefused,
       .adminPolicyEnforced,
       .cursorExpired,
       .sendAsDenied,

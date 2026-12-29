@@ -1084,15 +1084,7 @@ final class SyncEngineTests: XCTestCase {
 
     let keychainStore = KeychainStore(backing: InMemoryKeychainBacking())
     let tokenManager = TokenManager(
-      keychainStore: keychainStore,
-      configuration: OAuthClientConfiguration(
-        googleIOSClientID: "cid",
-        googleIOSRedirectScheme: "com.rook",
-        googleWorkerClientID: "wcid",
-        microsoftIOSClientID: "mcid",
-        microsoftWorkerClientID: "mwcid",
-        workerHost: "relay.example.com"
-      )
+      keychainStore: keychainStore
     )
 
     let outbox = OutboxProcessor(
@@ -1123,7 +1115,8 @@ final class SyncEngineTests: XCTestCase {
       refreshToken: "ref",
       expiresAt: Date().addingTimeInterval(3600),
       providerSubject: account.providerSubject,
-      scope: "https://mail.google.com/"
+      scope: "https://mail.google.com/",
+      clientID: "made-up-id"
     )
     let beforeCount = await engine.authStateProcessedCount
     try await tokenManager.storeTokens(bundle, for: account)
@@ -1809,6 +1802,189 @@ final class SyncEngineTests: XCTestCase {
     XCTAssertEqual(updatedAccount?.authState, .needsReauth)
     let isPaused = await outbox.isPaused(accountId: account.id)
     XCTAssertTrue(isPaused)
+  }
+
+  /// Runs the real token manager and provider against a fake server, because the queue only survives
+  /// if the error they pass on is the right one.
+  func testQueuedMailAndArchiveSurviveALoginWithoutAUsableIDAndGoOutAfterSignIn() async throws {
+    defer { RelayMockURLProtocol.requestHandler = nil }
+    for provider in MailProviderKind.allCases {
+      for refusal in [nil, "invalid_client", "unauthorized_client"] {
+        for isMailFirst in [true, false] {
+          try await assertQueueSurvives(
+            provider: provider,
+            refusal: refusal,
+            isMailFirst: isMailFirst
+          )
+        }
+      }
+    }
+  }
+
+  /// `refusal` is the provider's answer to a refresh, or `nil` for a login without a stored ID.
+  private func assertQueueSurvives(
+    provider: MailProviderKind,
+    refusal: String?,
+    isMailFirst: Bool
+  ) async throws {
+    let context = "\(provider) \(refusal ?? "no ID") mail first: \(isMailFirst)"
+    let env = try makeTestEnvironment()
+    defer { try? FileManager.default.removeItem(at: env.tempDir) }
+    let account = Account(
+      provider: provider,
+      providerSubject: "sub-queue",
+      email: "user@example.com",
+      displayName: "User"
+    )
+    try await env.db.upsertAccount(account)
+    let draft = Draft(
+      sendState: .queuedToSend,
+      accountId: account.id,
+      composeAction: .new,
+      fromAddress: account.email,
+      to: ["b@example.com"],
+      subject: "Queued",
+      htmlBody: "<p>Hi</p>"
+    )
+    let now = Date()
+    let mail = PendingMutation(
+      accountId: account.id,
+      targetType: .draft,
+      targetId: draft.localDraftId.uuidString,
+      op: .sendDraft,
+      createdAt: now.addingTimeInterval(isMailFirst ? -20 : -10)
+    )
+    let archive = PendingMutation(
+      accountId: account.id,
+      targetType: .message,
+      targetId: "m1",
+      op: .archive,
+      createdAt: now.addingTimeInterval(isMailFirst ? -10 : -20)
+    )
+    try await env.db.writer.write { db in
+      try MailDatabase.upsertDraft(draft, in: db)
+      try OutboxStore.enqueue(mail, in: db)
+      try OutboxStore.enqueue(archive, in: db)
+    }
+
+    func makeBundle(accessToken: String, clientID: String?, expiresAt: Date) -> OAuthTokenBundle {
+      OAuthTokenBundle(
+        accessToken: accessToken,
+        refreshToken: "rt",
+        expiresAt: expiresAt,
+        providerSubject: account.providerSubject,
+        scope: "openid",
+        clientID: clientID
+      )
+    }
+    let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+    try keychain.saveTokenBundle(
+      makeBundle(
+        accessToken: "old-at",
+        clientID: refusal == nil ? nil : "old-id",
+        expiresAt: refusal == nil ? .distantFuture : .distantPast
+      ),
+      provider: provider
+    )
+
+    let tokenRequests = OSAllocatedUnfairLock(initialState: 0)
+    let changes = OSAllocatedUnfairLock<[String]>(initialState: [])
+    RelayMockURLProtocol.requestHandler = { request, _ in
+      let url = request.url!
+      func answer(_ status: Int, _ json: String) -> (HTTPURLResponse, Data) {
+        (
+          HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!,
+          Data(json.utf8)
+        )
+      }
+      if url.path.hasSuffix("/token") {
+        tokenRequests.withLock { $0 += 1 }
+        return answer(401, #"{"error":"\#(refusal ?? "")"}"#)
+      }
+      guard request.httpMethod == "POST" else { return answer(500, "{}") }
+      let token = request.value(forHTTPHeaderField: "Authorization") ?? ""
+      changes.withLock { $0.append("\(url.path) \(token)") }
+      if url.path.hasSuffix("/$batch") {
+        return answer(200, #"{"responses":[{"id":"1","status":201}]}"#)
+      }
+      return answer(
+        200,
+        #"{"id":"server-1","message":{"id":"server-1"},"isDraft":true,"subject":"Queued"}"#
+      )
+    }
+
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [RelayMockURLProtocol.self]
+    let session = URLSession(configuration: configuration)
+    let tokenManager = TokenManager(keychainStore: keychain, urlSession: session)
+    let providers: [MailProviderKind: any MailProvider] = [
+      .gmail: GmailProvider(tokenManager: tokenManager, urlSession: session),
+      .graph: GraphProvider(tokenManager: tokenManager, urlSession: session),
+    ]
+    let outbox = OutboxProcessor(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: providers,
+      networkMonitor: MockNetworkMonitor(connected: true)
+    )
+    let engine = SyncEngine(
+      database: env.db,
+      bodyDiskStore: env.bodyStore,
+      providers: providers,
+      outboxProcessor: outbox,
+      tokenManager: tokenManager
+    )
+    func mutationStates() async throws -> [MutationState] {
+      try await env.db.writer.read { db in
+        try [mail, archive].flatMap {
+          try OutboxStore.fetchPending(
+            accountId: account.id,
+            targetType: $0.targetType,
+            targetId: $0.targetId,
+            in: db
+          )
+        }.map(\.state)
+      }
+    }
+
+    await engine.start()
+    await outbox.flushAccount(accountId: account.id)
+
+    let queued = try await mutationStates()
+    XCTAssertEqual(queued, [.queued, .queued], context)
+    let (waitingDraft, waitingAccount) = try await env.db.writer.read { db in
+      (
+        try MailDatabase.fetchDraft(localDraftId: draft.localDraftId, in: db),
+        try MailDatabase.fetchAccount(id: account.id, in: db)
+      )
+    }
+    XCTAssertEqual(waitingDraft?.sendState, .queuedToSend, context)
+    XCTAssertEqual(waitingAccount?.authState, .needsReauth, context)
+    XCTAssertEqual(changes.withLock { $0 }, [], context)
+    XCTAssertEqual(tokenRequests.withLock { $0 }, refusal == nil ? 0 : 1, context)
+
+    try await tokenManager.storeTokens(
+      makeBundle(accessToken: "new-at", clientID: "new-id", expiresAt: .distantFuture),
+      for: account
+    )
+    let deadline = Date().addingTimeInterval(20)
+    while try await mutationStates() != [.recentlyConfirmed, .recentlyConfirmed], Date() < deadline
+    {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+
+    let confirmed = try await mutationStates()
+    XCTAssertEqual(confirmed, [.recentlyConfirmed, .recentlyConfirmed], context)
+    let sendPaths =
+      provider == .gmail
+      ? ["/gmail/v1/users/me/drafts", "/gmail/v1/users/me/drafts/send"]
+      : ["/v1.0/me/messages", "/v1.0/me/messages/server-1/send"]
+    let archivePaths = [
+      provider == .gmail ? "/gmail/v1/users/me/messages/batchModify" : "/v1.0/$batch"
+    ]
+    let expected = isMailFirst ? sendPaths + archivePaths : archivePaths + sendPaths
+    XCTAssertEqual(changes.withLock { $0 }, expected.map { "\($0) Bearer new-at" }, context)
+    await outbox.quiesceForBackground()
   }
 
   func testRelativeDraftAttachmentPathResolution() async throws {

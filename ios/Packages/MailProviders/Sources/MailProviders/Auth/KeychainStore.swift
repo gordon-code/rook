@@ -3,25 +3,68 @@ import MailCore
 import Security
 import os
 
+/// One login: its tokens and the client ID they were issued to. They are only valid together, so they
+/// are stored as one Keychain item.
 public struct OAuthTokenBundle: Codable, Sendable, Equatable {
   public let accessToken: String
   public let refreshToken: String
   public let expiresAt: Date
   public let providerSubject: String
   public let scope: String
+  /// The client ID that every refresh must use. Missing in logins made before Rook stored it.
+  public let clientID: String?
+  /// `true` once the provider refused `clientID` during a refresh.
+  public let isClientIDRefused: Bool?
 
+  /// `clientID` has no default value, so that no copy of a login can lose it unnoticed.
   public init(
     accessToken: String,
     refreshToken: String,
     expiresAt: Date,
     providerSubject: String,
-    scope: String
+    scope: String,
+    clientID: String?,
+    isClientIDRefused: Bool? = nil
   ) {
     self.accessToken = accessToken
     self.refreshToken = refreshToken
     self.expiresAt = expiresAt
     self.providerSubject = providerSubject
     self.scope = scope
+    self.clientID = clientID
+    self.isClientIDRefused = isClientIDRefused
+  }
+
+  /// The client ID to refresh with, or `nil` if this record counts as no login.
+  var usableClientID: String? {
+    guard let clientID, !clientID.isEmpty, !refreshToken.isEmpty, isClientIDRefused != true else {
+      return nil
+    }
+    return clientID
+  }
+
+  /// What remains of a login that the provider ended.
+  func withoutTokens() -> OAuthTokenBundle {
+    OAuthTokenBundle(
+      accessToken: "",
+      refreshToken: "",
+      expiresAt: expiresAt,
+      providerSubject: providerSubject,
+      scope: scope,
+      clientID: clientID
+    )
+  }
+
+  func withRefusedClientID() -> OAuthTokenBundle {
+    OAuthTokenBundle(
+      accessToken: accessToken,
+      refreshToken: refreshToken,
+      expiresAt: expiresAt,
+      providerSubject: providerSubject,
+      scope: scope,
+      clientID: clientID,
+      isClientIDRefused: true
+    )
   }
 }
 
