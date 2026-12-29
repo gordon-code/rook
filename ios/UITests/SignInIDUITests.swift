@@ -42,11 +42,15 @@ final class SignInIDUITests: XCTestCase {
     XCTAssertTrue(app.buttons["settings-add-account-button"].waitForExistence(timeout: 5))
   }
 
-  private func addGoogleAccount() {
+  private func addAccount(_ provider: String) {
     app.buttons["settings-add-account-button"].tap()
-    let google = app.buttons["Google (Gmail / Workspace)"]
-    XCTAssertTrue(google.waitForExistence(timeout: 5))
-    google.tap()
+    let button = app.buttons[provider]
+    XCTAssertTrue(button.waitForExistence(timeout: 5))
+    button.tap()
+  }
+
+  private func addGoogleAccount() {
+    addAccount("Google (Gmail / Workspace)")
   }
 
   /// Waits for a message with this title and text, then taps `button`.
@@ -63,7 +67,9 @@ final class SignInIDUITests: XCTestCase {
   private func expectID(_ name: String, _ usage: String) {
     let row = app.buttons["sign-in-id-\(name)"]
     XCTAssertTrue(row.waitForExistence(timeout: 5), "'\(name)' is not listed")
-    XCTAssertTrue(row.label.contains(usage), "'\(name)' says '\(row.label)', not '\(usage)'")
+    for text in [name, "uitest.apps.googleusercontent.com", usage] {
+      XCTAssertTrue(row.label.contains(text), "'\(name)' says '\(row.label)', not '\(text)'")
+    }
   }
 
   private func pickID(_ name: String) {
@@ -76,6 +82,8 @@ final class SignInIDUITests: XCTestCase {
     openSettings()
     addGoogleAccount()
     expectAlert("No sign-in ID yet", "Rook has no sign-in ID for Google")
+    addAccount("Microsoft (Outlook.com)")
+    expectAlert("No sign-in ID yet", "Rook has no sign-in ID for Microsoft")
   }
 
   func testOneIDIsUsedWithoutAskingAndExplainedAfterACancel() {
@@ -166,11 +174,13 @@ final class SignInIDUITests: XCTestCase {
 
   /// Signing in again to an account with push opens a second page for push. What happens there
   /// says nothing about the mail sign-in.
+  /// Gmail never answers here, because the message must not wait until the mail is loaded.
   func testAFailedPushSignInIsNoFailedMailSignIn() {
     launch(
       googleIDs: "home,work",
       gmailLogin: "ended",
       gmailPush: "ended",
+      isGmailSilent: true,
       signIns: "signedIn,failed"
     )
     app.buttons["Re-auth"].tap()
@@ -190,6 +200,7 @@ final class SignInIDUITests: XCTestCase {
       signIns: "signedIn,cancelled"
     )
     app.buttons["Re-auth"].tap()
+    XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: 5))
     XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: 5))
     // Enabled again once the whole sign-in is over, so a message would be on screen by then.
     let isOver = expectation(

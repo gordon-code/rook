@@ -683,7 +683,8 @@ final class AppRuntime: ObservableObject {
     )
   }
 
-  /// Adding an account that Rook already has replaces its login. An error after that is returned.
+  /// Returns the error if an account that Rook already has got its new login but could not be
+  /// updated. A failed push setup is not an error here: Settings offers to finish it.
   private static func performAddAccount(
     providerKind: MailProviderKind,
     clientID: String,
@@ -740,7 +741,8 @@ final class AppRuntime: ObservableObject {
     return nil
   }
 
-  /// Returns an error from any step after the new login is saved, because the sign-in is done then.
+  /// Returns the error if the new login is saved but updating the account, or signing in to push
+  /// again, fails.
   private static func performSignInAgain(
     to account: Account,
     clientID: String,

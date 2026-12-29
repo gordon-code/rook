@@ -4,8 +4,7 @@ import SwiftUI
 public struct SignInActions: Sendable {
   /// Reads the current settings and logins each time.
   public let onLoadIDs: @Sendable (SignInRequest) async throws -> SignInIDs
-  /// Throws if the sign-in did not work. If an account's new login is saved and a later step fails,
-  /// that error is returned instead.
+  /// Throws if the sign-in did not work. Returns an error to show although the login is saved.
   public let onSignIn: @Sendable (SignInRequest, _ clientID: String) async throws -> (any Error)?
 
   public init(

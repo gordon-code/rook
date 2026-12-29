@@ -112,6 +112,16 @@ final class SignInFlowTests: XCTestCase {
     }
   }
 
+  func testTheOnlyListedIDIsOfferedAfterOneThatIsNotListed() async {
+    let ids = SignInIDs(options: [option("listed")], choice: .use("not listed"))
+    let flow = SignInFlow(actions: FakeSignIn(ids, .fails(MailError.cancelled)).actions)
+    await flow.start(.again(account))
+    XCTAssertEqual(
+      flow.problem,
+      .init(title: "Not Signed In", message: "", otherIDsFor: .again(account))
+    )
+  }
+
   func testTheHintFollowsABuiltInGoogleIDOnly() async {
     let refusal = MailError.signInIDRefused(.gmail)
     let refused = refusal.localizedDescription

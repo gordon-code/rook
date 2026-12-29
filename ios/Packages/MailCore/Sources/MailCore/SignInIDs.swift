@@ -117,7 +117,7 @@ public struct SignInIDs: Hashable, Sendable {
     } else if stored == nil, listed.count == 1 {
       choice = .use(listed[0].id)
     } else {
-      // Asks even about a single ID if it would replace the account's own one.
+      // Asks even about a single ID if the account's own one was refused or is not listed.
       choice = .ask
     }
   }

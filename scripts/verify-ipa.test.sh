@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks that verify-ipa.sh accepts a good IPA and refuses damaged copies of it, each for the right
-# reason. Also checks how package-ipa.sh handles its arguments and files, with stand-ins for the build
-# tools. Needs macOS with Xcode and jq.
+# reason. Also checks how package-ipa.sh handles its arguments, files and built-in values, with
+# stand-ins for the build tools. Needs macOS with Xcode and jq.
 #
 # Usage: verify-ipa.test.sh <good.ipa> <version>
 #   <good.ipa> comes from package-ipa.sh, <version> is the one it was built with.
