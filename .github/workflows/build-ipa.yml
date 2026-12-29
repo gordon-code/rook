@@ -1,0 +1,83 @@
+name: Build IPA
+
+permissions:
+  contents: read
+
+# Builds, packs and checks the unsigned IPA. Reusable, so that every IPA is made in the same way.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "MAJOR.MINOR.PATCH, used as version and build number"
+        type: string
+        required: true
+      upload:
+        description: "Keep the IPA with rook-release.json (rook-ipa) and the debug symbols (rook-symbols)"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # No cache on purpose: other runs can write to it, and a release must not depend on them.
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: Install XcodeGen
+        env:
+          # renovate: github-release-attachments=yonaskolb/XcodeGen
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+        run: |
+          dir="$RUNNER_TEMP/xcodegen-download"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $dir/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$dir/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Build and pack the IPA
+        run: ./scripts/package-ipa.sh "$VERSION" "$RUNNER_TEMP/ipa/Rook-$VERSION.ipa"
+      - name: Check that Info.plist matches project.yml
+        run: git diff --exit-code ios/App/Info.plist
+      - name: Verify the IPA
+        run: |
+          ./scripts/verify-ipa.sh "$RUNNER_TEMP/ipa/Rook-$VERSION.ipa" "$VERSION"
+          cat "$RUNNER_TEMP/ipa/rook-release.json"
+      - name: Test the verification with damaged copies
+        if: github.event_name == 'pull_request'
+        run: ./scripts/verify-ipa.test.sh "$RUNNER_TEMP/ipa/Rook-$VERSION.ipa" "$VERSION"
+      # Neither upload runs for a pull request, because its build could be mistaken for one made from
+      # main. The symbols have their own artifact, so that rook-ipa holds only what a phone or the
+      # SideStore source needs. They go first, so that no new IPA is kept if their upload fails.
+      - name: Upload the debug symbols
+        if: inputs.upload && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rook-symbols
+          path: ${{ runner.temp }}/ipa/Rook-${{ inputs.version }}.dSYM.zip
+          if-no-files-found: error
+          # So that running the workflow again replaces the files of the first try.
+          overwrite: true
+          retention-days: 14
+          compression-level: 0
+      - name: Upload the IPA
+        if: inputs.upload && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rook-ipa
+          path: |
+            ${{ runner.temp }}/ipa/Rook-${{ inputs.version }}.ipa
+            ${{ runner.temp }}/ipa/rook-release.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+          compression-level: 0
