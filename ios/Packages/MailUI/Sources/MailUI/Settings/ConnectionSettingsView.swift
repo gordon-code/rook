@@ -444,6 +444,7 @@ public struct ConnectionSettingsView: View {
         } label: {
           Label("Add Google ID", systemImage: "plus.circle")
         }
+        .buttonStyle(.borderless)
         .disabled(!editor.canAddGoogleID)
         .accessibilityIdentifier("add-google-id-button")
       }
@@ -490,6 +491,7 @@ public struct ConnectionSettingsView: View {
           Button("Use built-in") {
             editor.useBuiltInMicrosoftID()
           }
+          .buttonStyle(.borderless)
           .accessibilityIdentifier("microsoft-use-built-in-button")
         }
       }
