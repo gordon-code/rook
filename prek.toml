@@ -32,6 +32,15 @@ pass_filenames = false
 priority = 10
 
 [[repos.hooks]]
+id = "check-notices"
+name = "Check every shipped package has its licence text"
+entry = "scripts/check-notices.sh"
+language = "system"
+files = "(^ios/Packages/[^/]+/Package\\.resolved|/ThirdPartyNotices\\.txt|^scripts/check-notices\\.sh)$"
+pass_filenames = false
+priority = 10
+
+[[repos.hooks]]
 id = "worker-typecheck"
 name = "Worker TypeScript typecheck"
 entry = "npm --prefix worker run typecheck"
