@@ -17,6 +17,7 @@ xcuserdata/
 *.key
 *.mobileprovision
 *.ipa
+*.dSYM*
 client_secret*
 client_*.plist
 GoogleService-Info.plist

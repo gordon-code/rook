@@ -16,7 +16,7 @@ for file in "$@"; do
   blocked=false
   case "${file##*/}" in
     .env.example) ;;
-    *.p8* | *.p12* | *.pfx | *.pem | *.key | *.mobileprovision | *.ipa | \
+    *.p8* | *.p12* | *.pfx | *.pem | *.key | *.mobileprovision | *.ipa | *.dSYM* | \
       *.xcconfig | *.xcconfig.* | client_secret* | client_*.plist | \
       GoogleService-Info.plist | ExportOptions*.plist | \
       .dev.vars* | .env | .env.* | .envrc)
@@ -24,7 +24,7 @@ for file in "$@"; do
       ;;
   esac
   case "$file" in
-    ios/Rook.xcodeproj/*) blocked=true ;;
+    ios/Rook.xcodeproj/* | *.dSYM/*) blocked=true ;;
     worker/wrangler.toml) ;;
     wrangler*.toml | wrangler*.json* | */wrangler*.toml | */wrangler*.json*) blocked=true ;;
   esac

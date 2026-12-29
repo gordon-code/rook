@@ -1,0 +1,42 @@
+name: Candidate IPA
+
+permissions:
+  contents: read
+
+# Started by hand on main, this builds an IPA to try on a phone before a release. On a pull request
+# that touches the packaging, it only checks that the build still works and keeps nothing.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - ios/project.yml
+      - ios/App/Info.plist
+      - scripts/package-ipa.sh
+      - scripts/verify-ipa.sh
+      - scripts/verify-ipa.test.sh
+      - .github/workflows/build-ipa.yml
+      - .github/workflows/candidate.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check-ref:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Refuse to build a candidate from anything but main
+        if: github.event_name != 'pull_request' && github.ref != 'refs/heads/main'
+        run: |
+          echo "Start this workflow on main." >&2
+          exit 1
+
+  ipa:
+    needs: check-ref
+    uses: ./.github/workflows/build-ipa.yml
+    with:
+      # Below every release, so SideStore always sees a release as the newer version.
+      version: 0.0.${{ github.run_number }}
+      upload: ${{ github.event_name == 'workflow_dispatch' }}

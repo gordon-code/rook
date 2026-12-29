@@ -13,6 +13,8 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     TARGETED_DEVICE_FAMILY: "1,2"
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    MARKETING_VERSION: "0.0.0"
+    CURRENT_PROJECT_VERSION: "0"
     GOOGLE_IOS_CLIENT_ID: "PLACEHOLDER_GOOGLE_IOS_CLIENT_ID.apps.googleusercontent.com"
     GOOGLE_IOS_REDIRECT_SCHEME: "com.googleusercontent.apps.PLACEHOLDER_GOOGLE_IOS_CLIENT_ID"
     GOOGLE_WORKER_CLIENT_ID: "PLACEHOLDER_GOOGLE_WORKER_CLIENT_ID.apps.googleusercontent.com"
@@ -58,6 +60,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Rook
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
