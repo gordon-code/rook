@@ -183,6 +183,7 @@ public struct SettingsView: View {
           } label: {
             Label("Add Account", systemImage: "plus.circle")
           }
+          .disabled(signInFlow.isRunning)
           .accessibilityIdentifier("settings-add-account-button")
         }
 

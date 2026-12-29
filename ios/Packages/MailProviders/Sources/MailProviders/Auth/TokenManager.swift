@@ -78,6 +78,15 @@ public actor TokenManager {
     try storeTokens(result.tokenBundle, for: account)
   }
 
+  /// The stored client IDs of those accounts that have one.
+  public func loginClientIDs(
+    of accounts: [Account]
+  ) throws -> [(account: Account, clientID: LoginClientID)] {
+    try accounts.compactMap { account in
+      try loginClientID(for: account).map { (account, $0) }
+    }
+  }
+
   public func validAccessToken(for account: Account) async throws -> String {
     if let existing = inFlightRefreshes[account.id] {
       let bundle = try await existing.task.value

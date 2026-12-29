@@ -320,10 +320,10 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         titleVisibility: .visible
       ) {
         Button("Google (Gmail / Workspace)") {
-          Task { await signInFlow.start(.newAccount(.gmail)) }
+          Task { await signIn(.newAccount(.gmail)) }
         }
         Button("Microsoft (Outlook.com)") {
-          Task { await signInFlow.start(.newAccount(.graph)) }
+          Task { await signIn(.newAccount(.graph)) }
         }
         Button("Cancel", role: .cancel) {}
       }
@@ -510,7 +510,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
           .lineLimit(2)
         Spacer()
         Button("Re-auth") {
-          Task { await signInFlow.start(.again(account)) }
+          Task { await signIn(.again(account)) }
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
@@ -1115,8 +1115,13 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
     }
   }
 
+  private func signIn(_ request: SignInRequest) async {
+    guard !isSigningIn else { return }
+    await signInFlow.start(request)
+  }
+
   private func reauthPushBadges(for account: Account) async {
-    guard !isPushReauthInFlight else { return }
+    guard !isSigningIn else { return }
     isPushReauthInFlight = true
     defer { isPushReauthInFlight = false }
     do {

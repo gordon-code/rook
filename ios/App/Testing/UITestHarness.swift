@@ -87,6 +87,11 @@
       argument("-UITestGmailLogin")
     }
 
+    /// `-UITestGmailPush ended` makes it ask for a new push sign-in as well.
+    private static var gmailPushState: PushAuthState {
+      argument("-UITestGmailPush") == "ended" ? .needsReauth : .disabled
+    }
+
     public static let gmailAccountId = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
     public static let graphAccountId = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
 
@@ -130,7 +135,7 @@
         email: "alice@gmail.com",
         displayName: "Alice Gmail",
         authState: gmailLogin == nil ? .active : .needsReauth,
-        pushAuthState: .disabled,
+        pushAuthState: gmailPushState,
         inboxUnreadCount: 3,
         createdAt: now.addingTimeInterval(-3600)
       )
@@ -464,7 +469,7 @@
   // MARK: - Scripted Sign-In Page
 
   /// Stands in for the provider's web page. `-UITestSignIns cancelled,signedIn` gives the result of
-  /// each sign-in in turn: `cancelled`, `refused`, `stranger` or `signedIn`.
+  /// each sign-in in turn: `cancelled`, `failed`, `refused`, `stranger` or `signedIn`.
   @MainActor
   final class UITestWebAuthPresenter: WebAuthSessionPresenting {
     private struct UnexpectedPage: LocalizedError {
@@ -484,6 +489,7 @@
       guard !results.isEmpty else { throw UnexpectedPage() }
       let result = results.removeFirst()
       if result == "cancelled" { throw MailError.cancelled }
+      if result == "failed" { throw MailError.serverError(500) }
 
       let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
       let query = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })

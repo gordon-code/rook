@@ -279,9 +279,20 @@ refuses_value ROOK_RELAY_HOST " must be a host name in lowercase, without https:
   Relay.rook.test relay..test .rook.test relay.rook.test. -relay.rook.test relay-.rook.test \
   relay.rook.-test relay.rook.test- "relay rook.test" "relay_1.rook.test" 192.168.1.1 relay.0x7f \
   relay.rook.1 "$long_label.rook.test" "rook.$long_label" "$long_name" relay.rook.test$'\n' "\$(HOME).test"
+refuses_value ROOK_RELAY_HOST " is a Google client ID, which belongs in ROOK_GOOGLE_IOS_CLIENT_IDS" \
+  "$GOOGLE_ID"
 refuses_value ROOK_RELAY_HOST " must be a public host name" \
   example.com relay.example.com rook.fritz.box fritz.box rook.arpa rook.corp rook.home rook.internal \
   rook.intranet rook.lan rook.local rook.localdomain rook.localhost rook.private
+
+# A misspelled name in the workflow would silently build an app without the value.
+for variable in ROOK_GOOGLE_IOS_CLIENT_IDS ROOK_MICROSOFT_IOS_CLIENT_ID ROOK_RELAY_HOST; do
+  if grep -qF "$variable: \${{ vars.$variable }}" "$SCRIPTS/../.github/workflows/build-ipa.yml"; then
+    echo "ok - build-ipa.yml passes $variable"
+  else
+    record_failure "build-ipa.yml passes $variable" "no such line"
+  fi
+done
 
 # ---- Packing ----
 

@@ -86,7 +86,7 @@ public struct SignInIDs: Hashable, Sendable {
     switch request.provider {
     case .gmail:
       listed = effective.googleIDs.map { entry in
-        // An ID the user entered hides the name of the same built-in one.
+        // For an ID that is both entered and built in, `effective` holds the entered name.
         let builtInEntry = builtIn.googleIDs.first { $0.id == entry.id }
         return option(
           id: entry.id,

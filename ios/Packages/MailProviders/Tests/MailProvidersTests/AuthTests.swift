@@ -1584,12 +1584,21 @@ final class AuthTests: XCTestCase {
     XCTAssertNil(ofUnknown)
     let ofUnreadable = try await manager.loginClientID(for: unreadable)
     XCTAssertNil(ofUnreadable)
+    let ofAll = try await manager.loginClientIDs(of: [known, unknown, refused, unreadable])
+    XCTAssertEqual(ofAll.map(\.account), [known, refused])
+    XCTAssertEqual(ofAll.map(\.clientID), [ofKnown, ofRefused])
 
     // A Keychain that can't be read right now is no reason to use another ID.
     backing.setLocked(true)
     do {
       _ = try await manager.loginClientID(for: unreadable)
       XCTFail("A locked Keychain looked like a login without an ID")
+    } catch {
+      XCTAssertEqual(error as? KeychainError, .unexpectedStatus(errSecInteractionNotAllowed))
+    }
+    do {
+      _ = try await manager.loginClientIDs(of: [known, unreadable])
+      XCTFail("A login that can't be read was left out")
     } catch {
       XCTAssertEqual(error as? KeychainError, .unexpectedStatus(errSecInteractionNotAllowed))
     }

@@ -68,6 +68,9 @@ check_relay_host() {
   [[ ${#1} -le 253 && "$1" =~ ^($label\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
     fail "ROOK_RELAY_HOST must be a host name in lowercase, without https:// or a path"
   case ".$1" in
+    *.apps.googleusercontent.com)
+      fail "ROOK_RELAY_HOST is a Google client ID, which belongs in ROOK_GOOGLE_IOS_CLIENT_IDS"
+      ;;
     *.example.com | *.fritz.box | *.arpa | *.corp | *.home | *.internal | *.intranet | *.lan | \
       *.local | *.localdomain | *.localhost | *.private)
       fail "ROOK_RELAY_HOST must be a public host name"

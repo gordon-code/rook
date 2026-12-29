@@ -13,8 +13,16 @@ final class SignInIDUITests: XCTestCase {
 
   /// See `UITestHarness` for the arguments. `signIns` is what each sign-in page answers in turn; a
   /// page that opens without an answer left shows an error.
-  private func launch(googleIDs: String? = nil, gmailLogin: String? = nil, signIns: String = "") {
+  private func launch(
+    googleIDs: String? = nil,
+    gmailLogin: String? = nil,
+    gmailPush: String? = nil,
+    signIns: String = ""
+  ) {
     app.launchArguments = ["-UITesting", "-UITestSignIns", signIns]
+    if let gmailPush {
+      app.launchArguments += ["-UITestGmailPush", gmailPush]
+    }
     if let googleIDs {
       app.launchArguments += ["-UITestGoogleIDs", googleIDs]
     }
@@ -133,10 +141,47 @@ final class SignInIDUITests: XCTestCase {
     XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: 5))
 
     openSettings()
+    XCTAssertTrue(app.staticTexts["alice@gmail.com"].waitForExistence(timeout: 5))
     XCTAssertFalse(app.staticTexts["stranger@gmail.com"].exists)
     addGoogleAccount()
     expectID("work", "Used by alice@gmail.com")
     expectID("home", "Not used yet")
+  }
+
+  /// Signing in again to an account with push opens a second page for push. What happens there
+  /// says nothing about the mail sign-in.
+  func testAFailedPushSignInIsNoFailedMailSignIn() {
+    launch(
+      googleIDs: "home,work",
+      gmailLogin: "ended",
+      gmailPush: "ended",
+      signIns: "signedIn,failed"
+    )
+    app.buttons["Re-auth"].tap()
+    let alert = app.alerts["Push Setup Failed"]
+    XCTAssertTrue(alert.waitForExistence(timeout: 5))
+    XCTAssertFalse(alert.buttons["Use Another ID"].exists)
+    expectAlert("Push Setup Failed", "HTTP 500")
+    XCTAssertFalse(app.buttons["Re-auth"].exists)
+    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: 5))
+  }
+
+  func testACancelledPushSignInIsNotReported() {
+    launch(
+      googleIDs: "home,work",
+      gmailLogin: "ended",
+      gmailPush: "ended",
+      signIns: "signedIn,cancelled"
+    )
+    app.buttons["Re-auth"].tap()
+    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: 5))
+    // Enabled again once the whole sign-in is over, so a message would be on screen by then.
+    let isOver = expectation(
+      for: NSPredicate(format: "isEnabled == true"),
+      evaluatedWith: app.buttons["Re-authorize"]
+    )
+    wait(for: [isOver], timeout: 5)
+    XCTAssertFalse(app.alerts.firstMatch.waitForExistence(timeout: 1))
   }
 
   func testALoginWithoutAnIDAsksWhichOneToUse() {

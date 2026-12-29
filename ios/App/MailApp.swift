@@ -396,19 +396,14 @@ final class AppRuntime: ObservableObject {
 
     return SignInActions(
       onLoadIDs: { request in
-        var logins: [(account: Account, clientID: LoginClientID)] = []
-        for account in try await database.fetchAccounts() where account.provider == request.provider
-        {
-          // An unreadable Keychain ends the sign-in here, so it can't look like a missing ID.
-          if let clientID = try await tokenManager?.loginClientID(for: account) {
-            logins.append((account, clientID))
-          }
-        }
+        let accounts = try await database.fetchAccounts()
+          .filter { $0.provider == request.provider }
         return SignInIDs(
           for: request,
           saved: SavedConnectionSettings.load(),
           builtIn: builtInSettings,
-          logins: logins
+          // An unreadable Keychain ends the sign-in here, so it can't look like a missing ID.
+          logins: try await tokenManager?.loginClientIDs(of: accounts) ?? []
         )
       },
       onSignIn: { request, clientID in
@@ -735,7 +730,8 @@ final class AppRuntime: ObservableObject {
       }
     }
 
-    try? await syncEngine.syncAccount(accountId: account.id)
+    // The sign-in is done, and loading a mailbox can take long.
+    Task { try? await syncEngine.syncAccount(accountId: account.id) }
   }
 
   /// Returns an error from the push sign-in that may follow, because the mail sign-in is done then.
@@ -778,7 +774,8 @@ final class AppRuntime: ObservableObject {
       }
     }
 
-    try? await syncEngine.syncAccount(accountId: account.id)
+    // The sign-in is done, and loading a mailbox can take long.
+    Task { try? await syncEngine.syncAccount(accountId: account.id) }
     return pushError
   }
 

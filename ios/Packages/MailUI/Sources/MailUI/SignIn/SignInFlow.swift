@@ -4,8 +4,8 @@ import SwiftUI
 public struct SignInActions: Sendable {
   /// Reads the current settings and logins each time.
   public let onLoadIDs: @Sendable (SignInRequest) async throws -> SignInIDs
-  /// Throws if the mail sign-in did not work. An error from a later step, when the login is already
-  /// saved, is returned instead.
+  /// Throws only if the mail sign-in did not work. An error to show from a later step, when the
+  /// login is already saved, is returned instead.
   public let onSignIn: @Sendable (SignInRequest, _ clientID: String) async throws -> (any Error)?
 
   public init(
@@ -118,7 +118,7 @@ final class SignInFlow {
         message.append(error.localizedDescription)
       }
       if isBuiltInGoogleID {
-        // Google shows a refusal only on its own page, so it looks like a cancelled sign-in.
+        // Google shows some refusals only on its own page. Those look like a cancelled sign-in.
         message.append(
           "Built-in Google IDs only work for the person who published this copy of Rook."
         )
