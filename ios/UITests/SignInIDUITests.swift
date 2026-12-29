@@ -158,10 +158,10 @@ final class SignInIDUITests: XCTestCase {
       signIns: "signedIn,failed"
     )
     app.buttons["Re-auth"].tap()
-    let alert = app.alerts["Push Setup Failed"]
+    let alert = app.alerts["Sign-In Incomplete"]
     XCTAssertTrue(alert.waitForExistence(timeout: 5))
     XCTAssertFalse(alert.buttons["Use Another ID"].exists)
-    expectAlert("Push Setup Failed", "HTTP 500")
+    expectAlert("Sign-In Incomplete", "HTTP 500")
     XCTAssertFalse(app.buttons["Re-auth"].exists)
     XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: 5))
   }

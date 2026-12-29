@@ -4,8 +4,8 @@ import SwiftUI
 public struct SignInActions: Sendable {
   /// Reads the current settings and logins each time.
   public let onLoadIDs: @Sendable (SignInRequest) async throws -> SignInIDs
-  /// Throws only if the mail sign-in did not work. An error to show from a later step, when the
-  /// login is already saved, is returned instead.
+  /// Throws if the sign-in did not work. If an account's new login is saved and a later step fails,
+  /// that error is returned instead.
   public let onSignIn: @Sendable (SignInRequest, _ clientID: String) async throws -> (any Error)?
 
   public init(
@@ -104,7 +104,10 @@ final class SignInFlow {
   ) async {
     do {
       if let laterError = try await actions.onSignIn(request, clientID) {
-        problem = Problem(title: "Push Setup Failed", message: laterError.localizedDescription)
+        problem = Problem(
+          title: "Sign-In Incomplete",
+          message: "You are signed in, but a later step failed. \(laterError.localizedDescription)"
+        )
       }
     } catch {
       let hasOtherIDs = options.contains { $0.id != clientID }

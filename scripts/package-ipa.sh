@@ -4,8 +4,8 @@
 # Usage: package-ipa.sh <version> <output.ipa>
 #   <version> is MAJOR.MINOR.PATCH. It becomes both the version and the build number.
 #
-# Values to build in, each from the environment. An empty or missing one leaves the placeholder, and
-# Rook then has no such value. Everyone who has the IPA can read them.
+# Values to build in, each from the environment. An empty or missing one leaves its placeholder,
+# which works neither for signing in nor as a relay. Everyone who has the IPA can read them.
 #   ROOK_GOOGLE_IOS_CLIENT_IDS    <ID>,<ID> or <name>=<ID>,<name>=<ID>
 #   ROOK_MICROSOFT_IOS_CLIENT_ID  <ID>
 #   ROOK_RELAY_HOST               the relay's host name, without https://
@@ -35,8 +35,8 @@ OUTPUT="$2"
 
 # ---- Values to build in ----
 
-# The app silently skips a value it can't use, so these checks refuse at least everything that
-# ConnectionSettings.swift does. The messages never repeat a value, because it could be a secret
+# The app gives no reason if a built-in value is useless, so these checks refuse at least everything
+# that ConnectionSettings.swift does. The messages never repeat a value, because it could be a secret
 # that was pasted by mistake.
 SETTINGS=()
 
@@ -68,6 +68,7 @@ check_relay_host() {
   [[ ${#1} -le 253 && "$1" =~ ^($label\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
     fail "ROOK_RELAY_HOST must be a host name in lowercase, without https:// or a path"
   case ".$1" in
+    .gocspx-*) fail "ROOK_RELAY_HOST looks like a Google client secret, which must never be built in" ;;
     *.apps.googleusercontent.com)
       fail "ROOK_RELAY_HOST is a Google client ID, which belongs in ROOK_GOOGLE_IOS_CLIENT_IDS"
       ;;

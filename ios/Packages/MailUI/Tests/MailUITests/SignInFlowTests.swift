@@ -153,7 +153,7 @@ final class SignInFlowTests: XCTestCase {
     }
   }
 
-  func testAPushErrorAfterTheSignInIsNoFailedSignIn() async {
+  func testALaterErrorIsNoFailedSignIn() async {
     let ids = SignInIDs(options: [option("one"), option("two")], choice: .use("one"))
     let signIn = FakeSignIn(ids, .worksButPushFails(MailError.serverError(502)))
     let flow = SignInFlow(actions: signIn.actions)
@@ -161,8 +161,9 @@ final class SignInFlowTests: XCTestCase {
     XCTAssertEqual(
       flow.problem,
       .init(
-        title: "Push Setup Failed",
-        message: MailError.serverError(502).localizedDescription
+        title: "Sign-In Incomplete",
+        message: "You are signed in, but a later step failed. "
+          + MailError.serverError(502).localizedDescription
       )
     )
   }

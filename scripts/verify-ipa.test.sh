@@ -281,6 +281,8 @@ refuses_value ROOK_RELAY_HOST " must be a host name in lowercase, without https:
   relay.rook.1 "$long_label.rook.test" "rook.$long_label" "$long_name" relay.rook.test$'\n' "\$(HOME).test"
 refuses_value ROOK_RELAY_HOST " is a Google client ID, which belongs in ROOK_GOOGLE_IOS_CLIENT_IDS" \
   "$GOOGLE_ID"
+refuses_value ROOK_RELAY_HOST " looks like a Google client secret, which must never be built in" \
+  gocspx-relay.rook.test
 refuses_value ROOK_RELAY_HOST " must be a public host name" \
   example.com relay.example.com rook.fritz.box fritz.box rook.arpa rook.corp rook.home rook.internal \
   rook.intranet rook.lan rook.local rook.localdomain rook.localhost rook.private

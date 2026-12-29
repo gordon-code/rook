@@ -734,7 +734,7 @@ final class AppRuntime: ObservableObject {
     Task { try? await syncEngine.syncAccount(accountId: account.id) }
   }
 
-  /// Returns an error from the push sign-in that may follow, because the mail sign-in is done then.
+  /// Returns an error from any step after the new login is saved, because the sign-in is done then.
   private static func performSignInAgain(
     to account: Account,
     clientID: String,
@@ -751,7 +751,11 @@ final class AppRuntime: ObservableObject {
       intent: .reauth(loginHint: account.email)
     )
     try await tokenManager.replaceLogin(of: account, with: result)
-    try await database.updateAuthState(accountId: account.id, authState: .active)
+    do {
+      try await database.updateAuthState(accountId: account.id, authState: .active)
+    } catch {
+      return error
+    }
     await outboxProcessor?.resumeAfterReauth(accountId: account.id)
 
     var pushError: (any Error)?
