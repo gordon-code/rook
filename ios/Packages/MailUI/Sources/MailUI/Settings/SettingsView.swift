@@ -87,6 +87,7 @@ public struct SettingsView: View {
   @State private var accountsObservation: AnyDatabaseCancellable?
   @State private var isUpdatingPushBadges: Bool = false
   @State private var showAddAccountDialog: Bool = false
+  @State private var showSignInIDs: Bool = false
   @State private var signInFlow: SignInFlow
   @State private var accountPendingRemoval: Account?
   @State private var errorMessage: String?
@@ -185,6 +186,13 @@ public struct SettingsView: View {
           }
           .disabled(signInFlow.isRunning)
           .accessibilityIdentifier("settings-add-account-button")
+
+          NavigationLink {
+            ConnectionSettingsView(onLoadSnapshot: actions.signIn.onLoadConnectionSettings)
+          } label: {
+            Label("Sign-In IDs", systemImage: "key")
+          }
+          .accessibilityIdentifier("settings-sign-in-ids-link")
         }
 
         Section {
@@ -335,7 +343,12 @@ public struct SettingsView: View {
         }
         Button("Cancel", role: .cancel) {}
       }
-      .signInFlow(signInFlow)
+      .signInFlow(signInFlow) {
+        showSignInIDs = true
+      }
+      .navigationDestination(isPresented: $showSignInIDs) {
+        ConnectionSettingsView(onLoadSnapshot: actions.signIn.onLoadConnectionSettings)
+      }
       .onChange(of: signInFlow.isRunning) { _, isRunning in
         if !isRunning {
           refreshPushState()

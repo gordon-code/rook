@@ -371,9 +371,7 @@ final class AppRuntime: ObservableObject {
   /// Handles `rook://inbox` only. OAuth callbacks and every other URL are ignored, and URLs are
   /// never logged.
   func handleOpenURL(_ url: URL) {
-    guard url.scheme?.lowercased() == "rook",
-      url.host?.lowercased() == "inbox",
-      url.path.isEmpty || url.path == "/",
+    guard DeepLink(url) == .inbox,
       isProtectedDataReady,
       let syncEngine
     else {
@@ -431,6 +429,23 @@ final class AppRuntime: ObservableObject {
             relayClient: relayClient
           )
         }
+      },
+      onLoadConnectionSettings: {
+        let accounts = try await database.fetchAccounts()
+        let rawLogins = try await tokenManager?.loginClientIDs(of: accounts) ?? []
+        let logins = rawLogins.map {
+          AccountLoginID(
+            email: $0.account.email,
+            provider: $0.account.provider,
+            clientID: $0.clientID
+          )
+        }
+        return ConnectionSettingsSnapshot(
+          builtIn: builtInSettings,
+          saved: SavedConnectionSettings.load(),
+          hasAccounts: !accounts.isEmpty,
+          logins: logins
+        )
       }
     )
   }

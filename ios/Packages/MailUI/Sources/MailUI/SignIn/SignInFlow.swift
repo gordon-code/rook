@@ -6,19 +6,30 @@ public struct SignInActions: Sendable {
   public let onLoadIDs: @Sendable (SignInRequest) async throws -> SignInIDs
   /// Throws if the sign-in did not work. Returns an error to show although the login is saved.
   public let onSignIn: @Sendable (SignInRequest, _ clientID: String) async throws -> (any Error)?
+  /// Loads the current built-in and saved settings plus account login IDs for the Sign-in IDs screen.
+  public let onLoadConnectionSettings: @Sendable () async throws -> ConnectionSettingsSnapshot
 
   public init(
     onLoadIDs: @escaping @Sendable (SignInRequest) async throws -> SignInIDs,
     onSignIn:
-      @escaping @Sendable (SignInRequest, _ clientID: String) async throws -> (any Error)?
+      @escaping @Sendable (SignInRequest, _ clientID: String) async throws -> (any Error)?,
+    onLoadConnectionSettings: @escaping @Sendable () async throws -> ConnectionSettingsSnapshot = {
+      ConnectionSettingsSnapshot(
+        builtIn: BuiltInConnectionSettings(),
+        saved: SavedConnectionSettings.load(),
+        hasAccounts: false,
+        logins: []
+      )
+    }
   ) {
     self.onLoadIDs = onLoadIDs
     self.onSignIn = onSignIn
+    self.onLoadConnectionSettings = onLoadConnectionSettings
   }
 }
 
 /// Signs in to a mail account: picks the sign-in ID or asks for it, and offers another one if the
-/// sign-in fails. Show its list and messages with `signInFlow(_:)`.
+/// sign-in fails. Show its list and messages with `signInFlow(_:onOpenSignInIDs:)`.
 @MainActor
 @Observable
 final class SignInFlow {
@@ -33,6 +44,8 @@ final class SignInFlow {
     let message: String
     /// Set if the user can try another ID.
     var otherIDsFor: SignInRequest?
+    /// Set if the alert should offer opening the Sign-in IDs screen.
+    var canOpenSignInIDs: Bool = false
   }
 
   private(set) var isRunning = false
@@ -87,7 +100,8 @@ final class SignInFlow {
       problem = Problem(
         title: "No sign-in ID yet",
         message:
-          "Rook has no sign-in ID for \(request.provider.companyName), so it can't open the sign-in page."
+          "Rook has no sign-in ID for \(request.provider.companyName), so it can't open the sign-in page.",
+        canOpenSignInIDs: true
       )
     case .use(let clientID) where !alwaysAsks:
       await signIn(request, clientID: clientID, options: ids.options)
@@ -112,6 +126,7 @@ final class SignInFlow {
       let hasOtherIDs = options.contains { $0.id != clientID }
       let isBuiltInGoogleID =
         request.provider == .gmail && options.contains { $0.id == clientID && $0.isBuiltIn }
+      let isRefused = error as? MailError == .signInIDRefused(request.provider)
       let isCancelled = error as? MailError == .cancelled
       guard !isCancelled || hasOtherIDs || isBuiltInGoogleID else { return }
 
@@ -128,7 +143,8 @@ final class SignInFlow {
       problem = Problem(
         title: isCancelled ? "Not Signed In" : "Sign-In Failed",
         message: message.joined(separator: "\n\n"),
-        otherIDsFor: hasOtherIDs ? request : nil
+        otherIDsFor: hasOtherIDs ? request : nil,
+        canOpenSignInIDs: isBuiltInGoogleID || isRefused
       )
     }
   }
@@ -136,13 +152,17 @@ final class SignInFlow {
 
 extension View {
   /// Shows the list of sign-in IDs and the messages of `flow`.
-  func signInFlow(_ flow: SignInFlow) -> some View {
-    modifier(SignInFlowPresentation(flow: flow))
+  func signInFlow(
+    _ flow: SignInFlow,
+    onOpenSignInIDs: @escaping () -> Void
+  ) -> some View {
+    modifier(SignInFlowPresentation(flow: flow, onOpenSignInIDs: onOpenSignInIDs))
   }
 }
 
 private struct SignInFlowPresentation: ViewModifier {
   @Bindable var flow: SignInFlow
+  let onOpenSignInIDs: () -> Void
 
   func body(content: Content) -> some View {
     content
@@ -169,10 +189,77 @@ private struct SignInFlowPresentation: ViewModifier {
             Task { await flow.chooseAnotherID(for: request) }
           }
         }
+        if problem.canOpenSignInIDs {
+          Button("Use My Own Sign-In IDs") {
+            onOpenSignInIDs()
+          }
+        }
         Button("OK", role: .cancel) {}
       } message: { problem in
         Text(problem.message)
       }
+  }
+}
+
+struct SignInIDOptionRow: View {
+  let option: SignInIDOption
+  let providerName: String
+  var showsFullID: Bool = false
+  var showsBuiltInBadge: Bool = false
+
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      if option.name != nil || (showsBuiltInBadge && option.isBuiltIn) {
+        if dynamicTypeSize.isAccessibilitySize {
+          VStack(alignment: .leading, spacing: 4) {
+            headerContent
+          }
+        } else {
+          HStack(spacing: 6) {
+            headerContent
+          }
+        }
+      }
+      if showsFullID {
+        Text(option.id)
+          .font(.footnote.monospaced())
+          .fixedSize(horizontal: false, vertical: true)
+      } else {
+        Text(option.id)
+          .font(.footnote)
+          .lineLimit(1)
+          .truncationMode(.middle)
+      }
+      Text(usage)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    }
+    .accessibilityElement(children: .combine)
+  }
+
+  @ViewBuilder
+  private var headerContent: some View {
+    if let name = option.name {
+      Text(name)
+        .font(.headline)
+    }
+    if showsBuiltInBadge && option.isBuiltIn {
+      Text("Built in")
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.secondary.opacity(0.15), in: Capsule())
+    }
+  }
+
+  private var usage: String {
+    let base =
+      option.usedBy.isEmpty
+      ? "Not used yet" : "Used by \(option.usedBy.formatted(.list(type: .and)))"
+    return option.isRefused ? "\(base). Refused by \(providerName)." : base
   }
 }
 
@@ -201,19 +288,7 @@ private struct SignInIDList: View {
             Button {
               onPick(option)
             } label: {
-              VStack(alignment: .leading, spacing: 2) {
-                if let name = option.name {
-                  Text(name)
-                    .font(.headline)
-                }
-                Text(option.id)
-                  .font(.footnote)
-                  .lineLimit(1)
-                  .truncationMode(.middle)
-                Text(usage(of: option))
-                  .font(.footnote)
-                  .foregroundStyle(.secondary)
-              }
+              SignInIDOptionRow(option: option, providerName: provider)
             }
             .tint(.primary)
             .accessibilityIdentifier("sign-in-id-\(option.name ?? option.id)")
@@ -232,12 +307,5 @@ private struct SignInIDList: View {
       }
     }
     .presentationDetents([.medium, .large])
-  }
-
-  private func usage(of option: SignInIDOption) -> String {
-    let usage =
-      option.usedBy.isEmpty
-      ? "Not used yet" : "Used by \(option.usedBy.formatted(.list(type: .and)))"
-    return option.isRefused ? "\(usage). Refused by \(provider)." : usage
   }
 }

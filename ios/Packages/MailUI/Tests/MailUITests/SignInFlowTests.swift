@@ -63,6 +63,7 @@ final class SignInFlowTests: XCTestCase {
       XCTAssertEqual(flow.problem?.title, "No sign-in ID yet")
       XCTAssertTrue(flow.problem?.message.contains(name) == true)
       XCTAssertNil(flow.problem?.otherIDsFor)
+      XCTAssertEqual(flow.problem?.canOpenSignInIDs, true)
     }
     XCTAssertEqual(signIn.usedIDs, [])
     XCTAssertNil(flow.question)
@@ -123,18 +124,55 @@ final class SignInFlowTests: XCTestCase {
   }
 
   func testTheHintFollowsABuiltInGoogleIDOnly() async {
-    let refusal = MailError.signInIDRefused(.gmail)
-    let refused = refusal.localizedDescription
+    let googleRefusal = MailError.signInIDRefused(.gmail)
+    let microsoftRefusal = MailError.signInIDRefused(.graph)
     let cases: [(MailProviderKind, Bool, MailError, SignInFlow.Problem?)] = [
-      (.gmail, true, .cancelled, .init(title: "Not Signed In", message: Self.hint)),
       (
-        .gmail, true, refusal,
-        .init(title: "Sign-In Failed", message: "\(refused)\n\n\(Self.hint)")
+        .gmail, true, .cancelled,
+        .init(title: "Not Signed In", message: Self.hint, canOpenSignInIDs: true)
+      ),
+      (
+        .gmail, true, googleRefusal,
+        .init(
+          title: "Sign-In Failed",
+          message: "\(googleRefusal.localizedDescription)\n\n\(Self.hint)",
+          canOpenSignInIDs: true
+        )
       ),
       (.gmail, false, .cancelled, nil),
-      (.gmail, false, refusal, .init(title: "Sign-In Failed", message: refused)),
+      (
+        .gmail, false, googleRefusal,
+        .init(
+          title: "Sign-In Failed",
+          message: googleRefusal.localizedDescription,
+          canOpenSignInIDs: true
+        )
+      ),
       (.graph, true, .cancelled, nil),
-      (.graph, true, refusal, .init(title: "Sign-In Failed", message: refused)),
+      (
+        .graph, true, microsoftRefusal,
+        .init(
+          title: "Sign-In Failed",
+          message: microsoftRefusal.localizedDescription,
+          canOpenSignInIDs: true
+        )
+      ),
+      (
+        .gmail, false, .networkUnavailable,
+        .init(
+          title: "Sign-In Failed",
+          message: MailError.networkUnavailable.localizedDescription,
+          canOpenSignInIDs: false
+        )
+      ),
+      (
+        .graph, true, .networkUnavailable,
+        .init(
+          title: "Sign-In Failed",
+          message: MailError.networkUnavailable.localizedDescription,
+          canOpenSignInIDs: false
+        )
+      ),
     ]
     for (provider, isBuiltIn, error, expected) in cases {
       let ids = SignInIDs(options: [option("one", isBuiltIn: isBuiltIn)], choice: .use("one"))
@@ -152,13 +190,18 @@ final class SignInFlowTests: XCTestCase {
       .fails(MailError.cancelled)
     )
     let flow = SignInFlow(actions: signIn.actions)
-    for (option, message) in zip(options, ["", Self.hint]) {
+    for (option, expected) in zip(options, [("", false), (Self.hint, true)]) {
       await flow.start(request)
       flow.answer(try XCTUnwrap(flow.question), with: option)
       await flow.signInWithAnswer()
       XCTAssertEqual(
         flow.problem,
-        .init(title: "Not Signed In", message: message, otherIDsFor: request)
+        .init(
+          title: "Not Signed In",
+          message: expected.0,
+          otherIDsFor: request,
+          canOpenSignInIDs: expected.1
+        )
       )
     }
   }

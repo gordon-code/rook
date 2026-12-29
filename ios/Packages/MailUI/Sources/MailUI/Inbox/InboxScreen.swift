@@ -114,6 +114,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   @State private var searchTask: Task<Void, Never>?
 
   @State private var showAddAccountSheet: Bool = false
+  @State private var showSignInIDsSheet: Bool = false
   @State private var activeComposeContext: ComposeContext?
   @State private var showSettingsSheet: Bool = false
   @State private var queuedDraftPendingCancel: Draft?
@@ -314,6 +315,13 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
           appSettings = AppSettings.load()
         }
       }
+      .sheet(isPresented: $showSignInIDsSheet) {
+        NavigationStack {
+          ConnectionSettingsView(onLoadSnapshot: actions.signIn.onLoadConnectionSettings) {
+            showSignInIDsSheet = false
+          }
+        }
+      }
       .confirmationDialog(
         "Add Account",
         isPresented: $showAddAccountSheet,
@@ -327,7 +335,9 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         }
         Button("Cancel", role: .cancel) {}
       }
-      .signInFlow(signInFlow)
+      .signInFlow(signInFlow) {
+        showSignInIDsSheet = true
+      }
       .alert(
         "Google Workspace Admin Approval Required",
         isPresented: $isAdminPolicyAlertPresented
@@ -447,6 +457,12 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         }
         .buttonStyle(.borderedProminent)
         .accessibilityIdentifier("add-account-button")
+
+        Button("Use My Own Sign-In IDs") {
+          showSignInIDsSheet = true
+        }
+        .buttonStyle(.bordered)
+        .accessibilityIdentifier("welcome-sign-in-ids-button")
       }
     } else {
       VStack(spacing: 0) {

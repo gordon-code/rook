@@ -42,6 +42,22 @@ public struct SignInIDOption: Identifiable, Hashable, Sendable {
     self.isRefused = isRefused
     self.usedBy = usedBy
   }
+
+  public init(
+    id: String,
+    name: String? = nil,
+    isBuiltIn: Bool,
+    matching logins: [(email: String, clientID: LoginClientID)]
+  ) {
+    let users = logins.filter { $0.clientID.id == id }
+    self.init(
+      id: id,
+      name: name,
+      isBuiltIn: isBuiltIn,
+      isRefused: users.contains { $0.clientID.isRefused },
+      usedBy: users.map(\.email)
+    )
+  }
 }
 
 /// The IDs offered for one sign-in, and which ID to use.
@@ -69,17 +85,11 @@ public struct SignInIDs: Hashable, Sendable {
     logins: [(account: Account, clientID: LoginClientID)]
   ) {
     let effective = EffectiveConnectionSettings(saved: saved, builtIn: builtIn)
-    let logins = logins.filter { $0.account.provider == request.provider }
+    let providerLogins = logins.filter { $0.account.provider == request.provider }
+    let matchingLogins = providerLogins.map { (email: $0.account.email, clientID: $0.clientID) }
 
     func option(id: String, name: String?, isBuiltIn: Bool) -> SignInIDOption {
-      let users = logins.filter { $0.clientID.id == id }
-      return SignInIDOption(
-        id: id,
-        name: name,
-        isBuiltIn: isBuiltIn,
-        isRefused: users.contains { $0.clientID.isRefused },
-        usedBy: users.map(\.account.email)
-      )
+      SignInIDOption(id: id, name: name, isBuiltIn: isBuiltIn, matching: matchingLogins)
     }
 
     let listed: [SignInIDOption]
@@ -103,7 +113,7 @@ public struct SignInIDs: Hashable, Sendable {
 
     var stored: LoginClientID?
     if case .again(let account) = request {
-      stored = logins.first { $0.account.id == account.id }?.clientID
+      stored = providerLogins.first { $0.account.id == account.id }?.clientID
     }
     // A working ID that is not listed still beats having none, and the list may lack one that
     // could not be read.
