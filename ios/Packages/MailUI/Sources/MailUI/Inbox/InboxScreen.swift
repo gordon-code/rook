@@ -292,9 +292,6 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
           triggerSearch(query: trimmed)
         }
       }
-      .onChange(of: accounts) { _, _ in
-        refreshPushDeviceRegistration()
-      }
       .onChange(of: includeArchiveAndTrash) { _, _ in
         if isSearchActive {
           selectionStore.clear()
@@ -819,6 +816,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
       onError: { _ in },
       onChange: { updated in
         accounts = updated
+        refreshPushDeviceRegistration()
         let activeIDs = Set(updated.map(\.id))
         if let currentAccountId = selectedAccountId, !activeIDs.contains(currentAccountId) {
           selectedAccountId = nil
