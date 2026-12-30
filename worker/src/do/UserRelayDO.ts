@@ -17,6 +17,7 @@ import {
   type FailureReason,
   logCleanupFailure,
   logSetupFailure,
+  ProviderRequestError,
   type SetupStep,
 } from "../providers/failure";
 import {
@@ -55,6 +56,14 @@ import type {
 const DEBOUNCE_MS = 400;
 const RENEWAL_LEAD_SECONDS = 86_400; // 24 hours before expiry
 const RENEWAL_RETRY_BACKOFF_SECONDS = 900; // 15 minutes retry floor on failed/unconfigured renewal
+// When an account's watch is due for renewal: at the regular time or at a pending retry, whichever is
+// earlier. A retry set once the regular time had passed counts alone, or it would be due at once.
+const RENEWAL_DUE_SQL = `CASE
+  WHEN renewal_retry_after - ${String(RENEWAL_RETRY_BACKOFF_SECONDS)} >= watch_expires_at - ${String(RENEWAL_LEAD_SECONDS)}
+  THEN renewal_retry_after
+  ELSE MIN(COALESCE(renewal_retry_after, watch_expires_at), watch_expires_at - ${String(RENEWAL_LEAD_SECONDS)})
+END`;
+const REFRESH_RETRY_MS = 900_000; // 15 minutes until a failed webhook refresh runs again
 const UNINSTALL_GRACE_SECONDS = 14 * 86_400; // 14 days
 // Gap between a silent badge push and the push that clears its notification.
 const BARK_CLEAR_DELAY_MS = 5_000;
@@ -829,11 +838,13 @@ export class UserRelayDO extends DurableObject<Env> {
   private async discardGraphSubscription(
     accessToken: string,
     subscriptionId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await deleteGraphSubscription(this.env, accessToken, subscriptionId);
+      return true;
     } catch (err) {
       logCleanupFailure("graph", "subscription_delete", err);
+      return false;
     }
   }
 
@@ -952,10 +963,32 @@ export class UserRelayDO extends DurableObject<Env> {
         return { ok: false, status: 409, error: "provider_subject_already_enrolled" };
       }
 
-      // Re-enrollment cleanup of prior Graph subscription if any
-      if (existingById?.subscription_id) {
-        await this.discardGraphSubscription(accessToken, existingById.subscription_id);
-      }
+      // The old subscription stays until the new one is stored, so a failure in between keeps it.
+      let oldSubscriptionId = existingById?.subscription_id ?? null;
+      const createSubscription = async () => {
+        try {
+          return await createGraphSubscription(this.env, accessToken, nowSec);
+        } catch (err) {
+          if (
+            oldSubscriptionId === null ||
+            !(err instanceof ProviderRequestError) ||
+            err.reason !== "already_exists"
+          ) {
+            throw err;
+          }
+        }
+        // Microsoft can refuse a second subscription for a mailbox, so the old one has to go first.
+        this.markWatchEnded(input.accountId);
+        if (await this.discardGraphSubscription(accessToken, oldSubscriptionId)) {
+          oldSubscriptionId = null;
+          // The account stays active, so the renewal creates a subscription if this attempt fails.
+          this.sql.exec(
+            "UPDATE accounts SET subscription_id = NULL, lookup_key = '', client_state_hash = NULL WHERE account_id = ?",
+            input.accountId,
+          );
+        }
+        return createGraphSubscription(this.env, accessToken, nowSec);
+      };
 
       const encrypted = await encryptRefreshToken(
         this.env,
@@ -1002,10 +1035,12 @@ export class UserRelayDO extends DurableObject<Env> {
           unreadCount = unread;
         } else {
           const [sub, unread] = await allSettledOrThrow(
-            runStep("subscription", createGraphSubscription(this.env, accessToken, nowSec)),
+            runStep("subscription", createSubscription()),
             runStep("unread_count", fetchGraphUnreadCount(this.env, accessToken)),
             // Left alone, it would make Microsoft refuse the next attempt.
-            (created) => this.discardGraphSubscription(accessToken, created.subscriptionId),
+            async (created) => {
+              await this.discardGraphSubscription(accessToken, created.subscriptionId);
+            },
           );
           lookupKey = sub.subscriptionId;
           subscriptionId = sub.subscriptionId;
@@ -1014,6 +1049,19 @@ export class UserRelayDO extends DurableObject<Env> {
           unreadCount = unread;
         }
       } catch {
+        // The old watch may have ended, and is then due for renewal.
+        await this.rescheduleAlarm(nowSec * 1000);
+        if (existingById?.subscription_id && oldSubscriptionId === null) {
+          // Take the deleted subscription out of the webhook route too.
+          await this.syncRoutesToD1().catch((err: unknown) => {
+            logSecurityEvent({
+              event: "route_sync_failed",
+              outcome: "error",
+              deviceId,
+              reason: err instanceof Error ? err.message : "sync_error",
+            });
+          });
+        }
         // Already logged by runStep. The app hears about the watch before the unread count.
         const failure = failures.find((f) => f.step !== "unread_count") ?? failures[0];
         return { ok: false, status: 502, error: "provider_setup_failed", ...failure };
@@ -1049,6 +1097,8 @@ export class UserRelayDO extends DurableObject<Env> {
         return { ok: false, status: 401, error: "unknown_device" };
       }
 
+      // The update keeps debounce_due_at: a webhook that arrived after the unread count was read
+      // still needs its refresh.
       try {
         this.sql.exec(
           `INSERT INTO accounts (
@@ -1065,7 +1115,6 @@ export class UserRelayDO extends DurableObject<Env> {
             key_version = excluded.key_version,
             unread_count = excluded.unread_count,
             last_history_id = excluded.last_history_id,
-            debounce_due_at = NULL,
             watch_expires_at = excluded.watch_expires_at,
             renewal_retry_after = NULL,
             subscription_id = excluded.subscription_id,
@@ -1098,6 +1147,9 @@ export class UserRelayDO extends DurableObject<Env> {
         .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", input.accountId)
         .one();
       await this.upsertD1Route(savedRow);
+      if (oldSubscriptionId !== null) {
+        await this.discardGraphSubscription(accessToken, oldSubscriptionId);
+      }
 
       await this.pushBadgeIfNeeded({ reason: "force", nowSec });
       await this.rescheduleAlarm(nowSec * 1000);
@@ -1178,13 +1230,13 @@ export class UserRelayDO extends DurableObject<Env> {
         }
       }
 
+      // The history ID comes last: until the refresh is scheduled, a redelivery must count as new.
+      await this.scheduleWebhookDebounce(accountId, DEBOUNCE_MS, nowMs, deviceId);
       this.sql.exec(
         "UPDATE accounts SET last_history_id = ? WHERE account_id = ?",
         historyId,
         accountId,
       );
-
-      await this.scheduleWebhookDebounce(accountId, DEBOUNCE_MS, nowMs, deviceId);
     });
   }
 
@@ -2085,17 +2137,9 @@ export class UserRelayDO extends DurableObject<Env> {
     if (state.enc_bark_config !== null) {
       const renewalRow = this.sql
         .exec<{ min_exp: number | null }>(
-          `SELECT MIN(
-            CASE
-              WHEN renewal_retry_after IS NOT NULL AND renewal_retry_after > (watch_expires_at - ?)
-              THEN renewal_retry_after
-              ELSE (watch_expires_at - ?)
-            END
-          ) AS min_exp
+          `SELECT MIN(${RENEWAL_DUE_SQL}) AS min_exp
           FROM accounts
           WHERE status = 'active' AND watch_expires_at IS NOT NULL`,
-          RENEWAL_LEAD_SECONDS,
-          RENEWAL_LEAD_SECONDS,
         )
         .one();
       if (renewalRow.min_exp !== null) {
@@ -2125,9 +2169,7 @@ export class UserRelayDO extends DurableObject<Env> {
         `SELECT * FROM accounts
          WHERE status = 'active'
            AND watch_expires_at IS NOT NULL
-           AND watch_expires_at <= ?
-           AND (renewal_retry_after IS NULL OR renewal_retry_after <= ?)`,
-        nowSec + RENEWAL_LEAD_SECONDS,
+           AND ${RENEWAL_DUE_SQL} <= ?`,
         nowSec,
       )
       .toArray();
@@ -2137,15 +2179,14 @@ export class UserRelayDO extends DurableObject<Env> {
       try {
         await this.serializeAccountOp(acct.account_id, async () => {
           const freshAcct = this.sql
-            .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", acct.account_id)
+            .exec<AccountRow>(
+              `SELECT * FROM accounts
+               WHERE account_id = ? AND status = 'active' AND ${RENEWAL_DUE_SQL} <= ?`,
+              acct.account_id,
+              nowSec,
+            )
             .toArray()[0];
-          if (
-            !freshAcct ||
-            freshAcct.status !== "active" ||
-            freshAcct.watch_expires_at === null ||
-            freshAcct.watch_expires_at > nowSec + RENEWAL_LEAD_SECONDS ||
-            (freshAcct.renewal_retry_after !== null && freshAcct.renewal_retry_after > nowSec)
-          ) {
+          if (!freshAcct) {
             return;
           }
           const renewed = await this.renewAccountWatchInternal(freshAcct, nowSec);
@@ -2253,24 +2294,34 @@ export class UserRelayDO extends DurableObject<Env> {
         .toArray();
 
       for (const acct of debounced) {
-        this.sql.exec(
-          "UPDATE accounts SET debounce_due_at = NULL WHERE account_id = ?",
-          acct.account_id,
-        );
         try {
           await this.serializeAccountOp(acct.account_id, async () => {
             const freshAcct = this.sql
               .exec<AccountRow>("SELECT * FROM accounts WHERE account_id = ?", acct.account_id)
               .toArray()[0];
-            if (!freshAcct || freshAcct.status !== "active") {
-              return;
-            }
-            const fetched = await this.refreshUnreadCountInternal(freshAcct);
+            const fetched =
+              freshAcct?.status === "active"
+                ? await this.refreshUnreadCountInternal(freshAcct)
+                : null;
+            // A webhook that arrived meanwhile has set a new due time, which stays.
+            this.sql.exec(
+              "UPDATE accounts SET debounce_due_at = NULL WHERE account_id = ? AND debounce_due_at = ?",
+              acct.account_id,
+              acct.debounce_due_at,
+            );
             if (fetched !== null) {
               await this.recordUnreadAndPush(acct.account_id, fetched, "webhook");
             }
           });
         } catch (err) {
+          this.sql.exec(
+            `UPDATE accounts SET debounce_due_at = ?
+             WHERE account_id = ? AND status = 'active'
+               AND (debounce_due_at IS NULL OR debounce_due_at <= ?)`,
+            nowMs + REFRESH_RETRY_MS,
+            acct.account_id,
+            nowMs,
+          );
           logSecurityEvent({
             event: "webhook_refresh_failed",
             outcome: "error",
