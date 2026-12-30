@@ -405,46 +405,27 @@ final class AppRuntime: ObservableObject {
         try await relayClient.checkHealth(host: host)
       },
       onPrepareRelayChange: { newHost in
-        let previous = keychainStore.loadBarkCredentials()
-        let (_, purgedKey) = keychainStore.loadOrPurgeBarkCredentials(
+        let (_, purged) = keychainStore.loadOrPurgeBarkCredentials(
           forRelayHost: newHost,
           canPurge: true
         )
-        if let purgedKey {
-          await relayClient?.recordRetiredBarkKey(purgedKey, fromRelayHost: previous?.relayHost)
+        if let purged {
+          relayClient?.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
         }
       },
       onUnregisterOldRelay: {
-        guard let relayClient else { throw MailError.networkUnavailable }
-        let previous = keychainStore.loadBarkCredentials()
-        try await relayClient.unregisterDevice()
-        if let previous {
-          await relayClient.recordRetiredBarkKey(
-            previous.e2eeKey,
-            fromRelayHost: previous.relayHost
-          )
-        }
-        try keychainStore.deleteBarkCredentials()
-        var settings = AppSettings.load()
-        settings.pushBadgesEnabled = false
-        settings.pushNotice = nil
-        settings.save()
+        try await Self.removeDeviceAndCleanUp(
+          relayClient: relayClient,
+          keychainStore: keychainStore,
+          mapErrorsForRelaySwitch: true
+        ) { try await $0.unregisterDevice() }
       },
       onForgetOldRelayLocally: {
-        guard let relayClient else { throw MailError.networkUnavailable }
-        let previous = keychainStore.loadBarkCredentials()
-        try await relayClient.forgetDeviceLocally()
-        if let previous {
-          await relayClient.recordRetiredBarkKey(
-            previous.e2eeKey,
-            fromRelayHost: previous.relayHost
-          )
-        }
-        try keychainStore.deleteBarkCredentials()
-        var settings = AppSettings.load()
-        settings.pushBadgesEnabled = false
-        settings.pushNotice = nil
-        settings.save()
+        try await Self.removeDeviceAndCleanUp(
+          relayClient: relayClient,
+          keychainStore: keychainStore,
+          mapErrorsForRelaySwitch: true
+        ) { try await $0.forgetDeviceLocally() }
       }
     )
 
@@ -539,6 +520,9 @@ final class AppRuntime: ObservableObject {
           pkceAuthSession: pkceAuthSession,
           relayClient: relayClient
         )
+      },
+      isPushDeviceRegistered: {
+        relayClient?.isDeviceRegistered() ?? false
       },
       onSearchRemote: { query, includeArchiveAndTrash in
         let accounts = (try? await database.fetchAccounts()) ?? []
@@ -640,12 +624,12 @@ final class AppRuntime: ObservableObject {
             guard let enrolledHost = relayClient.enrolledRelayHost() else {
               throw RelayClientError.barkNotConfigured
             }
-            let (credentials, purgedKey) = keychainStore.loadOrPurgeBarkCredentials(
+            let (credentials, purged) = keychainStore.loadOrPurgeBarkCredentials(
               forRelayHost: enrolledHost,
               canPurge: true
             )
-            if let purgedKey {
-              await relayClient.recordRetiredBarkKey(purgedKey, fromRelayHost: nil)
+            if let purged {
+              relayClient.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
             }
             guard let credentials else {
               throw RelayClientError.barkNotConfigured
@@ -685,12 +669,12 @@ final class AppRuntime: ObservableObject {
           guard let enrolledHost = relayClient.enrolledRelayHost() else {
             throw RelayClientError.barkNotConfigured
           }
-          let (credentials, purgedKey) = keychainStore.loadOrPurgeBarkCredentials(
+          let (credentials, purged) = keychainStore.loadOrPurgeBarkCredentials(
             forRelayHost: enrolledHost,
             canPurge: true
           )
-          if let purgedKey {
-            await relayClient.recordRetiredBarkKey(purgedKey, fromRelayHost: nil)
+          if let purged {
+            relayClient.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
           }
           guard credentials != nil else {
             throw RelayClientError.barkNotConfigured
@@ -721,7 +705,7 @@ final class AppRuntime: ObservableObject {
             if previous.relayHost == relayHost {
               addressKey = previous.addressKey
             } else {
-              await relayClient.recordRetiredBarkKey(
+              relayClient.recordRetiredBarkKey(
                 previous.e2eeKey,
                 fromRelayHost: previous.relayHost
               )
@@ -734,7 +718,7 @@ final class AppRuntime: ObservableObject {
           } else {
             addressKey = try KeychainStore.generateBarkAddressKey()
           }
-          try await relayClient.verifyBarkKeyAllowed(e2eeKey, forRelayHost: relayHost)
+          try relayClient.verifyBarkKeyAllowed(e2eeKey, forRelayHost: relayHost)
           // Checked first, so a mistyped key never spends an enrollment.
           let credentials = BarkCredentials(
             addressKey: addressKey,
@@ -772,23 +756,44 @@ final class AppRuntime: ObservableObject {
         try await relayClient.sendTestBarkPush()
       },
       onUnregisterDevice: {
-        guard let relayClient else { throw MailError.networkUnavailable }
-        let previous = keychainStore.loadBarkCredentials()
-        try await relayClient.unregisterDevice()
-        if let previous {
-          await relayClient.recordRetiredBarkKey(
-            previous.e2eeKey,
-            fromRelayHost: previous.relayHost
-          )
-        }
-        try keychainStore.deleteBarkCredentials()
-        var settings = AppSettings.load()
-        settings.pushBadgesEnabled = false
-        // The owner removed the device on purpose, so there is nothing to explain.
-        settings.pushNotice = nil
-        settings.save()
+        try await Self.removeDeviceAndCleanUp(
+          relayClient: relayClient,
+          keychainStore: keychainStore,
+          mapErrorsForRelaySwitch: false
+        ) { try await $0.unregisterDevice() }
       }
     )
+  }
+
+  private static func removeDeviceAndCleanUp(
+    relayClient: RelayClient?,
+    keychainStore: KeychainStore,
+    mapErrorsForRelaySwitch: Bool,
+    remove: (RelayClient) async throws -> Void
+  ) async throws {
+    guard let relayClient else { throw MailError.networkUnavailable }
+    let previous = keychainStore.loadBarkCredentials()
+    do {
+      try await remove(relayClient)
+    } catch RelayClientError.flowInProgress where mapErrorsForRelaySwitch {
+      throw RelaySwitchError.flowInProgress
+    }
+    if let previous {
+      relayClient.recordRetiredBarkKey(
+        previous.e2eeKey,
+        fromRelayHost: previous.relayHost
+      )
+    }
+    do {
+      try keychainStore.deleteBarkCredentials()
+    } catch  where mapErrorsForRelaySwitch {
+      throw RelaySwitchError.localCleanupFailed(error.localizedDescription)
+    }
+    var settings = AppSettings.load()
+    settings.pushBadgesEnabled = false
+    // The owner removed or switched the device on purpose, so there is nothing to explain.
+    settings.pushNotice = nil
+    settings.save()
   }
 
   private nonisolated static func barkSnapshot(
@@ -798,22 +803,17 @@ final class AppRuntime: ObservableObject {
   ) -> BarkSettingsSnapshot {
     let enrolledHost = relayClient?.enrolledRelayHost()
     let saved = SavedConnectionSettings.load()
-    let effective = EffectiveConnectionSettings(saved: saved, builtIn: builtInSettings)
-    let activeHost = enrolledHost ?? effective.relayAddress?.host
-
-    // When not enrolled and saved settings could not be read, the effective host may only be a
-    // fallback to the built-in one; never purge Bark keys in that state.
-    let canPurge = enrolledHost != nil || !effective.hasUnreadableValues
-    let previous = keychainStore.loadBarkCredentials()
-    let (credentials, purgedKey) = keychainStore.loadOrPurgeBarkCredentials(
-      forRelayHost: activeHost,
-      canPurge: canPurge
+    let relayState = BarkSettingsSnapshot.resolveRelayState(
+      enrolledHost: enrolledHost,
+      saved: saved,
+      builtIn: builtInSettings
     )
-    if let purgedKey {
-      let oldHost = previous?.relayHost
-      Task {
-        await relayClient?.recordRetiredBarkKey(purgedKey, fromRelayHost: oldHost)
-      }
+    let (credentials, purged) = keychainStore.loadOrPurgeBarkCredentials(
+      forRelayHost: relayState.activeHost,
+      canPurge: relayState.canPurge
+    )
+    if let purged {
+      relayClient?.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
     }
 
     let address: URL? =
@@ -825,24 +825,14 @@ final class AppRuntime: ObservableObject {
         nil
       }
 
-    let hasRelayAddressMismatch: Bool =
-      if let enrolledHost,
-        !effective.hasUnreadableValues,
-        let effectiveHost = effective.relayAddress?.host
-      {
-        effectiveHost != enrolledHost
-      } else {
-        false
-      }
-
     return BarkSettingsSnapshot(
       isDeviceRegistered: enrolledHost != nil,
       hasSavedCredentials: credentials != nil,
       barkAddress: address,
       e2eeKey: credentials?.e2eeKey,
       notice: AppSettings.load().pushNotice,
-      relayHost: activeHost,
-      hasRelayAddressMismatch: hasRelayAddressMismatch
+      relayHost: relayState.activeHost,
+      hasRelayAddressMismatch: relayState.hasRelayAddressMismatch
     )
   }
 

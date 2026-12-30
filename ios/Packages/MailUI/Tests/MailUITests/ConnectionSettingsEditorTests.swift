@@ -661,5 +661,152 @@ final class ConnectionSettingsEditorTests: XCTestCase {
     XCTAssertTrue(healthCalled)
     XCTAssertEqual(editor.pendingRelaySwitch?.oldHost, "relay-old.rook.test")
     XCTAssertEqual(editor.pendingRelaySwitch?.newHost, "relay-new.rook.test")
+
+    // Cancelling the built-in reconnect disarms wantsReconnectToBuiltIn so a later ID save works.
+    editor.cancelRelaySwitch()
+    XCTAssertFalse(editor.isRelayChanging)
+    XCTAssertNil(editor.pendingRelaySwitch)
+    healthCalled = false
+    editor.newGoogleIDText = ownGoogle2
+    let savedAfterCancel = await editor.save(to: defaults, relayActions: actions)
+    XCTAssertTrue(savedAfterCancel)
+    XCTAssertFalse(healthCalled)
+    XCTAssertEqual(editor.enrolledRelayHost, "relay-old.rook.test")
+  }
+
+  func testRelaySwitchRetryAndErrorDistinctionAndMidSwitchResume() async throws {
+    let editor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtInWithRelay("relay-a.rook.test"),
+        saved: SavedConnectionSettings(),
+        hasAccounts: true,
+        logins: [],
+        enrolledRelayHost: "relay-a.rook.test"
+      )
+    )
+    editor.relayAddressText = "relay-b.rook.test"
+
+    // 1. flowInProgress and localCleanupFailed do NOT present "Could Not Reach Old Relay".
+    let flowActions = RelaySwitchActions(
+      onCheckHealth: { _ in },
+      onUnregisterOldRelay: { throw RelaySwitchError.flowInProgress }
+    )
+    let flowSaved = await editor.save(
+      to: defaults,
+      relayActions: flowActions,
+      confirmedRelaySwitch: true
+    )
+    XCTAssertFalse(flowSaved)
+    XCTAssertNil(editor.unreachableOldRelay)
+    XCTAssertTrue(editor.relayHealthError?.contains("Wait for the current relay setup") == true)
+
+    let cleanupActions = RelaySwitchActions(
+      onCheckHealth: { _ in },
+      onUnregisterOldRelay: { throw RelaySwitchError.localCleanupFailed("Keychain locked") }
+    )
+    let cleanupSaved = await editor.save(
+      to: defaults,
+      relayActions: cleanupActions,
+      confirmedRelaySwitch: true
+    )
+    XCTAssertFalse(cleanupSaved)
+    XCTAssertNil(editor.unreachableOldRelay)
+    XCTAssertEqual(editor.relayHealthError, "Keychain locked")
+
+    // 2. Failing onForgetOldRelayLocally preserves enrolledRelayHost and does not persist.
+    let failingForgetActions = RelaySwitchActions(
+      onCheckHealth: { _ in },
+      onUnregisterOldRelay: { throw URLError(.cannotConnectToHost) },
+      onForgetOldRelayLocally: { throw RelaySwitchError.localCleanupFailed("Cannot clear key") }
+    )
+    let firstTry = await editor.save(
+      to: defaults,
+      relayActions: failingForgetActions,
+      confirmedRelaySwitch: true
+    )
+    XCTAssertFalse(firstTry)
+    XCTAssertNotNil(editor.unreachableOldRelay)
+
+    let failedForget = await editor.forgetOldRelayLocallyAndSave(
+      to: defaults,
+      relayActions: failingForgetActions
+    )
+    XCTAssertFalse(failedForget)
+    XCTAssertEqual(editor.enrolledRelayHost, "relay-a.rook.test")
+    XCTAssertEqual(editor.relayHealthError, "Cannot clear key")
+    XCTAssertNil(SavedConnectionSettings.load(from: defaults).relayAddress)
+
+    // 3. "Try Again" succeeds once the old relay becomes reachable.
+    let retryActions = RelaySwitchActions(
+      onCheckHealth: { _ in },
+      onUnregisterOldRelay: {}
+    )
+    let retried = await editor.save(
+      to: defaults,
+      relayActions: retryActions,
+      confirmedRelaySwitch: true
+    )
+    XCTAssertTrue(retried)
+    XCTAssertNil(editor.enrolledRelayHost)
+    XCTAssertEqual(
+      SavedConnectionSettings.load(from: defaults).relayAddress?.host,
+      "relay-b.rook.test"
+    )
+
+    // 4. Mid-switch restart (app killed after unregister, before persist): re-opening unenrolled
+    //    on the old saved host lets the user save the new healthy host cleanly.
+    let resumedEditor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtInWithRelay("relay-a.rook.test"),
+        saved: SavedConnectionSettings(relayAddress: try RelayAddress("relay-a.rook.test")),
+        hasAccounts: true,
+        logins: [],
+        enrolledRelayHost: nil
+      )
+    )
+    resumedEditor.relayAddressText = "relay-b.rook.test"
+    let resumed = await resumedEditor.save(to: defaults, relayActions: retryActions)
+    XCTAssertTrue(resumed)
+    XCTAssertEqual(
+      SavedConnectionSettings.load(from: defaults).relayAddress?.host,
+      "relay-b.rook.test"
+    )
+  }
+
+  func testBarkRelayStateRespectsUnreadableSavedSettings() throws {
+    let builtIn = builtInWithRelay("relay-built-in.rook.test")
+    defaults.set(Data("not json".utf8), forKey: "com.rookmail.Rook.connectionSettings.v1")
+    let unreadableSaved = SavedConnectionSettings.load(from: defaults)
+    XCTAssertTrue(unreadableSaved.hasUnreadableValues)
+
+    // Unenrolled with unreadable saved settings: never purge Bark keys on fallback.
+    let unenrolled = BarkSettingsSnapshot.resolveRelayState(
+      enrolledHost: nil,
+      saved: unreadableSaved,
+      builtIn: builtIn
+    )
+    XCTAssertEqual(unenrolled.activeHost, "relay-built-in.rook.test")
+    XCTAssertFalse(unenrolled.canPurge)
+    XCTAssertFalse(unenrolled.hasRelayAddressMismatch)
+
+    // Enrolled with unreadable saved settings: suppress mismatch notice, keep enrolled host.
+    let enrolled = BarkSettingsSnapshot.resolveRelayState(
+      enrolledHost: "relay-old.rook.test",
+      saved: unreadableSaved,
+      builtIn: builtIn
+    )
+    XCTAssertEqual(enrolled.activeHost, "relay-old.rook.test")
+    XCTAssertTrue(enrolled.canPurge)
+    XCTAssertFalse(enrolled.hasRelayAddressMismatch)
+
+    // Enrolled with readable newer built-in address: show mismatch notice.
+    let readable = BarkSettingsSnapshot.resolveRelayState(
+      enrolledHost: "relay-old.rook.test",
+      saved: SavedConnectionSettings(),
+      builtIn: builtIn
+    )
+    XCTAssertEqual(readable.activeHost, "relay-old.rook.test")
+    XCTAssertTrue(readable.canPurge)
+    XCTAssertTrue(readable.hasRelayAddressMismatch)
   }
 }

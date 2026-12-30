@@ -51,6 +51,7 @@ public enum InboxFolder: String, CaseIterable, Identifiable, Sendable {
 public struct InboxActions: Sendable {
   public let signIn: SignInActions
   public let onReauthPushBadges: @Sendable (Account) async throws -> Void
+  public let isPushDeviceRegistered: @Sendable () -> Bool
   public let onSearchRemote:
     @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary]
   public let onSyncNow: @Sendable () async -> Void
@@ -61,6 +62,7 @@ public struct InboxActions: Sendable {
   public init(
     signIn: SignInActions,
     onReauthPushBadges: @escaping @Sendable (Account) async throws -> Void,
+    isPushDeviceRegistered: @escaping @Sendable () -> Bool = { true },
     onSearchRemote:
       @escaping @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary],
     onSyncNow: @escaping @Sendable () async -> Void,
@@ -72,6 +74,7 @@ public struct InboxActions: Sendable {
   ) {
     self.signIn = signIn
     self.onReauthPushBadges = onReauthPushBadges
+    self.isPushDeviceRegistered = isPushDeviceRegistered
     self.onSearchRemote = onSearchRemote
     self.onSyncNow = onSyncNow
     self.onRemoveAccount = onRemoveAccount
@@ -516,9 +519,10 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   @ViewBuilder
   private var reauthBanners: some View {
     let iosReauthAccounts = accounts.filter { $0.authState == .needsReauth }
-    let pushReauthAccounts = accounts.filter {
-      $0.authState == .active && $0.pushAuthState == .needsReauth
-    }
+    let pushReauthAccounts =
+      actions.isPushDeviceRegistered()
+      ? accounts.filter { $0.authState == .active && $0.pushAuthState == .needsReauth }
+      : []
 
     ForEach(iosReauthAccounts) { account in
       HStack(spacing: 8) {

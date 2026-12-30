@@ -1233,6 +1233,9 @@ final class RelayClientTests: XCTestCase {
       (200, #"{"status":"ok","api":"2"}"#),
       (200, #"{"status":"ok","api":0}"#),
       (200, #"{"status":"degraded","api":2}"#),
+      (301, ""),
+      (302, ""),
+      (307, ""),
       (404, #"{"error":"not_found"}"#),
       (500, #"{"status":"ok","api":2}"#),
       (200, "not-json"),
@@ -1290,15 +1293,15 @@ final class RelayClientTests: XCTestCase {
 
     // 2. Address changes to relay B -> Bark credentials for relay A are purged and retired.
     env.configuredRelay.withLock { $0 = try? RelayAddress(Self.relayB) }
-    let previous = keychainStore.loadBarkCredentials()
-    let (loaded, purgedKey) = keychainStore.loadOrPurgeBarkCredentials(
+    let (loaded, purged) = keychainStore.loadOrPurgeBarkCredentials(
       forRelayHost: Self.relayB,
       canPurge: true
     )
     XCTAssertNil(loaded)
-    XCTAssertEqual(purgedKey, oldE2EEKey)
-    if let purgedKey {
-      await env.client.recordRetiredBarkKey(purgedKey, fromRelayHost: previous?.relayHost)
+    XCTAssertEqual(purged?.e2eeKey, oldE2EEKey)
+    XCTAssertEqual(purged?.relayHost, Self.relayA)
+    if let purged {
+      env.client.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
     }
 
     // 3. Enroll on relay B.
@@ -1342,5 +1345,124 @@ final class RelayClientTests: XCTestCase {
     XCTAssertEqual(barkPut.host, Self.relayB)
     XCTAssertEqual(barkPut.route, "PUT /v1/devices/me/bark")
     XCTAssertEqual(barkPut.json["e2ee_key"] as? String, freshKey)
+  }
+
+  func testDeviceSignerRejectsInvalidEnrollmentAndClearsUnnormalizedHost() throws {
+    let keychain = InMemoryKeychainBacking()
+    let signer = DeviceSigner(
+      keyBacking: InMemoryDeviceKeyBacking(),
+      keychainBacking: keychain
+    )
+
+    XCTAssertThrowsError(
+      try signer.saveEnrollment(DeviceEnrollment(deviceId: "", relayHost: Self.relayA))
+    ) { error in
+      XCTAssertEqual(error as? DeviceSignerError, .invalidRelayHost)
+    }
+    XCTAssertThrowsError(
+      try signer.saveEnrollment(DeviceEnrollment(deviceId: "dev-1", relayHost: "not a host"))
+    ) { error in
+      XCTAssertEqual(error as? DeviceSignerError, .invalidRelayHost)
+    }
+
+    // Stored record with uppercase (unnormalized) relayHost is cleared as invalid.
+    let uppercaseJSON = Data(#"{"deviceId":"dev-1","relayHost":"RELAY-A.ROOK.TEST"}"#.utf8)
+    try keychain.write(
+      uppercaseJSON,
+      service: KeychainStore.defaultService,
+      account: "rook.device_id.v1",
+      accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+      synchronizable: false
+    )
+    XCTAssertNil(try signer.loadEnrollment())
+    XCTAssertNil(
+      try keychain.read(
+        service: KeychainStore.defaultService,
+        account: "rook.device_id.v1"
+      )
+    )
+  }
+
+  func testConcurrentEnsureDeviceRegisteredRejectsDifferentPinnedHost() async throws {
+    let env = try await makeEnvironment(deviceId: nil, configuredHost: Self.relayA)
+    let relayA = Self.relayA
+    let relayB = Self.relayB
+    let challengeEntered = expectation(description: "first registration entered challenge")
+    let allowChallenge = DispatchSemaphore(value: 0)
+    let challengeReply = Self.challengeReply
+
+    RelayMockURLProtocol.requestHandler = { request, body in
+      let host = request.url?.host ?? ""
+      let path = request.url?.path ?? ""
+      if path == "/v1/devices/challenge" {
+        challengeEntered.fulfill()
+        allowChallenge.wait()
+        let response = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 200,
+          httpVersion: nil,
+          headerFields: nil
+        )!
+        return (response, Data(challengeReply.utf8))
+      }
+      XCTAssertEqual(host, relayA)
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 201,
+        httpVersion: nil,
+        headerFields: nil
+      )!
+      return (response, Data(#"{"device_id":"dev-a"}"#.utf8))
+    }
+
+    let first = Task {
+      try await env.client.ensureDeviceRegistered(enrollSecret: "secret-a", pinnedHost: relayA)
+    }
+    await fulfillment(of: [challengeEntered], timeout: 5)
+
+    await assertThrows(.relayHostChanged) {
+      _ = try await env.client.ensureDeviceRegistered(enrollSecret: "secret-b", pinnedHost: relayB)
+    }
+
+    allowChallenge.signal()
+    let deviceId = try await first.value
+    XCTAssertEqual(deviceId, "dev-a")
+  }
+
+  func testUnregisterDeviceBlocksConcurrentFlowsWhileInFlight() async throws {
+    let env = try await makeEnvironment(deviceId: "dev-1", enrolledHost: Self.relayA)
+    let deleteEntered = expectation(description: "unregister DELETE entered")
+    let allowDelete = DispatchSemaphore(value: 0)
+
+    RelayMockURLProtocol.requestHandler = { request, _ in
+      if request.httpMethod == "DELETE", request.url?.path == "/v1/devices/me" {
+        deleteEntered.fulfill()
+        allowDelete.wait()
+      }
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: nil,
+        headerFields: nil
+      )!
+      return (response, Data(#"{"ok":true}"#.utf8))
+    }
+
+    let unregisterTask = Task {
+      try await env.client.unregisterDevice()
+    }
+    await fulfillment(of: [deleteEntered], timeout: 5)
+
+    let flowRunning = await env.client.hasActiveFlow
+    XCTAssertTrue(flowRunning)
+    await assertThrows(.flowInProgress) {
+      _ = try await env.client.withActiveFlow { host in host }
+    }
+
+    allowDelete.signal()
+    try await unregisterTask.value
+    let flowStillRunning = await env.client.hasActiveFlow
+    XCTAssertFalse(flowStillRunning)
+    XCTAssertNil(try env.signer.loadEnrollment())
   }
 }

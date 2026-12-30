@@ -6,6 +6,20 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// Derived relay state for Bark settings: active host, whether passive purging is safe, and
+/// whether an enrolled device is behind a newer effective relay address.
+public struct BarkRelayState: Sendable, Equatable {
+  public let activeHost: String?
+  public let canPurge: Bool
+  public let hasRelayAddressMismatch: Bool
+
+  public init(activeHost: String?, canPurge: Bool, hasRelayAddressMismatch: Bool) {
+    self.activeHost = activeHost
+    self.canPurge = canPurge
+    self.hasRelayAddressMismatch = hasRelayAddressMismatch
+  }
+}
+
 /// What Settings shows about Bark push.
 public struct BarkSettingsSnapshot: Sendable, Equatable {
   public let isDeviceRegistered: Bool
@@ -15,6 +29,32 @@ public struct BarkSettingsSnapshot: Sendable, Equatable {
   public let notice: PushNotice?
   public let relayHost: String?
   public let hasRelayAddressMismatch: Bool
+
+  public static func resolveRelayState(
+    enrolledHost: String?,
+    saved: SavedConnectionSettings,
+    builtIn: BuiltInConnectionSettings
+  ) -> BarkRelayState {
+    let effective = EffectiveConnectionSettings(saved: saved, builtIn: builtIn)
+    let activeHost = enrolledHost ?? effective.relayAddress?.host
+    // When not enrolled and saved settings could not be read, the effective host may only be a
+    // fallback to the built-in one; never purge Bark keys in that state.
+    let canPurge = enrolledHost != nil || !effective.hasUnreadableValues
+    let hasRelayAddressMismatch: Bool =
+      if let enrolledHost,
+        !effective.hasUnreadableValues,
+        let effectiveHost = effective.relayAddress?.host
+      {
+        effectiveHost != enrolledHost
+      } else {
+        false
+      }
+    return BarkRelayState(
+      activeHost: activeHost,
+      canPurge: canPurge,
+      hasRelayAddressMismatch: hasRelayAddressMismatch
+    )
+  }
 
   public init(
     isDeviceRegistered: Bool,

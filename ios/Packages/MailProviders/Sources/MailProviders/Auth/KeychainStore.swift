@@ -597,12 +597,12 @@ public final class KeychainStore: Sendable {
 
   /// Returns saved Bark credentials only when they carry a valid relay host matching `expectedHost`.
   /// When saved credentials have no host or belong to a different host and `canPurge` is `true`,
-  /// deletes them from the Keychain and returns the purged `e2eeKey` so callers can refuse to reuse
-  /// it on another relay. Never deletes on a Keychain read error (e.g. while locked).
+  /// deletes them from the Keychain and returns the purged record so callers can refuse to reuse
+  /// its `e2eeKey` on another relay. Never deletes on a Keychain read error (e.g. while locked).
   public func loadOrPurgeBarkCredentials(
     forRelayHost expectedHost: String?,
     canPurge: Bool = true
-  ) -> (credentials: BarkCredentials?, purgedE2EEKey: String?) {
+  ) -> (credentials: BarkCredentials?, purged: BarkCredentials?) {
     let data: Data?
     do {
       data = try backing.read(service: service, account: Self.barkCredentialsAccount)
@@ -630,7 +630,7 @@ public final class KeychainStore: Sendable {
 
     if canPurge {
       try? deleteBarkCredentials()
-      return (nil, decoded.e2eeKey)
+      return (nil, decoded)
     }
     return (nil, nil)
   }

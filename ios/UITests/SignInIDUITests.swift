@@ -247,15 +247,16 @@ final class SignInIDUITests: XCTestCase {
       gmailLogin: "ended",
       gmailPush: "ended",
       isGmailSilent: true,
+      enrolledRelay: "relay-a.rook.test",
       signIns: "signedIn,failed"
     )
     app.buttons["Re-auth"].tap()
     let alert = app.alerts["Sign-In Incomplete"]
-    XCTAssertTrue(alert.waitForExistence(timeout: 5))
+    XCTAssertTrue(alert.waitForExistence(timeout: limit))
     XCTAssertFalse(alert.buttons["Use Another ID"].exists)
     expectAlert("Sign-In Incomplete", "HTTP 500")
     XCTAssertFalse(app.buttons["Re-auth"].exists)
-    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: limit))
   }
 
   func testACancelledPushSignInIsNotReported() {
@@ -263,18 +264,32 @@ final class SignInIDUITests: XCTestCase {
       googleIDs: "home,work",
       gmailLogin: "ended",
       gmailPush: "ended",
+      enrolledRelay: "relay-a.rook.test",
       signIns: "signedIn,cancelled"
     )
     app.buttons["Re-auth"].tap()
-    XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: 5))
-    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: limit))
+    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: limit))
     // Enabled again once the whole sign-in is over, so a message would be on screen by then.
     let isOver = expectation(
       for: NSPredicate(format: "isEnabled == true"),
       evaluatedWith: app.buttons["Re-authorize"]
     )
-    wait(for: [isOver], timeout: 5)
+    wait(for: [isOver], timeout: limit)
     XCTAssertFalse(app.alerts.firstMatch.waitForExistence(timeout: 1))
+  }
+
+  func testMailReauthSkipsPushWhenDeviceIsNotEnrolled() {
+    launch(
+      googleIDs: "home,work",
+      gmailLogin: "ended",
+      gmailPush: "ended",
+      signIns: "signedIn"
+    )
+    app.buttons["Re-auth"].tap()
+    XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: limit))
+    XCTAssertFalse(app.alerts["Sign-In Incomplete"].exists)
+    XCTAssertFalse(app.buttons["Re-authorize"].exists)
   }
 
   func testALoginWithoutAnIDAsksWhichOneToUse() {

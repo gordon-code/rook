@@ -41,6 +41,21 @@ public struct ConnectionSettingsSnapshot: Equatable, Sendable {
   }
 }
 
+/// Distinguishes non-network failures during relay switching from an unreachable old relay.
+public enum RelaySwitchError: Error, LocalizedError, Equatable, Sendable {
+  case flowInProgress
+  case localCleanupFailed(String)
+
+  public var errorDescription: String? {
+    switch self {
+    case .flowInProgress:
+      return "Wait for the current relay setup to finish before changing the relay address."
+    case .localCleanupFailed(let message):
+      return message
+    }
+  }
+}
+
 /// Relay-switching callbacks injected from the app layer.
 public struct RelaySwitchActions: Sendable {
   public let isFlowRunning: @Sendable () async -> Bool
@@ -352,11 +367,20 @@ final class ConnectionSettingsEditor {
     relayHealthError = nil
   }
 
+  private static let flowInProgressMessage =
+    "Wait for the current relay setup to finish before changing the relay address."
+
   func requestReconnectToBuiltInRelay() {
     guard hasBuiltInRelayUpdate else { return }
     relayAddressText = ""
     relayHealthError = nil
     wantsReconnectToBuiltIn = true
+  }
+
+  func cancelRelaySwitch() {
+    pendingRelaySwitch = nil
+    unreachableOldRelay = nil
+    wantsReconnectToBuiltIn = false
   }
 
   /// Saves synchronously when the relay address is not changing. Kept for tests that only edit IDs.
@@ -402,8 +426,7 @@ final class ConnectionSettingsEditor {
     }
 
     if await relayActions.isFlowRunning() {
-      relayHealthError =
-        "Wait for the current relay setup to finish before changing the relay address."
+      relayHealthError = Self.flowInProgressMessage
       return false
     }
 
@@ -429,8 +452,7 @@ final class ConnectionSettingsEditor {
       pendingRelaySwitch = nil
 
       if await relayActions.isFlowRunning() {
-        relayHealthError =
-          "Wait for the current relay setup to finish before changing the relay address."
+        relayHealthError = Self.flowInProgressMessage
         return false
       }
 
@@ -438,6 +460,12 @@ final class ConnectionSettingsEditor {
       defer { isCheckingRelay = false }
       do {
         try await relayActions.onUnregisterOldRelay()
+      } catch RelaySwitchError.flowInProgress {
+        relayHealthError = Self.flowInProgressMessage
+        return false
+      } catch RelaySwitchError.localCleanupFailed(let message) {
+        relayHealthError = message
+        return false
       } catch {
         unreachableOldRelay = UnreachableOldRelayPrompt(
           oldHost: enrolledHost,
@@ -478,8 +506,7 @@ final class ConnectionSettingsEditor {
     guard let prepared = prepareIDSave(confirmedMicrosoftRemoval: true) else { return false }
 
     if await relayActions.isFlowRunning() {
-      relayHealthError =
-        "Wait for the current relay setup to finish before changing the relay address."
+      relayHealthError = Self.flowInProgressMessage
       unreachableOldRelay = nil
       return false
     }
@@ -747,7 +774,7 @@ public struct ConnectionSettingsView: View {
         }
       }
       Button("Cancel", role: .cancel) {
-        editor.pendingRelaySwitch = nil
+        editor.cancelRelaySwitch()
       }
     } message: { confirmation in
       Text(confirmation.message)
@@ -779,7 +806,7 @@ public struct ConnectionSettingsView: View {
         }
       }
       Button("Cancel", role: .cancel) {
-        editor.unreachableOldRelay = nil
+        editor.cancelRelaySwitch()
       }
     } message: { prompt in
       Text(prompt.message)
@@ -911,22 +938,39 @@ public struct ConnectionSettingsView: View {
             .foregroundStyle(.secondary)
           Text(verbatim: enrolledHost)
             .font(.footnote.monospaced())
-            .accessibilityIdentifier("relay-enrolled-host")
+            .fixedSize(horizontal: false, vertical: true)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("relay-enrolled-host")
       }
 
       if let builtInRelay = editor.builtIn.relayAddress {
-        VStack(alignment: .leading, spacing: 2) {
-          HStack(spacing: 6) {
-            Text(verbatim: builtInRelay.host)
-              .font(.footnote.monospaced())
-            Text("Built in")
-              .font(.caption2.weight(.medium))
-              .padding(.horizontal, 6)
-              .padding(.vertical, 2)
-              .background(.secondary.opacity(0.15), in: Capsule())
+        Group {
+          if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+              Text(verbatim: builtInRelay.host)
+                .font(.footnote.monospaced())
+                .fixedSize(horizontal: false, vertical: true)
+              Text("Built in")
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.secondary.opacity(0.15), in: Capsule())
+            }
+          } else {
+            HStack(spacing: 6) {
+              Text(verbatim: builtInRelay.host)
+                .font(.footnote.monospaced())
+                .fixedSize(horizontal: false, vertical: true)
+              Text("Built in")
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.secondary.opacity(0.15), in: Capsule())
+            }
           }
         }
+        .accessibilityElement(children: .combine)
         .accessibilityIdentifier("relay-built-in-row")
       }
 

@@ -223,7 +223,8 @@ final class AuthTests: XCTestCase {
     )
     let legacyResult = store.loadOrPurgeBarkCredentials(forRelayHost: testRelayHost, canPurge: true)
     XCTAssertNil(legacyResult.credentials)
-    XCTAssertEqual(legacyResult.purgedE2EEKey, key)
+    XCTAssertEqual(legacyResult.purged?.e2eeKey, key)
+    XCTAssertNil(legacyResult.purged?.relayHost)
     XCTAssertNil(store.loadBarkCredentials())
 
     // 2. Saved for relay A: matches relay A, does NOT purge when canPurge = false (unreadable settings).
@@ -231,14 +232,14 @@ final class AuthTests: XCTestCase {
     try store.saveBarkCredentials(credsA)
     let matchA = store.loadOrPurgeBarkCredentials(forRelayHost: "relay-a.rook.test", canPurge: true)
     XCTAssertEqual(matchA.credentials, credsA)
-    XCTAssertNil(matchA.purgedE2EEKey)
+    XCTAssertNil(matchA.purged)
 
     let unreadableResult = store.loadOrPurgeBarkCredentials(
       forRelayHost: "relay-b.rook.test",
       canPurge: false
     )
     XCTAssertNil(unreadableResult.credentials)
-    XCTAssertNil(unreadableResult.purgedE2EEKey)
+    XCTAssertNil(unreadableResult.purged)
     XCTAssertEqual(store.loadBarkCredentials(), credsA, "Must not delete when canPurge is false")
 
     // 3. Locked Keychain never deletes Bark credentials.
@@ -248,17 +249,18 @@ final class AuthTests: XCTestCase {
       canPurge: true
     )
     XCTAssertNil(lockedResult.credentials)
-    XCTAssertNil(lockedResult.purgedE2EEKey)
+    XCTAssertNil(lockedResult.purged)
     backing.setLocked(false)
     XCTAssertEqual(store.loadBarkCredentials(), credsA, "Locked read error must not delete")
 
-    // 4. Mismatched relay with canPurge = true deletes credentials and returns purged key.
+    // 4. Mismatched relay with canPurge = true deletes credentials and returns purged record.
     let mismatchResult = store.loadOrPurgeBarkCredentials(
       forRelayHost: "relay-b.rook.test",
       canPurge: true
     )
     XCTAssertNil(mismatchResult.credentials)
-    XCTAssertEqual(mismatchResult.purgedE2EEKey, key)
+    XCTAssertEqual(mismatchResult.purged?.e2eeKey, key)
+    XCTAssertEqual(mismatchResult.purged?.relayHost, "relay-a.rook.test")
     XCTAssertNil(store.loadBarkCredentials())
   }
 
