@@ -51,6 +51,7 @@ public enum InboxFolder: String, CaseIterable, Identifiable, Sendable {
 public struct InboxActions: Sendable {
   public let signIn: SignInActions
   public let onReauthPushBadges: @Sendable (Account) async throws -> Void
+  public let isPushDeviceRegistered: @Sendable () -> Bool
   public let onSearchRemote:
     @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary]
   public let onSyncNow: @Sendable () async -> Void
@@ -61,6 +62,7 @@ public struct InboxActions: Sendable {
   public init(
     signIn: SignInActions,
     onReauthPushBadges: @escaping @Sendable (Account) async throws -> Void,
+    isPushDeviceRegistered: @escaping @Sendable () -> Bool = { true },
     onSearchRemote:
       @escaping @Sendable (_ query: String, _ includeArchiveAndTrash: Bool) async -> [ThreadSummary],
     onSyncNow: @escaping @Sendable () async -> Void,
@@ -72,6 +74,7 @@ public struct InboxActions: Sendable {
   ) {
     self.signIn = signIn
     self.onReauthPushBadges = onReauthPushBadges
+    self.isPushDeviceRegistered = isPushDeviceRegistered
     self.onSearchRemote = onSearchRemote
     self.onSyncNow = onSyncNow
     self.onRemoveAccount = onRemoveAccount
@@ -126,6 +129,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   @State private var accountsObservation: AnyDatabaseCancellable?
   @State private var threadsObservation: AnyDatabaseCancellable?
   @State private var draftsObservation: AnyDatabaseCancellable?
+  @State private var isPushDeviceRegistered = false
 
   public init(
     database: MailDatabase,
@@ -308,16 +312,26 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         isPresented: $showSettingsSheet,
         onDismiss: {
           appSettings = AppSettings.load()
+          refreshPushDeviceRegistration()
         }
       ) {
         settingsSheet {
           showSettingsSheet = false
           appSettings = AppSettings.load()
+          refreshPushDeviceRegistration()
         }
       }
-      .sheet(isPresented: $showSignInIDsSheet) {
+      .sheet(
+        isPresented: $showSignInIDsSheet,
+        onDismiss: {
+          refreshPushDeviceRegistration()
+        }
+      ) {
         NavigationStack {
-          ConnectionSettingsView(onLoadSnapshot: actions.signIn.onLoadConnectionSettings) {
+          ConnectionSettingsView(
+            onLoadSnapshot: actions.signIn.onLoadConnectionSettings,
+            relayActions: actions.signIn.relaySwitch
+          ) {
             showSignInIDsSheet = false
           }
         }
@@ -510,12 +524,20 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
     signInFlow.isRunning || isPushReauthInFlight
   }
 
+  private func refreshPushDeviceRegistration() {
+    let hasPushReauthCandidate = accounts.contains {
+      $0.authState == .active && $0.pushAuthState == .needsReauth
+    }
+    isPushDeviceRegistered = hasPushReauthCandidate && actions.isPushDeviceRegistered()
+  }
+
   @ViewBuilder
   private var reauthBanners: some View {
     let iosReauthAccounts = accounts.filter { $0.authState == .needsReauth }
-    let pushReauthAccounts = accounts.filter {
-      $0.authState == .active && $0.pushAuthState == .needsReauth
-    }
+    let pushReauthAccounts =
+      isPushDeviceRegistered
+      ? accounts.filter { $0.authState == .active && $0.pushAuthState == .needsReauth }
+      : []
 
     ForEach(iosReauthAccounts) { account in
       HStack(spacing: 8) {
@@ -794,6 +816,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
       onError: { _ in },
       onChange: { updated in
         accounts = updated
+        refreshPushDeviceRegistration()
         let activeIDs = Set(updated.map(\.id))
         if let currentAccountId = selectedAccountId, !activeIDs.contains(currentAccountId) {
           selectedAccountId = nil

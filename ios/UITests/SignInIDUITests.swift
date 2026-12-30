@@ -26,6 +26,10 @@ final class SignInIDUITests: XCTestCase {
     gmailPush: String? = nil,
     isGmailSilent: Bool = false,
     isKeychainLocked: Bool = false,
+    relayHost: String? = nil,
+    enrolledRelay: String? = nil,
+    healthyRelays: String? = nil,
+    oldRelayUnreachable: Bool = false,
     signIns: String = ""
   ) {
     app.launchArguments = ["-UITesting", "-UITestSignIns", signIns]
@@ -34,6 +38,18 @@ final class SignInIDUITests: XCTestCase {
     }
     if isGmailSilent {
       app.launchArguments += ["-UITestGmail", "silent"]
+    }
+    if let relayHost {
+      app.launchArguments += ["-UITestRelayHost", relayHost]
+    }
+    if let enrolledRelay {
+      app.launchArguments += ["-UITestEnrolledRelay", enrolledRelay]
+    }
+    if let healthyRelays {
+      app.launchArguments += ["-UITestHealthyRelays", healthyRelays]
+    }
+    if oldRelayUnreachable {
+      app.launchArguments += ["-UITestOldRelayUnreachable"]
     }
     if let gmailPush {
       app.launchArguments += ["-UITestGmailPush", gmailPush]
@@ -231,15 +247,16 @@ final class SignInIDUITests: XCTestCase {
       gmailLogin: "ended",
       gmailPush: "ended",
       isGmailSilent: true,
+      enrolledRelay: "relay-a.rook.test",
       signIns: "signedIn,failed"
     )
     app.buttons["Re-auth"].tap()
     let alert = app.alerts["Sign-In Incomplete"]
-    XCTAssertTrue(alert.waitForExistence(timeout: 5))
+    XCTAssertTrue(alert.waitForExistence(timeout: limit))
     XCTAssertFalse(alert.buttons["Use Another ID"].exists)
     expectAlert("Sign-In Incomplete", "HTTP 500")
     XCTAssertFalse(app.buttons["Re-auth"].exists)
-    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: limit))
   }
 
   func testACancelledPushSignInIsNotReported() {
@@ -247,18 +264,32 @@ final class SignInIDUITests: XCTestCase {
       googleIDs: "home,work",
       gmailLogin: "ended",
       gmailPush: "ended",
+      enrolledRelay: "relay-a.rook.test",
       signIns: "signedIn,cancelled"
     )
     app.buttons["Re-auth"].tap()
-    XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: 5))
-    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: limit))
+    XCTAssertTrue(app.buttons["Re-authorize"].waitForExistence(timeout: limit))
     // Enabled again once the whole sign-in is over, so a message would be on screen by then.
     let isOver = expectation(
       for: NSPredicate(format: "isEnabled == true"),
       evaluatedWith: app.buttons["Re-authorize"]
     )
-    wait(for: [isOver], timeout: 5)
+    wait(for: [isOver], timeout: limit)
     XCTAssertFalse(app.alerts.firstMatch.waitForExistence(timeout: 1))
+  }
+
+  func testMailReauthSkipsPushWhenDeviceIsNotEnrolled() {
+    launch(
+      googleIDs: "home,work",
+      gmailLogin: "ended",
+      gmailPush: "ended",
+      signIns: "signedIn"
+    )
+    app.buttons["Re-auth"].tap()
+    XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: limit))
+    XCTAssertFalse(app.alerts["Sign-In Incomplete"].waitForExistence(timeout: 2))
+    XCTAssertFalse(app.buttons["Re-authorize"].exists)
   }
 
   func testALoginWithoutAnIDAsksWhichOneToUse() {
@@ -497,5 +528,92 @@ final class SignInIDUITests: XCTestCase {
     XCTAssertFalse(app.buttons["sign-in-ids-save-button"].isEnabled)
     let homeID = ["123456", "uitest.apps.googleusercontent.com"].joined(separator: "-")
     XCTAssertFalse(app.buttons["remove-google-id-\(homeID)"].exists)
+  }
+
+  // MARK: - Relay Address
+
+  private func scrollToElement(_ element: XCUIElement, maxSwipes: Int = 6) {
+    for _ in 0..<maxSwipes where !element.exists || !element.isHittable {
+      app.swipeUp()
+    }
+  }
+
+  func testRelayAddressRefusesBadAndUnreachableHostThenSavesHealthyHost() {
+    launch(
+      relayHost: "relay-a.rook.test",
+      healthyRelays: "relay-b.rook.test"
+    )
+    openSettings()
+    app.buttons["settings-sign-in-ids-link"].tap()
+    XCTAssertTrue(app.navigationBars["Sign-In IDs"].waitForExistence(timeout: limit))
+
+    let relayField = app.textFields["relay-address-input-field"]
+    scrollToElement(relayField)
+    XCTAssertTrue(relayField.waitForExistence(timeout: limit))
+
+    // Format refusal disables Save and shows error.
+    relayField.tap()
+    relayField.typeText("http://relay-b.rook.test")
+    let errorLabel = app.staticTexts["relay-address-error"]
+    XCTAssertTrue(errorLabel.waitForExistence(timeout: limit))
+    XCTAssertFalse(app.buttons["sign-in-ids-save-button"].isEnabled)
+
+    // Unreachable host fails /health check with "No Rook relay answered at this address."
+    clearAndType("down.rook.test", into: relayField)
+    let saveButton = app.buttons["sign-in-ids-save-button"]
+    XCTAssertTrue(saveButton.isEnabled)
+    saveButton.tap()
+
+    let healthError = app.staticTexts["relay-address-error"]
+    XCTAssertTrue(healthError.waitForExistence(timeout: limit))
+    XCTAssertTrue(healthError.label.contains("No Rook relay answered at this address."))
+
+    // Healthy host passes /health check and saves.
+    clearAndType("relay-b.rook.test", into: relayField)
+    saveButton.tap()
+    XCTAssertTrue(app.buttons["settings-sign-in-ids-link"].waitForExistence(timeout: limit))
+  }
+
+  func testBuiltInRelayChangeWhileEnrolledShowsReconnectNoticeAndHandlesUnreachableOldRelay() {
+    launch(
+      relayHost: "relay-new.rook.test",
+      enrolledRelay: "relay-old.rook.test",
+      healthyRelays: "relay-new.rook.test",
+      oldRelayUnreachable: true
+    )
+    openSettings()
+
+    let notice = app.staticTexts["settings-relay-changed-notice"]
+    scrollToElement(notice)
+    XCTAssertTrue(notice.waitForExistence(timeout: limit))
+    XCTAssertTrue(notice.label.contains("Relay address changed. Reconnect to use the new relay."))
+
+    // Scroll back up to Sign-In IDs and switch to the new built-in relay.
+    let signInIDsLink = app.buttons["settings-sign-in-ids-link"]
+    for _ in 0..<6 where !signInIDsLink.isHittable {
+      app.swipeDown()
+    }
+    signInIDsLink.tap()
+    XCTAssertTrue(app.navigationBars["Sign-In IDs"].waitForExistence(timeout: limit))
+
+    let switchButton = app.buttons["relay-switch-to-built-in-button"]
+    scrollToElement(switchButton)
+    XCTAssertTrue(switchButton.waitForExistence(timeout: limit))
+    switchButton.tap()
+
+    expectAlert(
+      "Change relay address?",
+      "Push notifications will stop and must be set up again",
+      tap: "Change Relay"
+    )
+    expectAlert(
+      "Could Not Reach Old Relay",
+      "30 more days",
+      tap: "Remove from This iPhone Only"
+    )
+
+    // Back in Settings: no longer enrolled, notice is gone.
+    XCTAssertTrue(app.buttons["settings-sign-in-ids-link"].waitForExistence(timeout: limit))
+    XCTAssertFalse(app.staticTexts["settings-relay-changed-notice"].exists)
   }
 }

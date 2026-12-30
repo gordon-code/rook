@@ -5,6 +5,7 @@
   import MailCore
   import MailProviders
   import MailStore
+  import MailSync
   import Security
 
   public final class UITestKeychainBacking: KeychainBacking, @unchecked Sendable {
@@ -97,11 +98,15 @@
     private static let savedMicrosoftID = "b2c3d4e5-0000-4000-8000-00000000bcde"
 
     /// `-UITestGoogleIDs home,work` builds in those IDs; `-UITestMicrosoftID built-in` builds in a
-    /// Microsoft ID. Without either, the app uses what its own `Info.plist` holds.
+    /// Microsoft ID; `-UITestRelayHost <host>` builds in a relay host. Without any of them, the
+    /// app uses what its own `Info.plist` holds.
     public static var builtInSettings: BuiltInConnectionSettings? {
       let googleNames = argument("-UITestGoogleIDs")
       let microsoftFlag = argument("-UITestMicrosoftID")
-      guard isActive, googleNames != nil || microsoftFlag == "built-in" else { return nil }
+      let relayHost = argument("-UITestRelayHost")
+      guard isActive, googleNames != nil || microsoftFlag == "built-in" || relayHost != nil else {
+        return nil
+      }
       var info: [String: Any] = [:]
       if let googleNames {
         let list = googleNames.split(separator: ",").map { "\($0)=\(googleID(String($0)))" }
@@ -109,6 +114,9 @@
       }
       if microsoftFlag == "built-in" {
         info["MICROSOFT_IOS_CLIENT_ID"] = builtInMicrosoftID
+      }
+      if let relayHost {
+        info["WORKER_HOST"] = relayHost
       }
       return BuiltInConnectionSettings(infoDictionary: info)
     }
@@ -120,6 +128,8 @@
 
     /// Holds the logins. `-UITestKeychain locked` makes them unreadable once the samples are stored.
     public static let keychainBacking = UITestKeychainBacking()
+    /// Holds the device enrollment for UI tests.
+    public static let deviceKeychainBacking = UITestKeychainBacking()
 
     /// `-UITestGmailPush ended` makes the sample Gmail account ask for a new push sign-in as well.
     private static var gmailPushState: PushAuthState {
@@ -230,6 +240,22 @@
       // Not through `tokenManager`, which would report the account as signed in.
       try keychainStore.saveTokenBundle(gmailBundle, provider: .gmail)
       try await tokenManager.storeTokens(graphBundle, for: graphAccount)
+      if let enrolledHost = argument("-UITestEnrolledRelay") {
+        let signer = DeviceSigner(
+          keyBacking: InMemoryDeviceKeyBacking(),
+          keychainBacking: deviceKeychainBacking
+        )
+        try signer.saveEnrollment(
+          DeviceEnrollment(deviceId: "uitest-device-1", relayHost: enrolledHost)
+        )
+        try keychainStore.saveBarkCredentials(
+          BarkCredentials(
+            addressKey: try KeychainStore.generateBarkAddressKey(),
+            e2eeKey: try KeychainStore.generateBarkE2EEKey(),
+            relayHost: enrolledHost
+          )
+        )
+      }
       if argument("-UITestKeychain") == "locked" {
         keychainBacking.lockReads()
       }
@@ -661,6 +687,23 @@
     ) -> (Int, Any) {
       let host = url.host?.lowercased() ?? ""
 
+      if path == "/health" {
+        let healthy = Set(
+          (UITestHarness.argument("-UITestHealthyRelays") ?? "")
+            .split(separator: ",")
+            .map { String($0).lowercased() }
+        )
+        if healthy.contains(host) {
+          return (200, ["status": "ok", "api": 2])
+        }
+        return (404, ["error": "not_found"])
+      }
+      if method == "DELETE", path == "/v1/devices/me" {
+        if ProcessInfo.processInfo.arguments.contains("-UITestOldRelayUnreachable") {
+          return (503, ["error": "service_unavailable"])
+        }
+        return (200, ["ok": true])
+      }
       if host == "oauth2.googleapis.com" {
         lock.lock()
         defer { lock.unlock() }

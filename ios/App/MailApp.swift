@@ -29,8 +29,8 @@ final class AppRuntime: ObservableObject {
   private(set) var outboxProcessor: OutboxProcessor?
   private(set) var syncEngine: SyncEngine?
   private(set) var relayClient: RelayClient?
-  private var relayBaseURL: URL?
-  /// Only for signing in. Each login refreshes with the ID stored in it.
+  /// Only for signing in and as the built-in relay fallback. Each login refreshes with the ID
+  /// stored in it, and each enrollment uses the relay host stored with its device ID.
   private let builtInSettings: BuiltInConnectionSettings
 
   @Published private(set) var isProtectedDataReady = false
@@ -185,7 +185,6 @@ final class AppRuntime: ObservableObject {
     let clientConfig = OAuthClientConfiguration(
       googleWorkerClientID: oauthConfig?.googleWorkerClientID ?? "",
       microsoftWorkerClientID: oauthConfig?.microsoftWorkerClientID ?? "",
-      workerHost: oauthConfig?.workerHost ?? "dev-relay.example.com",
       oauthCallbackScheme: oauthConfig?.oauthCallbackScheme ?? OAuthConfig.oauthCallbackScheme
     )
 
@@ -246,15 +245,24 @@ final class AppRuntime: ObservableObject {
         isUITesting
         ? DeviceSigner(
           keyBacking: InMemoryDeviceKeyBacking(),
-          keychainBacking: UITestKeychainBacking()
+          keychainBacking: UITestHarness.deviceKeychainBacking
         )
         : DeviceSigner()
     #else
       let deviceSigner = DeviceSigner()
     #endif
-    let relayURL = oauthConfig?.workerBaseURL ?? URL(string: "https://dev-relay.example.com")!
+    let builtIn = self.builtInSettings
     let relayClient = RelayClient(
-      baseURL: relayURL,
+      relayAddressProvider: {
+        let saved = SavedConnectionSettings.load()
+        guard saved.relayAddress != nil || !saved.hasUnreadableValues else {
+          return nil
+        }
+        return EffectiveConnectionSettings(
+          saved: saved,
+          builtIn: builtIn
+        ).relayAddress
+      },
       deviceSigner: deviceSigner,
       database: database,
       urlSession: session
@@ -268,7 +276,6 @@ final class AppRuntime: ObservableObject {
     self.outboxProcessor = outboxProcessor
     self.syncEngine = syncEngine
     self.relayClient = relayClient
-    self.relayBaseURL = relayURL
   }
 
   private func makeDatabaseAccess() -> BackgroundDatabaseAccess {
@@ -391,6 +398,39 @@ final class AppRuntime: ObservableObject {
     let outboxProcessor = self.outboxProcessor
     let syncEngine = self.syncEngine
     let relayClient = self.relayClient
+    let keychainStore = self.keychainStore
+
+    let relaySwitch = RelaySwitchActions(
+      isFlowRunning: {
+        await relayClient?.hasActiveFlow ?? false
+      },
+      onCheckHealth: { host in
+        guard let relayClient else { throw RelayClientError.relayUnreachable }
+        try await relayClient.checkHealth(host: host)
+      },
+      onPrepareRelayChange: { newHost in
+        _ = Self.loadBarkCredentials(
+          forRelayHost: newHost,
+          canPurge: true,
+          keychainStore: keychainStore,
+          relayClient: relayClient
+        )
+      },
+      onUnregisterOldRelay: {
+        try await Self.removeDeviceAndCleanUp(
+          relayClient: relayClient,
+          keychainStore: keychainStore,
+          mapErrorsForRelaySwitch: true
+        ) { try await $0.unregisterDevice() }
+      },
+      onForgetOldRelayLocally: {
+        try await Self.removeDeviceAndCleanUp(
+          relayClient: relayClient,
+          keychainStore: keychainStore,
+          mapErrorsForRelaySwitch: true
+        ) { try await $0.forgetDeviceLocally() }
+      }
+    )
 
     return SignInActions(
       onLoadIDs: { request in
@@ -444,9 +484,12 @@ final class AppRuntime: ObservableObject {
           builtIn: builtInSettings,
           saved: SavedConnectionSettings.load(),
           hasAccounts: !accounts.isEmpty,
-          logins: logins
+          logins: logins,
+          enrolledRelayHost: relayClient?.enrolledRelayHost(),
+          isRelayFlowRunning: await relayClient?.hasActiveFlow ?? false
         )
-      }
+      },
+      relaySwitch: relaySwitch
     )
   }
 
@@ -480,6 +523,9 @@ final class AppRuntime: ObservableObject {
           pkceAuthSession: pkceAuthSession,
           relayClient: relayClient
         )
+      },
+      isPushDeviceRegistered: {
+        relayClient?.isDeviceRegistered() ?? false
       },
       onSearchRemote: { query, includeArchiveAndTrash in
         let accounts = (try? await database.fetchAccounts()) ?? []
@@ -552,12 +598,12 @@ final class AppRuntime: ObservableObject {
     let relayClient = self.relayClient
     let bodyDiskStore = self.bodyDiskStore
     let keychainStore = self.keychainStore
-    let relayBaseURL = self.relayBaseURL
+    let builtInSettings = self.builtInSettings
     let loadBarkSnapshot: @Sendable () -> BarkSettingsSnapshot = {
       Self.barkSnapshot(
         relayClient: relayClient,
         keychainStore: keychainStore,
-        relayBaseURL: relayBaseURL
+        builtInSettings: builtInSettings
       )
     }
 
@@ -578,13 +624,23 @@ final class AppRuntime: ObservableObject {
         guard let pkceAuthSession, let relayClient else { return }
         let toggle = PushBadgeToggle(
           sendBarkConfig: {
-            guard let credentials = keychainStore.loadBarkCredentials() else {
+            guard let enrolledHost = relayClient.enrolledRelayHost() else {
+              throw RelayClientError.barkNotConfigured
+            }
+            let credentials = Self.loadBarkCredentials(
+              forRelayHost: enrolledHost,
+              canPurge: true,
+              keychainStore: keychainStore,
+              relayClient: relayClient
+            )
+            guard let credentials else {
               throw RelayClientError.barkNotConfigured
             }
             try await relayClient.saveBarkConfig(
               addressKey: credentials.addressKey,
               e2eeKey: credentials.e2eeKey,
-              deliveryMode: AppSettings.load().barkDeliveryMode
+              deliveryMode: AppSettings.load().barkDeliveryMode,
+              expectedRelayHost: enrolledHost
             )
             var settings = AppSettings.load()
             settings.pushNotice = nil
@@ -612,7 +668,16 @@ final class AppRuntime: ObservableObject {
 
         if enable {
           // Checked before any permission prompt or OAuth sheet appears.
-          guard keychainStore.loadBarkCredentials() != nil, relayClient.isDeviceRegistered() else {
+          guard let enrolledHost = relayClient.enrolledRelayHost() else {
+            throw RelayClientError.barkNotConfigured
+          }
+          let credentials = Self.loadBarkCredentials(
+            forRelayHost: enrolledHost,
+            canPurge: true,
+            keychainStore: keychainStore,
+            relayClient: relayClient
+          )
+          guard credentials != nil else {
             throw RelayClientError.barkNotConfigured
           }
           _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.badge])
@@ -634,67 +699,156 @@ final class AppRuntime: ObservableObject {
       },
       onSaveBarkPush: { enrollSecret, e2eeKey, deliveryMode in
         guard let relayClient else { throw MailError.networkUnavailable }
-        let addressKey: String
-        if let saved = keychainStore.loadBarkCredentials() {
-          addressKey = saved.addressKey
-        } else {
-          addressKey = try KeychainStore.generateBarkAddressKey()
-        }
-        // Checked first, so a mistyped key never spends an enrollment.
-        let credentials = BarkCredentials(addressKey: addressKey, e2eeKey: e2eeKey)
-        try KeychainStore.validateBarkCredentials(credentials)
-        try await relayClient.ensureDeviceRegistered(enrollSecret: enrollSecret)
-        if !AppSettings.load().pushBadgesEnabled {
-          // Accounts left over from an incomplete switch-off would start pushing again.
-          for account in try await database.fetchAccounts()
-          where account.pushAuthState != .disabled {
-            try await relayClient.disablePushBadges(accountId: account.id)
+        try await relayClient.withActiveFlow { relayHost in
+          let previous = keychainStore.loadBarkCredentials()
+          let addressKey: String
+          if let previous {
+            if previous.relayHost == relayHost {
+              addressKey = previous.addressKey
+            } else {
+              relayClient.recordRetiredBarkKey(
+                previous.e2eeKey,
+                fromRelayHost: previous.relayHost
+              )
+              try? keychainStore.deleteBarkCredentials()
+              if e2eeKey == previous.e2eeKey {
+                throw RelayClientError.barkKeyBelongsToOtherRelay
+              }
+              addressKey = try KeychainStore.generateBarkAddressKey()
+            }
+          } else {
+            addressKey = try KeychainStore.generateBarkAddressKey()
           }
+          try relayClient.verifyBarkKeyAllowed(e2eeKey, forRelayHost: relayHost)
+          // Checked first, so a mistyped key never spends an enrollment.
+          let credentials = BarkCredentials(
+            addressKey: addressKey,
+            e2eeKey: e2eeKey,
+            relayHost: relayHost
+          )
+          try KeychainStore.validateBarkCredentials(credentials)
+          try await relayClient.ensureDeviceRegistered(
+            enrollSecret: enrollSecret,
+            pinnedHost: relayHost
+          )
+          if !AppSettings.load().pushBadgesEnabled {
+            // Accounts left over from an incomplete switch-off would start pushing again.
+            for account in try await database.fetchAccounts()
+            where account.pushAuthState != .disabled {
+              try await relayClient.disablePushBadges(accountId: account.id)
+            }
+          }
+          try await relayClient.saveBarkConfig(
+            addressKey: credentials.addressKey,
+            e2eeKey: credentials.e2eeKey,
+            deliveryMode: deliveryMode,
+            expectedRelayHost: relayHost
+          )
+          // Stored only once the relay has them, so what counts as saved matches the relay.
+          try keychainStore.saveBarkCredentials(credentials)
+          var settings = AppSettings.load()
+          settings.barkDeliveryMode = deliveryMode
+          settings.pushNotice = nil
+          settings.save()
         }
-        try await relayClient.saveBarkConfig(
-          addressKey: credentials.addressKey,
-          e2eeKey: credentials.e2eeKey,
-          deliveryMode: deliveryMode
-        )
-        // Stored only once the relay has them, so what counts as saved matches the relay.
-        try keychainStore.saveBarkCredentials(credentials)
-        var settings = AppSettings.load()
-        settings.barkDeliveryMode = deliveryMode
-        settings.pushNotice = nil
-        settings.save()
       },
       onSendTestBarkPush: {
         guard let relayClient else { throw MailError.networkUnavailable }
         try await relayClient.sendTestBarkPush()
       },
       onUnregisterDevice: {
-        guard let relayClient else { throw MailError.networkUnavailable }
-        try await relayClient.unregisterDevice()
-        try keychainStore.deleteBarkCredentials()
-        var settings = AppSettings.load()
-        settings.pushBadgesEnabled = false
-        // The owner removed the device on purpose, so there is nothing to explain.
-        settings.pushNotice = nil
-        settings.save()
+        try await Self.removeDeviceAndCleanUp(
+          relayClient: relayClient,
+          keychainStore: keychainStore,
+          mapErrorsForRelaySwitch: false
+        ) { try await $0.unregisterDevice() }
       }
     )
+  }
+
+  private static func removeDeviceAndCleanUp(
+    relayClient: RelayClient?,
+    keychainStore: KeychainStore,
+    mapErrorsForRelaySwitch: Bool,
+    remove: (RelayClient) async throws -> Void
+  ) async throws {
+    guard let relayClient else { throw MailError.networkUnavailable }
+    let previous = keychainStore.loadBarkCredentials()
+    do {
+      try await remove(relayClient)
+    } catch RelayClientError.flowInProgress where mapErrorsForRelaySwitch {
+      throw RelaySwitchError.flowInProgress
+    }
+    if let previous {
+      relayClient.recordRetiredBarkKey(
+        previous.e2eeKey,
+        fromRelayHost: previous.relayHost
+      )
+    }
+    do {
+      try keychainStore.deleteBarkCredentials()
+    } catch  where mapErrorsForRelaySwitch {
+      throw RelaySwitchError.localCleanupFailed(error.localizedDescription)
+    }
+    var settings = AppSettings.load()
+    settings.pushBadgesEnabled = false
+    // The owner removed or switched the device on purpose, so there is nothing to explain.
+    settings.pushNotice = nil
+    settings.save()
+  }
+
+  private nonisolated static func loadBarkCredentials(
+    forRelayHost host: String?,
+    canPurge: Bool,
+    keychainStore: KeychainStore,
+    relayClient: RelayClient?
+  ) -> BarkCredentials? {
+    let (credentials, purged) = keychainStore.loadOrPurgeBarkCredentials(
+      forRelayHost: host,
+      canPurge: canPurge
+    )
+    if let purged {
+      relayClient?.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
+    }
+    return credentials
   }
 
   private nonisolated static func barkSnapshot(
     relayClient: RelayClient?,
     keychainStore: KeychainStore,
-    relayBaseURL: URL?
+    builtInSettings: BuiltInConnectionSettings
   ) -> BarkSettingsSnapshot {
-    let credentials = keychainStore.loadBarkCredentials()
-    let address = credentials.flatMap { saved in
-      relayBaseURL?.appendingPathComponent("bark").appendingPathComponent(saved.addressKey)
-    }
+    let enrolledHost = relayClient?.enrolledRelayHost()
+    let saved = SavedConnectionSettings.load()
+    let relayState = BarkSettingsSnapshot.resolveRelayState(
+      enrolledHost: enrolledHost,
+      saved: saved,
+      builtIn: builtInSettings
+    )
+    let credentials = loadBarkCredentials(
+      forRelayHost: relayState.activeHost,
+      canPurge: relayState.canPurge,
+      keychainStore: keychainStore,
+      relayClient: relayClient
+    )
+
+    let address: URL? =
+      if let enrolledHost, let credentials {
+        URL(string: "https://\(enrolledHost)")?
+          .appendingPathComponent("bark")
+          .appendingPathComponent(credentials.addressKey)
+      } else {
+        nil
+      }
+
     return BarkSettingsSnapshot(
-      isDeviceRegistered: relayClient?.isDeviceRegistered() ?? false,
+      isDeviceRegistered: enrolledHost != nil,
       hasSavedCredentials: credentials != nil,
       barkAddress: address,
       e2eeKey: credentials?.e2eeKey,
-      notice: AppSettings.load().pushNotice
+      notice: AppSettings.load().pushNotice,
+      relayHost: relayState.activeHost,
+      hasRelayAddressMismatch: relayState.hasRelayAddressMismatch
     )
   }
 
@@ -782,18 +936,22 @@ final class AppRuntime: ObservableObject {
     await outboxProcessor?.resumeAfterReauth(accountId: account.id)
 
     var pushError: (any Error)?
-    if account.pushAuthState == .needsReauth, let relayClient {
+    if account.pushAuthState == .needsReauth, let relayClient, relayClient.isDeviceRegistered() {
       do {
-        let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
-          provider: account.provider,
-          loginHint: account.email
-        )
-        try await relayClient.enablePushBadges(
-          account: account,
-          metadataAuthCode: handoff.authCode,
-          codeVerifier: handoff.codeVerifier,
-          redirectURI: handoff.redirectURI
-        )
+        try await relayClient.withActiveFlow { relayHost in
+          let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
+            provider: account.provider,
+            loginHint: account.email,
+            relayHost: relayHost
+          )
+          try await relayClient.enablePushBadges(
+            account: account,
+            metadataAuthCode: handoff.authCode,
+            codeVerifier: handoff.codeVerifier,
+            redirectURI: handoff.redirectURI,
+            expectedRelayHost: relayHost
+          )
+        }
       } catch MailError.cancelled {
         // Push is optional, so there is nothing to report.
       } catch {
@@ -812,19 +970,23 @@ final class AppRuntime: ObservableObject {
     relayClient: RelayClient?
   ) async throws {
     guard let pkceAuthSession, let relayClient else { return }
-    _ = try await relayClient.ensureDeviceRegistered()
-    // The relay refuses a mailbox it still holds under a deleted account.
-    await relayClient.removeUnknownAccounts()
-    let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
-      provider: account.provider,
-      loginHint: account.email
-    )
-    try await relayClient.enablePushBadges(
-      account: account,
-      metadataAuthCode: handoff.authCode,
-      codeVerifier: handoff.codeVerifier,
-      redirectURI: handoff.redirectURI
-    )
+    try await relayClient.withActiveFlow { relayHost in
+      _ = try await relayClient.ensureDeviceRegistered(pinnedHost: relayHost)
+      // The relay refuses a mailbox it still holds under a deleted account.
+      await relayClient.removeUnknownAccounts()
+      let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
+        provider: account.provider,
+        loginHint: account.email,
+        relayHost: relayHost
+      )
+      try await relayClient.enablePushBadges(
+        account: account,
+        metadataAuthCode: handoff.authCode,
+        codeVerifier: handoff.codeVerifier,
+        redirectURI: handoff.redirectURI,
+        expectedRelayHost: relayHost
+      )
+    }
   }
 
   private static func performRemoveAccount(

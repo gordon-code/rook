@@ -77,7 +77,6 @@ targets:
         MICROSOFT_IOS_CLIENT_ID: "$(MICROSOFT_IOS_CLIENT_ID)"
         MICROSOFT_WORKER_CLIENT_ID: "$(MICROSOFT_WORKER_CLIENT_ID)"
         WORKER_HOST: "$(WORKER_HOST)"
-        WORKER_BASE_URL: "https://$(WORKER_HOST)"
         CFBundleURLTypes:
           - CFBundleURLName: com.rookmail.Rook.oauthCallback
             CFBundleURLSchemes:

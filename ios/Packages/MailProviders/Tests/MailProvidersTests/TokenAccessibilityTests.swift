@@ -133,7 +133,8 @@ final class TokenAccessibilityTests: XCTestCase {
     try store.saveBarkCredentials(
       BarkCredentials(
         addressKey: try KeychainStore.generateBarkAddressKey(),
-        e2eeKey: try KeychainStore.generateBarkE2EEKey()
+        e2eeKey: try KeychainStore.generateBarkE2EEKey(),
+        relayHost: "relay-a.rook.test"
       )
     )
     try backing.write(

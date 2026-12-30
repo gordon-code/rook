@@ -8,6 +8,8 @@ public struct SignInActions: Sendable {
   public let onSignIn: @Sendable (SignInRequest, _ clientID: String) async throws -> (any Error)?
   /// Loads the current built-in and saved settings plus account login IDs for the Sign-in IDs screen.
   public let onLoadConnectionSettings: @Sendable () async throws -> ConnectionSettingsSnapshot
+  /// Relay health-check and switching callbacks for the Push Relay section.
+  public let relaySwitch: RelaySwitchActions
 
   public init(
     onLoadIDs: @escaping @Sendable (SignInRequest) async throws -> SignInIDs,
@@ -20,11 +22,13 @@ public struct SignInActions: Sendable {
         hasAccounts: false,
         logins: []
       )
-    }
+    },
+    relaySwitch: RelaySwitchActions = .noop
   ) {
     self.onLoadIDs = onLoadIDs
     self.onSignIn = onSignIn
     self.onLoadConnectionSettings = onLoadConnectionSettings
+    self.relaySwitch = relaySwitch
   }
 }
 
