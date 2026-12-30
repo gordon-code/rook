@@ -37,6 +37,8 @@ jobs:
           echo "$dir" >> "$GITHUB_PATH"
       - name: Check config placeholders and file names
         run: ./scripts/check-placeholders.sh
+      - name: Test placeholder checks
+        run: ./scripts/check-placeholders.test.sh
       - name: Check web views keep a non-persistent data store
         run: ./scripts/check-webkit-store.sh
       - name: Check every shipped package has its licence text

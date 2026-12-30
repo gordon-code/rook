@@ -62,8 +62,6 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
-	<key>WORKER_BASE_URL</key>
-	<string>https://$(WORKER_HOST)</string>
 	<key>WORKER_HOST</key>
 	<string>$(WORKER_HOST)</string>
 </dict>

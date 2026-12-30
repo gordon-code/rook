@@ -18,6 +18,11 @@ public enum RelayClientError: Error, Sendable, Equatable {
   case rateLimited
   case pushKeyRejected
   case barkConfigRejected
+  case relayNotConfigured
+  case relayUnreachable
+  case flowInProgress
+  case barkKeyBelongsToOtherRelay
+  case relayHostChanged
 }
 
 extension RelayClientError: LocalizedError {
@@ -53,8 +58,23 @@ extension RelayClientError: LocalizedError {
       "Apple rejected the relay's push key. Update the key by following the setup guide."
     case .barkConfigRejected:
       "The relay rejected the Bark settings. Check the encryption key, tap Save Bark Settings, then try again."
+    case .relayNotConfigured:
+      "No relay address is set. Enter your relay address in Settings."
+    case .relayUnreachable:
+      "No Rook relay answered at this address."
+    case .flowInProgress:
+      "Wait for the current relay setup to finish before changing the relay address."
+    case .barkKeyBelongsToOtherRelay:
+      "This encryption key belonged to another relay. Tap Generate to create a new key."
+    case .relayHostChanged:
+      "The relay address changed during setup. Try again."
     }
   }
+}
+
+private struct HealthResponse: Decodable {
+  let status: String
+  let api: Int
 }
 
 private struct ChallengeResponse: Decodable {
@@ -126,7 +146,7 @@ private struct EnablePushBadgesResponse: Decodable {
 }
 
 public actor RelayClient {
-  private let baseURL: URL
+  private let relayAddressProvider: @Sendable () -> RelayAddress?
   private let deviceSigner: DeviceSigner
   private let database: MailDatabase
   private let urlSession: URLSession
@@ -135,9 +155,13 @@ public actor RelayClient {
   private let logger = MailLogger(category: "RelayClient")
 
   private var inFlightRegistration: Task<String, Error>?
+  private var activeFlowCount = 0
+  /// Maps SHA-256 hex digest of a retired Bark `e2eeKey` to the relay host it belonged to (or `""`
+  /// when its old record had no host). Prevents a stale key from ever being sent to another relay.
+  private var retiredBarkKeyDigests: [String: String] = [:]
 
   public init(
-    baseURL: URL,
+    relayAddressProvider: @escaping @Sendable () -> RelayAddress?,
     deviceSigner: DeviceSigner,
     database: MailDatabase,
     urlSession: URLSession = URLSession(
@@ -153,7 +177,7 @@ public actor RelayClient {
       settings.save()
     }
   ) {
-    self.baseURL = baseURL
+    self.relayAddressProvider = relayAddressProvider
     self.deviceSigner = deviceSigner
     self.database = database
     self.urlSession = urlSession
@@ -161,17 +185,113 @@ public actor RelayClient {
     self.onDeviceRemoved = onDeviceRemoved
   }
 
-  // MARK: - Device Registration (Enrollment Secret + P-256 Proof of Possession)
+  // MARK: - Relay Host & Flow Coordination
+
+  public var hasActiveFlow: Bool {
+    activeFlowCount > 0
+  }
+
+  /// The relay host saved with the current enrollment, or `nil` when not enrolled.
+  public nonisolated func enrolledRelayHost() -> String? {
+    (try? deviceSigner.loadEnrollment())?.relayHost
+  }
+
+  /// While enrolled, the enrollment's host is the only source; otherwise uses the effective setting.
+  public nonisolated func activeRelayHost() -> String? {
+    enrolledRelayHost() ?? relayAddressProvider()?.host
+  }
 
   public nonisolated func isDeviceRegistered() -> Bool {
-    (try? deviceSigner.loadDeviceId()).map { !$0.isEmpty } ?? false
+    enrolledRelayHost() != nil
   }
+
+  /// Records that `e2eeKey` belonged to `relayHost` (or an unknown earlier relay when `nil`), so
+  /// any subsequent attempt to send it to a different relay is refused.
+  public func recordRetiredBarkKey(_ e2eeKey: String, fromRelayHost relayHost: String?) {
+    guard !e2eeKey.isEmpty else { return }
+    let digest = Data(e2eeKey.utf8).sha256Hex()
+    retiredBarkKeyDigests[digest] = relayHost ?? ""
+  }
+
+  /// Throws `barkKeyBelongsToOtherRelay` if `e2eeKey` was previously purged from another relay.
+  public func verifyBarkKeyAllowed(_ e2eeKey: String, forRelayHost targetHost: String) throws {
+    let digest = Data(e2eeKey.utf8).sha256Hex()
+    if let oldHost = retiredBarkKeyDigests[digest], oldHost != targetHost {
+      throw RelayClientError.barkKeyBelongsToOtherRelay
+    }
+  }
+
+  /// Pins the relay host once at the start of a multi-step flow (enrollment, Bark save, or push
+  /// sign-in) and marks a flow active so the relay address cannot be changed until it finishes.
+  public func withActiveFlow<T: Sendable>(
+    _ operation: @Sendable (_ relayHost: String) async throws -> T
+  ) async throws -> T {
+    let host = try resolveHostForFlowStart()
+    activeFlowCount += 1
+    defer { activeFlowCount -= 1 }
+    return try await operation(host)
+  }
+
+  /// Checks `GET /health` on `host`, requiring HTTP 200 with `status == "ok"` and a numeric `api`.
+  public func checkHealth(host: String) async throws {
+    let validHost: RelayAddress
+    do {
+      validHost = try RelayAddress(host)
+    } catch {
+      throw RelayClientError.relayUnreachable
+    }
+    let request: URLRequest
+    do {
+      request = try makeRequest("GET", "health", host: validHost.host)
+    } catch {
+      throw RelayClientError.relayUnreachable
+    }
+    let data: Data
+    let http: HTTPURLResponse
+    do {
+      (data, http) = try await send(request)
+    } catch {
+      throw RelayClientError.relayUnreachable
+    }
+    guard http.statusCode == 200,
+      let decoded = try? JSONDecoder().decode(HealthResponse.self, from: data),
+      decoded.status == "ok",
+      decoded.api >= 1
+    else {
+      throw RelayClientError.relayUnreachable
+    }
+  }
+
+  private func resolveHostForFlowStart() throws -> String {
+    if let enrolled = try deviceSigner.loadEnrollment() {
+      return enrolled.relayHost
+    }
+    if let configured = relayAddressProvider() {
+      return configured.host
+    }
+    throw RelayClientError.relayNotConfigured
+  }
+
+  private func requireEnrolledEnrollment() throws -> DeviceEnrollment {
+    guard let enrollment = try deviceSigner.loadEnrollment() else {
+      throw DeviceSignerError.deviceNotRegistered
+    }
+    return enrollment
+  }
+
+  // MARK: - Device Registration (Enrollment Secret + P-256 Proof of Possession)
 
   /// Returns the saved device ID, or enrolls with `enrollSecret`. The secret is never stored.
   @discardableResult
-  public func ensureDeviceRegistered(enrollSecret: String? = nil) async throws -> String {
-    if let existing = try deviceSigner.loadDeviceId(), !existing.isEmpty {
-      return existing
+  public func ensureDeviceRegistered(
+    enrollSecret: String? = nil,
+    pinnedHost: String? = nil
+  ) async throws -> String {
+    if let existing = try deviceSigner.loadEnrollment() {
+      if let pinnedHost, existing.relayHost != pinnedHost {
+        throw RelayClientError.relayHostChanged
+      }
+      return existing.deviceId
     }
     if let inFlight = inFlightRegistration {
       return try await inFlight.value
@@ -183,31 +303,51 @@ public actor RelayClient {
       throw RelayClientError.enrollmentSecretRequired
     }
 
+    let host: String
+    if let pinnedHost {
+      host = try RelayAddress(pinnedHost).host
+    } else if let configured = relayAddressProvider() {
+      host = configured.host
+    } else {
+      throw RelayClientError.relayNotConfigured
+    }
+
+    activeFlowCount += 1
     let task = Task<String, Error> { [self] in
-      try await self.performDeviceRegistration(enrollSecret: secret)
+      try await self.performDeviceRegistration(enrollSecret: secret, host: host)
     }
     inFlightRegistration = task
-    defer { inFlightRegistration = nil }
+    defer {
+      inFlightRegistration = nil
+      activeFlowCount -= 1
+    }
     return try await task.value
   }
 
-  private func performDeviceRegistration(enrollSecret: String) async throws -> String {
+  private func performDeviceRegistration(enrollSecret: String, host: String) async throws -> String
+  {
     do {
       return try await attemptDeviceRegistration(
         enrollSecret: enrollSecret,
-        forceRotateKey: false
+        forceRotateKey: false,
+        host: host
       )
     } catch RelayClientError.registrationConflict {
       // The relay already has this key: enroll once more with a fresh one.
-      return try await attemptDeviceRegistration(enrollSecret: enrollSecret, forceRotateKey: true)
+      return try await attemptDeviceRegistration(
+        enrollSecret: enrollSecret,
+        forceRotateKey: true,
+        host: host
+      )
     }
   }
 
   private func attemptDeviceRegistration(
     enrollSecret: String,
-    forceRotateKey: Bool
+    forceRotateKey: Bool,
+    host: String
   ) async throws -> String {
-    let challengeReq = makeRequest("GET", "v1/devices/challenge")
+    let challengeReq = try makeRequest("GET", "v1/devices/challenge", host: host)
     let (challengeData, challengeHTTP) = try await send(challengeReq)
     guard challengeHTTP.statusCode == 200 else {
       throw Self.enrollmentError(status: challengeHTTP.statusCode, data: challengeData)
@@ -220,7 +360,7 @@ public actor RelayClient {
       forceRotateKey: forceRotateKey
     )
 
-    var registerReq = makeRequest("POST", "v1/devices/register")
+    var registerReq = try makeRequest("POST", "v1/devices/register", host: host)
     registerReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
     registerReq.httpBody = try JSONEncoder().encode(
       RegisterDeviceRequest(
@@ -240,7 +380,7 @@ public actor RelayClient {
     }
 
     let decoded = try JSONDecoder().decode(RegisterDeviceResponse.self, from: registerData)
-    try deviceSigner.saveDeviceId(decoded.deviceId)
+    try deviceSigner.saveEnrollment(DeviceEnrollment(deviceId: decoded.deviceId, relayHost: host))
     return decoded.deviceId
   }
 
@@ -256,7 +396,11 @@ public actor RelayClient {
 
   // MARK: - Requests
 
-  private func makeRequest(_ method: String, _ path: String) -> URLRequest {
+  private func makeRequest(_ method: String, _ path: String, host: String) throws -> URLRequest {
+    let validHost = try RelayAddress(host)
+    guard let baseURL = URL(string: "https://\(validHost.host)") else {
+      throw RelayClientError.invalidResponse
+    }
     var request = URLRequest(url: baseURL.appendingPathComponent(path))
     request.httpMethod = method
     return request
@@ -273,10 +417,16 @@ public actor RelayClient {
   /// Every signed request goes through here, so a removed device is cleaned up by whichever
   /// request learns of it first.
   private func sendSigned(
-    _ request: URLRequest,
+    _ method: String,
+    _ path: String,
+    expectedHost: String? = nil,
     body: Data = Data()
   ) async throws -> (Data, HTTPURLResponse) {
-    var request = request
+    let enrollment = try requireEnrolledEnrollment()
+    if let expectedHost, enrollment.relayHost != expectedHost {
+      throw RelayClientError.relayHostChanged
+    }
+    var request = try makeRequest(method, path, host: enrollment.relayHost)
     if !body.isEmpty {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     }
@@ -296,7 +446,9 @@ public actor RelayClient {
   private func forgetRemovedDevice(signedAs deviceId: String?) async {
     // A late reply for an earlier identity must not wipe the current one. No suspension point
     // separates this check from the wipe, so concurrent replies clean up only once.
-    guard let current = try? deviceSigner.loadDeviceId(), current == deviceId else { return }
+    guard let current = try? deviceSigner.loadEnrollment()?.deviceId, current == deviceId else {
+      return
+    }
     do {
       try deviceSigner.clearSavedDeviceIdentity()
     } catch {
@@ -321,12 +473,23 @@ public actor RelayClient {
   public func saveBarkConfig(
     addressKey: String,
     e2eeKey: String,
-    deliveryMode: BarkDeliveryMode
+    deliveryMode: BarkDeliveryMode,
+    expectedRelayHost: String? = nil
   ) async throws {
+    let enrollment = try requireEnrolledEnrollment()
+    if let expectedRelayHost, enrollment.relayHost != expectedRelayHost {
+      throw RelayClientError.relayHostChanged
+    }
+    try verifyBarkKeyAllowed(e2eeKey, forRelayHost: enrollment.relayHost)
     let body = try JSONEncoder().encode(
       BarkConfigRequest(addressKey: addressKey, e2eeKey: e2eeKey, deliveryMode: deliveryMode)
     )
-    let (data, http) = try await sendSigned(makeRequest("PUT", "v1/devices/me/bark"), body: body)
+    let (data, http) = try await sendSigned(
+      "PUT",
+      "v1/devices/me/bark",
+      expectedHost: enrollment.relayHost,
+      body: body
+    )
     guard !(200...299).contains(http.statusCode) else { return }
     switch (http.statusCode, Self.errorCode(in: data)) {
     case (400, "invalid_bark_config"): throw RelayClientError.barkConfigRejected
@@ -337,7 +500,7 @@ public actor RelayClient {
   public func clearBarkConfig() async throws {
     guard isDeviceRegistered() else { return }
     do {
-      let (_, http) = try await sendSigned(makeRequest("DELETE", "v1/devices/me/bark"))
+      let (_, http) = try await sendSigned("DELETE", "v1/devices/me/bark")
       guard http.statusCode == 200 else {
         throw RelayClientError.httpError(http.statusCode)
       }
@@ -347,7 +510,7 @@ public actor RelayClient {
   }
 
   public func sendTestBarkPush() async throws {
-    let (data, http) = try await sendSigned(makeRequest("POST", "v1/devices/me/bark/test"))
+    let (data, http) = try await sendSigned("POST", "v1/devices/me/bark/test")
     guard !(200...299).contains(http.statusCode) else { return }
     switch (http.statusCode, Self.errorCode(in: data)) {
     case (400, "not_connected"): throw RelayClientError.barkNotConnected
@@ -361,10 +524,17 @@ public actor RelayClient {
   }
 
   public func unregisterDevice() async throws {
-    let deviceId = try deviceSigner.loadDeviceId()
-    if let deviceId, !deviceId.isEmpty {
+    guard !hasActiveFlow else {
+      throw RelayClientError.flowInProgress
+    }
+    let enrollment = try deviceSigner.loadEnrollment()
+    if let enrollment {
       do {
-        let (_, http) = try await sendSigned(makeRequest("DELETE", "v1/devices/me"))
+        let (_, http) = try await sendSigned(
+          "DELETE",
+          "v1/devices/me",
+          expectedHost: enrollment.relayHost
+        )
         guard http.statusCode == 200 else {
           throw RelayClientError.httpError(http.statusCode)
         }
@@ -373,7 +543,17 @@ public actor RelayClient {
       }
     }
     // An identity enrolled while the request was in flight must survive it.
-    guard try deviceSigner.loadDeviceId() == deviceId else { return }
+    guard try deviceSigner.loadEnrollment() == enrollment else { return }
+    try deviceSigner.clearSavedDeviceIdentity()
+    await disableAllAccountPush()
+  }
+
+  /// Clears the local device identity and turns off push for all accounts without contacting the
+  /// old relay. Used only when the old relay cannot be reached during a relay switch.
+  public func forgetDeviceLocally() async throws {
+    guard !hasActiveFlow else {
+      throw RelayClientError.flowInProgress
+    }
     try deviceSigner.clearSavedDeviceIdentity()
     await disableAllAccountPush()
   }
@@ -438,7 +618,7 @@ public actor RelayClient {
   }
 
   private func loadAccountStatuses() async throws -> AccountStatusesResponse {
-    let (data, http) = try await sendSigned(makeRequest("GET", "v1/accounts/status"))
+    let (data, http) = try await sendSigned("GET", "v1/accounts/status")
     guard http.statusCode == 200 else {
       throw RelayClientError.httpError(http.statusCode)
     }
@@ -449,9 +629,20 @@ public actor RelayClient {
     account: Account,
     metadataAuthCode: String,
     codeVerifier: String,
-    redirectURI: String
+    redirectURI: String,
+    expectedRelayHost: String? = nil
   ) async throws {
-    _ = try await ensureDeviceRegistered()
+    _ = try await ensureDeviceRegistered(pinnedHost: expectedRelayHost)
+    let enrollment = try requireEnrolledEnrollment()
+    if let expectedRelayHost, enrollment.relayHost != expectedRelayHost {
+      throw RelayClientError.relayHostChanged
+    }
+    guard let parsedRedirect = URL(string: redirectURI),
+      parsedRedirect.scheme?.lowercased() == "https",
+      parsedRedirect.host?.lowercased() == enrollment.relayHost
+    else {
+      throw RelayClientError.relayHostChanged
+    }
 
     let payload = EnablePushBadgesRequest(
       accountId: account.id.uuidString,
@@ -462,7 +653,12 @@ public actor RelayClient {
       redirectUri: redirectURI
     )
     let body = try JSONEncoder().encode(payload)
-    let (data, http) = try await sendSigned(makeRequest("POST", "v1/accounts"), body: body)
+    let (data, http) = try await sendSigned(
+      "POST",
+      "v1/accounts",
+      expectedHost: enrollment.relayHost,
+      body: body
+    )
     guard http.statusCode == 200 else {
       throw RelayClientError.httpError(http.statusCode)
     }
@@ -483,7 +679,7 @@ public actor RelayClient {
 
     let encodedId = try URLPathSegment.encode(accountId.uuidString)
     do {
-      let (_, http) = try await sendSigned(makeRequest("DELETE", "v1/accounts/\(encodedId)"))
+      let (_, http) = try await sendSigned("DELETE", "v1/accounts/\(encodedId)")
       guard http.statusCode == 200 || http.statusCode == 404 else {
         throw RelayClientError.httpError(http.statusCode)
       }

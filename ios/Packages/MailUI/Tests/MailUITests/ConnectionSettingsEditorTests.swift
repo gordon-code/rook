@@ -445,4 +445,221 @@ final class ConnectionSettingsEditorTests: XCTestCase {
     XCTAssertEqual(editor.builtInMicrosoftOption?.isRefused, true)
     XCTAssertEqual(editor.builtInMicrosoftOption?.usedBy, ["bob@example.com"])
   }
+
+  // MARK: - Relay Address
+
+  private func builtInWithRelay(
+    _ host: String? = nil
+  ) -> BuiltInConnectionSettings {
+    BuiltInConnectionSettings(infoDictionary: host.map { ["WORKER_HOST": $0] } ?? [:])
+  }
+
+  func testRelayValidationRefusesBadHostsAndChecksHealthBeforeSaving() async throws {
+    let editor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtInWithRelay("relay-a.rook.test"),
+        saved: SavedConnectionSettings(),
+        hasAccounts: false,
+        logins: []
+      )
+    )
+
+    editor.relayAddressText = "http://relay-b.rook.test"
+    XCTAssertEqual(editor.relayError, ConnectionValueError.unencryptedRelay.localizedDescription)
+    XCTAssertFalse(editor.canSave)
+
+    editor.relayAddressText = "relay-b.rook.test"
+    XCTAssertNil(editor.relayError)
+    XCTAssertTrue(editor.canSave)
+
+    // Unhealthy relay fails health check and does not save.
+    let failingActions = RelaySwitchActions(
+      onCheckHealth: { _ in throw URLError(.cannotFindHost) }
+    )
+    let savedUnhealthy = await editor.save(to: defaults, relayActions: failingActions)
+    XCTAssertFalse(savedUnhealthy)
+    XCTAssertEqual(editor.relayError, "No Rook relay answered at this address.")
+    XCTAssertNil(SavedConnectionSettings.load(from: defaults).relayAddress)
+
+    // Editing text clears the health error; healthy relay prepares & saves.
+    editor.relayAddressText = "https://RELAY-B.ROOK.TEST/"
+    XCTAssertNil(editor.relayHealthError)
+    var events: [String] = []
+    let healthyActions = RelaySwitchActions(
+      onCheckHealth: { host in
+        await MainActor.run { events.append("health:\(host)") }
+      },
+      onPrepareRelayChange: { host in
+        await MainActor.run { events.append("prepare:\(host ?? "nil")") }
+      }
+    )
+    let savedHealthy = await editor.save(to: defaults, relayActions: healthyActions)
+    XCTAssertTrue(savedHealthy)
+    XCTAssertEqual(events, ["health:relay-b.rook.test", "prepare:relay-b.rook.test"])
+    XCTAssertEqual(
+      SavedConnectionSettings.load(from: defaults).relayAddress?.host,
+      "relay-b.rook.test"
+    )
+  }
+
+  func testRelayChangeBlockedWhileFlowIsRunning() async throws {
+    let editor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtInWithRelay("relay-a.rook.test"),
+        saved: SavedConnectionSettings(),
+        hasAccounts: false,
+        logins: []
+      )
+    )
+    editor.relayAddressText = "relay-b.rook.test"
+
+    var healthCalled = false
+    let busyActions = RelaySwitchActions(
+      isFlowRunning: { true },
+      onCheckHealth: { _ in
+        await MainActor.run { healthCalled = true }
+      }
+    )
+    let saved = await editor.save(to: defaults, relayActions: busyActions)
+    XCTAssertFalse(saved)
+    XCTAssertFalse(healthCalled)
+    XCTAssertNotNil(editor.relayError)
+    XCTAssertNil(SavedConnectionSettings.load(from: defaults).relayAddress)
+  }
+
+  func testRelaySwitchWhileEnrolledConfirmsUnregistersThenSavesInOrder() async throws {
+    let editor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtInWithRelay("relay-a.rook.test"),
+        saved: SavedConnectionSettings(),
+        hasAccounts: true,
+        logins: [],
+        enrolledRelayHost: "relay-a.rook.test"
+      )
+    )
+    editor.relayAddressText = "relay-b.rook.test"
+
+    var steps: [String] = []
+    let suite = self.suiteName!
+    let actions = RelaySwitchActions(
+      onCheckHealth: { host in
+        await MainActor.run { steps.append("health:\(host)") }
+      },
+      onUnregisterOldRelay: {
+        await MainActor.run {
+          // New address must NOT be saved before unregistering the old relay.
+          let currentDefaults = UserDefaults(suiteName: suite)!
+          XCTAssertNil(SavedConnectionSettings.load(from: currentDefaults).relayAddress)
+          steps.append("unregister")
+        }
+      }
+    )
+
+    // First tap checks health and asks for confirmation without unregistering or saving.
+    let firstSave = await editor.save(to: defaults, relayActions: actions)
+    XCTAssertFalse(firstSave)
+    XCTAssertEqual(steps, ["health:relay-b.rook.test"])
+    XCTAssertEqual(editor.pendingRelaySwitch?.oldHost, "relay-a.rook.test")
+    XCTAssertEqual(editor.pendingRelaySwitch?.newHost, "relay-b.rook.test")
+    XCTAssertNil(SavedConnectionSettings.load(from: defaults).relayAddress)
+
+    // Confirmed tap unregisters old relay and then saves the new address.
+    let confirmedSave = await editor.save(
+      to: defaults,
+      relayActions: actions,
+      confirmedRelaySwitch: true
+    )
+    XCTAssertTrue(confirmedSave)
+    XCTAssertEqual(steps, ["health:relay-b.rook.test", "health:relay-b.rook.test", "unregister"])
+    XCTAssertNil(editor.enrolledRelayHost)
+    XCTAssertEqual(
+      SavedConnectionSettings.load(from: defaults).relayAddress?.host,
+      "relay-b.rook.test"
+    )
+  }
+
+  func testRelaySwitchWhenOldRelayUnreachableOffersRetryAndLocalForget() async throws {
+    let editor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtInWithRelay("relay-a.rook.test"),
+        saved: SavedConnectionSettings(),
+        hasAccounts: true,
+        logins: [],
+        enrolledRelayHost: "relay-a.rook.test"
+      )
+    )
+    editor.relayAddressText = "relay-b.rook.test"
+
+    var forgotLocally = false
+    let suite = self.suiteName!
+    let actions = RelaySwitchActions(
+      onCheckHealth: { _ in },
+      onUnregisterOldRelay: { throw URLError(.cannotConnectToHost) },
+      onForgetOldRelayLocally: {
+        await MainActor.run {
+          let currentDefaults = UserDefaults(suiteName: suite)!
+          XCTAssertNil(SavedConnectionSettings.load(from: currentDefaults).relayAddress)
+          forgotLocally = true
+        }
+      }
+    )
+
+    // Confirmed switch fails because old relay is unreachable: nothing cleared, nothing saved.
+    let confirmed = await editor.save(
+      to: defaults,
+      relayActions: actions,
+      confirmedRelaySwitch: true
+    )
+    XCTAssertFalse(confirmed)
+    XCTAssertNotNil(editor.unreachableOldRelay)
+    XCTAssertTrue(editor.unreachableOldRelay?.message.contains("30 more days") == true)
+    XCTAssertEqual(editor.enrolledRelayHost, "relay-a.rook.test")
+    XCTAssertNil(SavedConnectionSettings.load(from: defaults).relayAddress)
+
+    // Choosing "Remove from This iPhone Only" forgets locally and saves the new address.
+    let forced = await editor.forgetOldRelayLocallyAndSave(to: defaults, relayActions: actions)
+    XCTAssertTrue(forced)
+    XCTAssertTrue(forgotLocally)
+    XCTAssertNil(editor.enrolledRelayHost)
+    XCTAssertNil(editor.unreachableOldRelay)
+    XCTAssertEqual(
+      SavedConnectionSettings.load(from: defaults).relayAddress?.host,
+      "relay-b.rook.test"
+    )
+  }
+
+  func testBuiltInRelayUpdateWhileEnrolledDoesNotAutoSwitchAndOffersReconnect() async throws {
+    let editor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtInWithRelay("relay-new.rook.test"),
+        saved: SavedConnectionSettings(),
+        hasAccounts: true,
+        logins: [],
+        enrolledRelayHost: "relay-old.rook.test"
+      )
+    )
+
+    XCTAssertTrue(editor.hasBuiltInRelayUpdate)
+    XCTAssertFalse(editor.isRelayChanging, "Saving unrelated IDs must not switch relay")
+
+    // Saving an unrelated Google ID succeeds without touching the relay enrollment.
+    editor.newGoogleIDText = ownGoogle1
+    var healthCalled = false
+    let actions = RelaySwitchActions(
+      onCheckHealth: { _ in await MainActor.run { healthCalled = true } }
+    )
+    let savedID = await editor.save(to: defaults, relayActions: actions)
+    XCTAssertTrue(savedID)
+    XCTAssertFalse(healthCalled)
+    XCTAssertEqual(editor.enrolledRelayHost, "relay-old.rook.test")
+
+    // Requesting reconnect switches to the new built-in relay via the normal enrolled flow.
+    editor.requestReconnectToBuiltInRelay()
+    XCTAssertTrue(editor.isRelayChanging)
+    let reconnectAttempt = await editor.save(to: defaults, relayActions: actions)
+    XCTAssertFalse(reconnectAttempt)
+    XCTAssertTrue(healthCalled)
+    XCTAssertEqual(editor.pendingRelaySwitch?.oldHost, "relay-old.rook.test")
+    XCTAssertEqual(editor.pendingRelaySwitch?.newHost, "relay-new.rook.test")
+  }
 }

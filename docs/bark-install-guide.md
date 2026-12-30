@@ -400,6 +400,8 @@ You can also add or manage your own Google and Microsoft sign-in IDs directly in
 
 In Rook, open Settings (the gear icon) and find the section **Bark Push**.
 
+If you did not build your own relay host into the app (or want to point Rook at another relay), open **Settings** > **Sign-In IDs** and enter your relay's host name under **Push Relay** (without a path or port). Rook checks `GET /health` on the relay before saving. While this iPhone is enrolled, Rook keeps using the relay it was enrolled with; switching to another relay unregisters this iPhone from the old relay, clears its device key and Bark keys, and turns push off until you enroll on the new relay. If the old relay cannot be reached, Rook offers **Remove from This iPhone Only** and reminds you that the old relay can still read mail metadata for up to 30 days until you revoke access in your Google or Microsoft account. If an app update changes the built-in relay while you are enrolled, Rook stays on your current relay and shows a notice to reconnect when you are ready.
+
 1. **Save the setup in Rook**
    - Paste your `ENROLL_SECRET` into **Relay Enrollment Secret**. Rook uses it once and never stores it.
    - Tap **Generate** to make the encryption key.

@@ -5,35 +5,25 @@ import Security
 import UIKit
 import os
 
-/// What is the same for every sign-in. The client ID for mail access is passed to `signIn`.
+/// What is the same for every sign-in. The client ID for mail access is passed to `signIn`, and
+/// the relay host for push consent is passed to `requestWorkerMetadataConsent`.
 public struct OAuthClientConfiguration: Sendable, Equatable {
   public let googleWorkerClientID: String
   public let microsoftWorkerClientID: String
-  public let workerHost: String
   public let oauthCallbackScheme: String
 
   public init(
     googleWorkerClientID: String,
     microsoftWorkerClientID: String,
-    workerHost: String,
     oauthCallbackScheme: String = "com.rookmail.rook"
   ) {
     self.googleWorkerClientID = googleWorkerClientID
     self.microsoftWorkerClientID = microsoftWorkerClientID
-    self.workerHost = workerHost
     self.oauthCallbackScheme = oauthCallbackScheme
   }
 
   public var microsoftIOSRedirectURI: String {
     "\(oauthCallbackScheme)://oauth/microsoft/ios"
-  }
-
-  public var googleWorkerRedirectURI: String {
-    "https://\(workerHost)/oauth/google/worker"
-  }
-
-  public var microsoftWorkerRedirectURI: String {
-    "https://\(workerHost)/oauth/microsoft/worker"
   }
 }
 
@@ -363,12 +353,14 @@ public final class PKCEAuthSession: Sendable {
 
   public func requestWorkerMetadataConsent(
     provider: MailProviderKind,
-    loginHint: String
+    loginHint: String,
+    relayHost: String
   ) async throws -> WorkerMetadataAuthHandoff {
     let pkce = try Self.generatePKCEParameters()
     let authRequest = try buildWorkerMetadataAuthorizationRequest(
       provider: provider,
       loginHint: loginHint,
+      relayHost: relayHost,
       pkce: pkce
     )
 
@@ -488,13 +480,15 @@ public final class PKCEAuthSession: Sendable {
   func buildWorkerMetadataAuthorizationRequest(
     provider: MailProviderKind,
     loginHint: String,
+    relayHost: String,
     pkce: PKCEParameters
   ) throws -> AuthorizationRequest {
     try Self.validatePKCEMethod(pkce.codeChallengeMethod)
+    let relay = try RelayAddress(relayHost)
 
     switch provider {
     case .gmail:
-      let redirectURI = configuration.googleWorkerRedirectURI
+      let redirectURI = "https://\(relay.host)/oauth/google/worker"
       let items: [URLQueryItem] = [
         URLQueryItem(name: "client_id", value: configuration.googleWorkerClientID),
         URLQueryItem(name: "redirect_uri", value: redirectURI),
@@ -524,7 +518,7 @@ public final class PKCEAuthSession: Sendable {
       )
 
     case .graph:
-      let redirectURI = configuration.microsoftWorkerRedirectURI
+      let redirectURI = "https://\(relay.host)/oauth/microsoft/worker"
       let items: [URLQueryItem] = [
         URLQueryItem(name: "client_id", value: configuration.microsoftWorkerClientID),
         URLQueryItem(name: "redirect_uri", value: redirectURI),

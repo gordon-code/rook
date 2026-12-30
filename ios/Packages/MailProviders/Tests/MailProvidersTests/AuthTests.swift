@@ -27,9 +27,9 @@ enum TestSignInID {
 final class AuthTests: XCTestCase {
   private let testConfig = OAuthClientConfiguration(
     googleWorkerClientID: "google-worker-client-id",
-    microsoftWorkerClientID: "00000000-0000-0000-0000-000000000002",
-    workerHost: "relay.example.com"
+    microsoftWorkerClientID: "00000000-0000-0000-0000-000000000002"
   )
+  private let testRelayHost = "relay-a.rook.test"
 
   override func tearDown() {
     MockURLProtocol.reset()
@@ -121,7 +121,8 @@ final class AuthTests: XCTestCase {
 
     let credentials = BarkCredentials(
       addressKey: try KeychainStore.generateBarkAddressKey(),
-      e2eeKey: try KeychainStore.generateBarkE2EEKey()
+      e2eeKey: try KeychainStore.generateBarkE2EEKey(),
+      relayHost: testRelayHost
     )
     try store.saveBarkCredentials(credentials)
     XCTAssertEqual(store.loadBarkCredentials(), credentials)
@@ -151,19 +152,44 @@ final class AuthTests: XCTestCase {
     let key = String(repeating: "!", count: 32)
     XCTAssertNoThrow(
       try KeychainStore.validateBarkCredentials(
-        BarkCredentials(addressKey: address, e2eeKey: key)
+        BarkCredentials(addressKey: address, e2eeKey: key, relayHost: testRelayHost)
       )
     )
 
     let invalid: [BarkCredentials] = [
-      BarkCredentials(addressKey: String(address.dropLast()), e2eeKey: key),
-      BarkCredentials(addressKey: address + "a", e2eeKey: key),
-      BarkCredentials(addressKey: String(address.dropLast()) + "/", e2eeKey: key),
-      BarkCredentials(addressKey: address, e2eeKey: String(key.dropLast())),
-      BarkCredentials(addressKey: address, e2eeKey: key + "!"),
-      BarkCredentials(addressKey: address, e2eeKey: String(key.dropLast()) + " "),
+      BarkCredentials(
+        addressKey: String(address.dropLast()),
+        e2eeKey: key,
+        relayHost: testRelayHost
+      ),
+      BarkCredentials(addressKey: address + "a", e2eeKey: key, relayHost: testRelayHost),
+      BarkCredentials(
+        addressKey: String(address.dropLast()) + "/",
+        e2eeKey: key,
+        relayHost: testRelayHost
+      ),
+      BarkCredentials(
+        addressKey: address,
+        e2eeKey: String(key.dropLast()),
+        relayHost: testRelayHost
+      ),
+      BarkCredentials(addressKey: address, e2eeKey: key + "!", relayHost: testRelayHost),
+      BarkCredentials(
+        addressKey: address,
+        e2eeKey: String(key.dropLast()) + " ",
+        relayHost: testRelayHost
+      ),
       // 32 characters but 33 bytes.
-      BarkCredentials(addressKey: address, e2eeKey: String(key.dropLast()) + "é"),
+      BarkCredentials(
+        addressKey: address,
+        e2eeKey: String(key.dropLast()) + "é",
+        relayHost: testRelayHost
+      ),
+      // Missing or invalid relay host.
+      BarkCredentials(addressKey: address, e2eeKey: key, relayHost: nil),
+      BarkCredentials(addressKey: address, e2eeKey: key, relayHost: ""),
+      BarkCredentials(addressKey: address, e2eeKey: key, relayHost: "relay.example.com"),
+      BarkCredentials(addressKey: address, e2eeKey: key, relayHost: "RELAY-A.ROOK.TEST"),
     ]
     for credentials in invalid {
       XCTAssertThrowsError(try KeychainStore.validateBarkCredentials(credentials)) { error in
@@ -178,6 +204,62 @@ final class AuthTests: XCTestCase {
       KeychainError.invalidData.localizedDescription,
       "The Keychain returned unreadable data. Restart Rook and try again."
     )
+  }
+
+  func testBarkCredentialsRelayIsolationAndPurging() throws {
+    let backing = InMemoryKeychainBacking()
+    let store = KeychainStore(backing: backing, service: "com.rookmail.test.bark-relay")
+    let address = try KeychainStore.generateBarkAddressKey()
+    let key = try KeychainStore.generateBarkE2EEKey()
+
+    // 1. Legacy record without a relayHost is purged when loaded with canPurge = true.
+    let legacyJSON = Data(#"{"addressKey":"\#(address)","e2eeKey":"\#(key)"}"#.utf8)
+    try backing.write(
+      legacyJSON,
+      service: "com.rookmail.test.bark-relay",
+      account: KeychainStore.barkCredentialsAccount,
+      accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+      synchronizable: false
+    )
+    let legacyResult = store.loadOrPurgeBarkCredentials(forRelayHost: testRelayHost, canPurge: true)
+    XCTAssertNil(legacyResult.credentials)
+    XCTAssertEqual(legacyResult.purgedE2EEKey, key)
+    XCTAssertNil(store.loadBarkCredentials())
+
+    // 2. Saved for relay A: matches relay A, does NOT purge when canPurge = false (unreadable settings).
+    let credsA = BarkCredentials(addressKey: address, e2eeKey: key, relayHost: "relay-a.rook.test")
+    try store.saveBarkCredentials(credsA)
+    let matchA = store.loadOrPurgeBarkCredentials(forRelayHost: "relay-a.rook.test", canPurge: true)
+    XCTAssertEqual(matchA.credentials, credsA)
+    XCTAssertNil(matchA.purgedE2EEKey)
+
+    let unreadableResult = store.loadOrPurgeBarkCredentials(
+      forRelayHost: "relay-b.rook.test",
+      canPurge: false
+    )
+    XCTAssertNil(unreadableResult.credentials)
+    XCTAssertNil(unreadableResult.purgedE2EEKey)
+    XCTAssertEqual(store.loadBarkCredentials(), credsA, "Must not delete when canPurge is false")
+
+    // 3. Locked Keychain never deletes Bark credentials.
+    backing.setLocked(true)
+    let lockedResult = store.loadOrPurgeBarkCredentials(
+      forRelayHost: "relay-b.rook.test",
+      canPurge: true
+    )
+    XCTAssertNil(lockedResult.credentials)
+    XCTAssertNil(lockedResult.purgedE2EEKey)
+    backing.setLocked(false)
+    XCTAssertEqual(store.loadBarkCredentials(), credsA, "Locked read error must not delete")
+
+    // 4. Mismatched relay with canPurge = true deletes credentials and returns purged key.
+    let mismatchResult = store.loadOrPurgeBarkCredentials(
+      forRelayHost: "relay-b.rook.test",
+      canPurge: true
+    )
+    XCTAssertNil(mismatchResult.credentials)
+    XCTAssertEqual(mismatchResult.purgedE2EEKey, key)
+    XCTAssertNil(store.loadBarkCredentials())
   }
 
   func testBarkKeyGenerators() throws {
@@ -408,10 +490,11 @@ final class AuthTests: XCTestCase {
       XCTFail("Worker metadata consent must NOT exchange code on iOS")
       return (500, [:], Data())
     }
+    let expectedRelay = testRelayHost
     let workerPresenter = MockWebAuthPresenter { url, callback, _ in
       Self.assertCustomSchemeCallback(callback, path: "/oauth/google/worker")
       XCTAssertTrue(
-        url.absoluteString.contains("redirect_uri=https://relay.example.com/oauth/google/worker")
+        url.absoluteString.contains("redirect_uri=https://\(expectedRelay)/oauth/google/worker")
       )
       let query = Dictionary(
         uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?
@@ -436,10 +519,11 @@ final class AuthTests: XCTestCase {
     )
     let handoff = try await workerSession.requestWorkerMetadataConsent(
       provider: .gmail,
-      loginHint: "alice@gmail.com"
+      loginHint: "alice@gmail.com",
+      relayHost: testRelayHost
     )
     XCTAssertEqual(handoff.authCode, "worker-code-99")
-    XCTAssertEqual(handoff.redirectURI, "https://relay.example.com/oauth/google/worker")
+    XCTAssertEqual(handoff.redirectURI, "https://\(testRelayHost)/oauth/google/worker")
     XCTAssertEqual(handoff.codeVerifier.count, 43)
   }
 
@@ -472,6 +556,7 @@ final class AuthTests: XCTestCase {
         try session.buildWorkerMetadataAuthorizationRequest(
           provider: .gmail,
           loginHint: "a@example.com",
+          relayHost: testRelayHost,
           pkce: pkce
         ),
         "com.rookmail.rook://oauth/google/worker"
@@ -480,6 +565,7 @@ final class AuthTests: XCTestCase {
         try session.buildWorkerMetadataAuthorizationRequest(
           provider: .graph,
           loginHint: "a@example.com",
+          relayHost: testRelayHost,
           pkce: pkce
         ),
         "com.rookmail.rook://oauth/microsoft/worker"
@@ -547,7 +633,8 @@ final class AuthTests: XCTestCase {
     do {
       _ = try await session.requestWorkerMetadataConsent(
         provider: .gmail,
-        loginHint: "a@example.com"
+        loginHint: "a@example.com",
+        relayHost: testRelayHost
       )
       XCTFail("Expected invalidCallbackRoute")
     } catch let error as AuthError {
@@ -1192,7 +1279,7 @@ final class AuthTests: XCTestCase {
       XCTAssertEqual(query["client_id"], config.microsoftWorkerClientID)
       XCTAssertEqual(query["scope"], PKCEAuthSession.microsoftWorkerScopes)
       XCTAssertEqual(query["login_hint"], "user@outlook.com")
-      XCTAssertEqual(query["redirect_uri"], "https://relay.example.com/oauth/microsoft/worker")
+      XCTAssertEqual(query["redirect_uri"], "https://relay-a.rook.test/oauth/microsoft/worker")
 
       var cb = URLComponents(string: "com.rookmail.rook://oauth/microsoft/worker")!
       cb.queryItems = [
@@ -1209,10 +1296,11 @@ final class AuthTests: XCTestCase {
     )
     let msHandoff = try await msWorkerSession.requestWorkerMetadataConsent(
       provider: .graph,
-      loginHint: "user@outlook.com"
+      loginHint: "user@outlook.com",
+      relayHost: testRelayHost
     )
     XCTAssertEqual(msHandoff.authCode, "ms-worker-code-77")
-    XCTAssertEqual(msHandoff.redirectURI, "https://relay.example.com/oauth/microsoft/worker")
+    XCTAssertEqual(msHandoff.redirectURI, "https://\(testRelayHost)/oauth/microsoft/worker")
     XCTAssertEqual(msHandoff.codeVerifier.count, 43)
   }
 

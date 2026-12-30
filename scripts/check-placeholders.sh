@@ -75,6 +75,7 @@ FORBIDDEN_IOS = {
     "entitlements",
     "PROVISIONING_PROFILE",
     "PROVISIONING_PROFILE_SPECIFIER",
+    "WORKER_BASE_URL",
 }
 FORBIDDEN_WORKER = re.compile(
     r"^(account_id|zone_id|zone_name|routes?|custom_domain|APNS_AUTH_KEY|ENROLL_SECRET"
@@ -171,6 +172,8 @@ with open(info_path, "rb") as handle:
 check_common(info_path, info)
 require(info_path, info, REQUIRED_IOS)
 for path, key, value in walk(info):
+    if key in FORBIDDEN_IOS:
+        errors.append(f"{info_path}: {'.'.join(map(str, path))}: must not be set in the tracked file")
     if key in REQUIRED_IOS and value != f"$({key})":
         errors.append(f"{info_path}: {'.'.join(map(str, path))}: must be $({key})")
 

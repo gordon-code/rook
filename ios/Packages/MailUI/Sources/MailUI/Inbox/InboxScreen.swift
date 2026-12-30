@@ -317,7 +317,10 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
       }
       .sheet(isPresented: $showSignInIDsSheet) {
         NavigationStack {
-          ConnectionSettingsView(onLoadSnapshot: actions.signIn.onLoadConnectionSettings) {
+          ConnectionSettingsView(
+            onLoadSnapshot: actions.signIn.onLoadConnectionSettings,
+            relayActions: actions.signIn.relaySwitch
+          ) {
             showSignInIDsSheet = false
           }
         }

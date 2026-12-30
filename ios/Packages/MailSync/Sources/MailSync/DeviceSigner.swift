@@ -12,6 +12,8 @@ public enum DeviceSignerError: Error, Sendable, Equatable {
   case deviceNotRegistered
   case randomGenerationFailed
   case invalidEnrollSecret
+  case invalidRelayHost
+  case relayHostMismatch
 }
 
 extension DeviceSignerError: LocalizedError {
@@ -29,7 +31,23 @@ extension DeviceSignerError: LocalizedError {
       "This iPhone could not generate a random value. Restart Rook and try again."
     case .invalidEnrollSecret:
       "The enrollment secret is empty. Enter the relay's secret and try again."
+    case .invalidRelayHost:
+      "The relay address is not valid. Check the relay address in Settings."
+    case .relayHostMismatch:
+      "This request does not match the enrolled relay."
     }
+  }
+}
+
+/// The device ID and the relay host it was enrolled with, stored in one Keychain item so they
+/// can never drift apart.
+public struct DeviceEnrollment: Codable, Sendable, Equatable {
+  public let deviceId: String
+  public let relayHost: String
+
+  public init(deviceId: String, relayHost: String) {
+    self.deviceId = deviceId
+    self.relayHost = relayHost
   }
 }
 
@@ -271,18 +289,40 @@ public final class DeviceSigner: Sendable {
     self.now = now
   }
 
-  public func loadDeviceId() throws -> String? {
+  /// Returns the saved enrollment when it carries both a device ID and a valid relay host.
+  /// An old enrollment without a host (such as a bare device ID from an earlier build) is cleared
+  /// and treated as not enrolled. A Keychain read error propagates without clearing anything.
+  public func loadEnrollment() throws -> DeviceEnrollment? {
     guard
       let data = try keychainBacking.read(service: keychainService, account: Self.deviceIdAccount)
     else {
       return nil
     }
-    return String(data: data, encoding: .utf8)
+    if let decoded = try? JSONDecoder().decode(DeviceEnrollment.self, from: data),
+      !decoded.deviceId.isEmpty,
+      let validHost = try? RelayAddress(decoded.relayHost),
+      validHost.host == decoded.relayHost
+    {
+      return decoded
+    }
+    try? clearSavedDeviceIdentity()
+    return nil
   }
 
-  public func saveDeviceId(_ deviceId: String) throws {
+  public func loadDeviceId() throws -> String? {
+    try loadEnrollment()?.deviceId
+  }
+
+  public func saveEnrollment(_ enrollment: DeviceEnrollment) throws {
+    guard !enrollment.deviceId.isEmpty,
+      let validHost = try? RelayAddress(enrollment.relayHost)
+    else {
+      throw DeviceSignerError.invalidRelayHost
+    }
+    let normalized = DeviceEnrollment(deviceId: enrollment.deviceId, relayHost: validHost.host)
+    let data = try JSONEncoder().encode(normalized)
     try keychainBacking.write(
-      Data(deviceId.utf8),
+      data,
       service: keychainService,
       account: Self.deviceIdAccount,
       accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
@@ -340,12 +380,18 @@ public final class DeviceSigner: Sendable {
     _ request: URLRequest,
     bodyData: Data = Data()
   ) throws -> URLRequest {
-    guard let deviceId = try loadDeviceId(), !deviceId.isEmpty else {
+    guard let enrollment = try loadEnrollment() else {
       throw DeviceSignerError.deviceNotRegistered
     }
     guard let url = request.url else {
       throw DeviceSignerError.signingFailed
     }
+    guard url.scheme?.lowercased() == "https",
+      url.host?.lowercased() == enrollment.relayHost
+    else {
+      throw DeviceSignerError.relayHostMismatch
+    }
+    let deviceId = enrollment.deviceId
 
     let effectiveBody = bodyData.isEmpty ? (request.httpBody ?? Data()) : bodyData
     let method = (request.httpMethod ?? "GET").uppercased()

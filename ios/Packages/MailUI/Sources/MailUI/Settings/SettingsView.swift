@@ -13,19 +13,25 @@ public struct BarkSettingsSnapshot: Sendable, Equatable {
   public let barkAddress: URL?
   public let e2eeKey: String?
   public let notice: PushNotice?
+  public let relayHost: String?
+  public let hasRelayAddressMismatch: Bool
 
   public init(
     isDeviceRegistered: Bool,
     hasSavedCredentials: Bool,
     barkAddress: URL?,
     e2eeKey: String?,
-    notice: PushNotice?
+    notice: PushNotice?,
+    relayHost: String? = nil,
+    hasRelayAddressMismatch: Bool = false
   ) {
     self.isDeviceRegistered = isDeviceRegistered
     self.hasSavedCredentials = hasSavedCredentials
     self.barkAddress = barkAddress
     self.e2eeKey = e2eeKey
     self.notice = notice
+    self.relayHost = relayHost
+    self.hasRelayAddressMismatch = hasRelayAddressMismatch
   }
 }
 
@@ -97,6 +103,7 @@ public struct SettingsView: View {
   /// Held only while this screen is open, and cleared once the device is enrolled.
   @State private var enrollSecret: String = ""
   @State private var e2eeKey: String = ""
+  @State private var e2eeKeyRelayHost: String?
   @State private var isE2EEKeyRevealed: Bool = false
   @State private var barkDeliveryModeInput: BarkDeliveryMode = .passive
   @State private var isSavingBark: Bool = false
@@ -188,7 +195,10 @@ public struct SettingsView: View {
           .accessibilityIdentifier("settings-add-account-button")
 
           NavigationLink {
-            ConnectionSettingsView(onLoadSnapshot: actions.signIn.onLoadConnectionSettings)
+            ConnectionSettingsView(
+              onLoadSnapshot: actions.signIn.onLoadConnectionSettings,
+              relayActions: actions.signIn.relaySwitch
+            )
           } label: {
             Label("Sign-In IDs", systemImage: "key")
           }
@@ -286,11 +296,18 @@ public struct SettingsView: View {
       }
       .onAppear {
         let isFirstAppearance = barkSnapshot == nil
+        let previousRelayHost = e2eeKeyRelayHost
         refreshPushState()
-        // Later appearances must not discard a generated key that is not saved yet.
+        // Later appearances must not discard a generated key that is not saved yet, unless the
+        // relay address changed (a key from another relay must never be reused).
         if isFirstAppearance {
           e2eeKey = barkSnapshot?.e2eeKey ?? ""
+          e2eeKeyRelayHost = barkSnapshot?.relayHost
           barkDeliveryModeInput = appSettings.barkDeliveryMode
+        } else if barkSnapshot?.relayHost != previousRelayHost {
+          e2eeKey = barkSnapshot?.e2eeKey ?? ""
+          e2eeKeyRelayHost = barkSnapshot?.relayHost
+          isE2EEKeyRevealed = false
         }
         startAccountsObservation()
       }
@@ -306,14 +323,20 @@ public struct SettingsView: View {
         accountsObservation = nil
       }
       // Sync and relay replies change push settings while this screen is open. Only the saved
-      // state is re-read, so typed values stay as they are.
+      // state is re-read, so typed values stay as they are unless the relay host itself changed.
       .onReceive(
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
           .receive(on: DispatchQueue.main)
       ) { _ in
         // The first appearance loads the snapshot itself, along with the editable values.
         guard barkSnapshot != nil else { return }
+        let previousRelayHost = e2eeKeyRelayHost
         refreshPushState()
+        if barkSnapshot?.relayHost != previousRelayHost {
+          e2eeKey = barkSnapshot?.e2eeKey ?? ""
+          e2eeKeyRelayHost = barkSnapshot?.relayHost
+          isE2EEKeyRevealed = false
+        }
       }
       .onChange(of: appSettings.autoAdvanceDirection) { _, newValue in
         var latest = AppSettings.load()
@@ -347,7 +370,10 @@ public struct SettingsView: View {
         showSignInIDs = true
       }
       .navigationDestination(isPresented: $showSignInIDs) {
-        ConnectionSettingsView(onLoadSnapshot: actions.signIn.onLoadConnectionSettings)
+        ConnectionSettingsView(
+          onLoadSnapshot: actions.signIn.onLoadConnectionSettings,
+          relayActions: actions.signIn.relaySwitch
+        )
       }
       .onChange(of: signInFlow.isRunning) { _, isRunning in
         if !isRunning {
@@ -424,6 +450,16 @@ public struct SettingsView: View {
 
   private var barkSection: some View {
     Section {
+      if barkSnapshot?.hasRelayAddressMismatch == true {
+        Label(
+          "Relay address changed. Reconnect to use the new relay.",
+          systemImage: "exclamationmark.triangle.fill"
+        )
+        .font(.subheadline)
+        .foregroundStyle(.orange)
+        .accessibilityIdentifier("settings-relay-changed-notice")
+      }
+
       if let notice = barkSnapshot?.notice {
         Label(noticeText(notice), systemImage: "exclamationmark.triangle.fill")
           .font(.subheadline)
@@ -658,6 +694,7 @@ public struct SettingsView: View {
   private func generateKey() {
     do {
       e2eeKey = try actions.onGenerateBarkE2EEKey()
+      e2eeKeyRelayHost = barkSnapshot?.relayHost
       isE2EEKeyRevealed = true
     } catch {
       errorMessage = error.localizedDescription

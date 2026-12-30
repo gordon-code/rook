@@ -90,14 +90,18 @@ extension KeychainError: LocalizedError {
   }
 }
 
-/// The two secrets the Bark app shares with the relay.
+/// The two secrets the Bark app shares with the relay, bound to the relay host they belong to.
 public struct BarkCredentials: Codable, Sendable, Equatable {
   public let addressKey: String
   public let e2eeKey: String
+  /// Lowercase relay host this Bark setup belongs to. Missing in records from earlier builds.
+  public let relayHost: String?
 
-  public init(addressKey: String, e2eeKey: String) {
+  /// `relayHost` has no default value, so no caller can save credentials without binding a relay.
+  public init(addressKey: String, e2eeKey: String, relayHost: String?) {
     self.addressKey = addressKey
     self.e2eeKey = e2eeKey
+    self.relayHost = relayHost
   }
 }
 
@@ -540,7 +544,10 @@ public final class KeychainStore: Sendable {
     // Bark reads the key as 32 bytes of printable ASCII.
     let printableASCII: ClosedRange<UInt8> = 0x21...0x7E
     guard address.count == 43, address.allSatisfy(isBase64URL),
-      key.count == 32, key.allSatisfy(printableASCII.contains)
+      key.count == 32, key.allSatisfy(printableASCII.contains),
+      let host = credentials.relayHost,
+      let normalizedHost = try? RelayAddress(host),
+      normalizedHost.host == host
     else {
       throw KeychainError.invalidBarkCredentials
     }
@@ -586,6 +593,46 @@ public final class KeychainStore: Sendable {
       logger.error("Could not read Bark credentials: \(error)")
       return nil
     }
+  }
+
+  /// Returns saved Bark credentials only when they carry a valid relay host matching `expectedHost`.
+  /// When saved credentials have no host or belong to a different host and `canPurge` is `true`,
+  /// deletes them from the Keychain and returns the purged `e2eeKey` so callers can refuse to reuse
+  /// it on another relay. Never deletes on a Keychain read error (e.g. while locked).
+  public func loadOrPurgeBarkCredentials(
+    forRelayHost expectedHost: String?,
+    canPurge: Bool = true
+  ) -> (credentials: BarkCredentials?, purgedE2EEKey: String?) {
+    let data: Data?
+    do {
+      data = try backing.read(service: service, account: Self.barkCredentialsAccount)
+    } catch {
+      logger.error("Could not read Bark credentials: \(error)")
+      return (nil, nil)
+    }
+    guard let data else { return (nil, nil) }
+
+    guard let decoded = try? decoder.decode(BarkCredentials.self, from: data) else {
+      if canPurge {
+        try? deleteBarkCredentials()
+      }
+      return (nil, nil)
+    }
+
+    if let host = decoded.relayHost,
+      let normalized = try? RelayAddress(host),
+      normalized.host == host,
+      let expectedHost,
+      host == expectedHost
+    {
+      return (decoded, nil)
+    }
+
+    if canPurge {
+      try? deleteBarkCredentials()
+      return (nil, decoded.e2eeKey)
+    }
+    return (nil, nil)
   }
 
   public func deleteBarkCredentials() throws {
