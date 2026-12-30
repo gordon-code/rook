@@ -653,6 +653,14 @@ final class ConnectionSettingsEditorTests: XCTestCase {
     XCTAssertFalse(healthCalled)
     XCTAssertEqual(editor.enrolledRelayHost, "relay-old.rook.test")
 
+    // Requesting reconnect while another field is invalid does not arm wantsReconnectToBuiltIn.
+    editor.newGoogleIDText = "not-a-valid-google-id"
+    XCTAssertFalse(editor.canSave)
+    editor.requestReconnectToBuiltInRelay()
+    XCTAssertFalse(editor.isRelayChanging)
+    editor.newGoogleIDText = ""
+    XCTAssertTrue(editor.canSave)
+
     // Requesting reconnect switches to the new built-in relay via the normal enrolled flow.
     editor.requestReconnectToBuiltInRelay()
     XCTAssertTrue(editor.isRelayChanging)

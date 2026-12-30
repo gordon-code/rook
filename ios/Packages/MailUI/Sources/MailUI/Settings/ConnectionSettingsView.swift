@@ -370,7 +370,7 @@ final class ConnectionSettingsEditor {
     "Wait for the current relay setup to finish before changing the relay address."
 
   func requestReconnectToBuiltInRelay() {
-    guard hasBuiltInRelayUpdate else { return }
+    guard hasBuiltInRelayUpdate, canSave else { return }
     relayAddressText = ""
     relayHealthError = nil
     wantsReconnectToBuiltIn = true
@@ -746,6 +746,7 @@ public struct ConnectionSettingsView: View {
       }
       Button("Cancel", role: .cancel) {
         editor.pendingRemoval = nil
+        editor.cancelRelaySwitch()
       }
     } message: { confirmation in
       Text(confirmation.message)
@@ -978,7 +979,7 @@ public struct ConnectionSettingsView: View {
             }
           }
           .buttonStyle(.borderless)
-          .disabled(editor.isCheckingRelay || editor.isRelayFlowRunning)
+          .disabled(!editor.canSave || editor.isCheckingRelay || editor.isRelayFlowRunning)
           .accessibilityIdentifier("relay-switch-to-built-in-button")
         }
       }
