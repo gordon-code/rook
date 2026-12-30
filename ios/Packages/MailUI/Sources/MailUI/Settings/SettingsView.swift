@@ -336,19 +336,7 @@ public struct SettingsView: View {
       }
       .onAppear {
         let isFirstAppearance = barkSnapshot == nil
-        let previousRelayHost = e2eeKeyRelayHost
-        refreshPushState()
-        // Later appearances must not discard a generated key that is not saved yet, unless the
-        // relay address changed (a key from another relay must never be reused).
-        if isFirstAppearance {
-          e2eeKey = barkSnapshot?.e2eeKey ?? ""
-          e2eeKeyRelayHost = barkSnapshot?.relayHost
-          barkDeliveryModeInput = appSettings.barkDeliveryMode
-        } else if barkSnapshot?.relayHost != previousRelayHost {
-          e2eeKey = barkSnapshot?.e2eeKey ?? ""
-          e2eeKeyRelayHost = barkSnapshot?.relayHost
-          isE2EEKeyRevealed = false
-        }
+        refreshPushStateResettingDraftIfRelayChanged(isFirstAppearance: isFirstAppearance)
         startAccountsObservation()
       }
       .onChange(of: scenePhase) { _, newPhase in
@@ -370,13 +358,7 @@ public struct SettingsView: View {
       ) { _ in
         // The first appearance loads the snapshot itself, along with the editable values.
         guard barkSnapshot != nil else { return }
-        let previousRelayHost = e2eeKeyRelayHost
-        refreshPushState()
-        if barkSnapshot?.relayHost != previousRelayHost {
-          e2eeKey = barkSnapshot?.e2eeKey ?? ""
-          e2eeKeyRelayHost = barkSnapshot?.relayHost
-          isE2EEKeyRevealed = false
-        }
+        refreshPushStateResettingDraftIfRelayChanged(isFirstAppearance: false)
       }
       .onChange(of: appSettings.autoAdvanceDirection) { _, newValue in
         var latest = AppSettings.load()
@@ -705,6 +687,23 @@ public struct SettingsView: View {
   private func refreshPushState() {
     appSettings = AppSettings.load()
     barkSnapshot = actions.onLoadBarkSnapshot()
+  }
+
+  /// Refreshes push state and clears any in-memory Bark secret/key draft if the active relay host
+  /// changed, so secrets typed for one relay are never submitted to another.
+  private func refreshPushStateResettingDraftIfRelayChanged(isFirstAppearance: Bool) {
+    let previousRelayHost = e2eeKeyRelayHost
+    refreshPushState()
+    if isFirstAppearance {
+      e2eeKey = barkSnapshot?.e2eeKey ?? ""
+      e2eeKeyRelayHost = barkSnapshot?.relayHost
+      barkDeliveryModeInput = appSettings.barkDeliveryMode
+    } else if barkSnapshot?.relayHost != previousRelayHost {
+      enrollSecret = ""
+      e2eeKey = barkSnapshot?.e2eeKey ?? ""
+      e2eeKeyRelayHost = barkSnapshot?.relayHost
+      isE2EEKeyRevealed = false
+    }
   }
 
   /// Keeps a secret on this iPhone's clipboard for one minute only.

@@ -1247,6 +1247,35 @@ final class RelayClientTests: XCTestCase {
       }
     }
 
+    // Cross-host 302 redirect with a Location header must be blocked and never followed.
+    let relayA = Self.relayA
+    let relayB = Self.relayB
+    let redirectedHosts = OSAllocatedUnfairLock<[String]>(initialState: [])
+    RelayMockURLProtocol.requestHandler = { request, _ in
+      let host = request.url?.host ?? ""
+      redirectedHosts.withLock { $0.append(host) }
+      if host == relayB {
+        let response = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 302,
+          httpVersion: nil,
+          headerFields: ["Location": "https://\(relayA)/health"]
+        )!
+        return (response, Data())
+      }
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: nil,
+        headerFields: ["Content-Type": "application/json"]
+      )!
+      return (response, Data(#"{"status":"ok","api":2}"#.utf8))
+    }
+    await assertThrows(.relayUnreachable) {
+      try await env.client.checkHealth(host: Self.relayB)
+    }
+    XCTAssertEqual(redirectedHosts.withLock { $0 }, [relayB])
+
     // Network error maps to relayUnreachable.
     RelayMockURLProtocol.requestHandler = { _, _ in
       throw URLError(.cannotConnectToHost)
@@ -1364,23 +1393,41 @@ final class RelayClientTests: XCTestCase {
     ) { error in
       XCTAssertEqual(error as? DeviceSignerError, .invalidRelayHost)
     }
-
-    // Stored record with uppercase (unnormalized) relayHost is cleared as invalid.
-    let uppercaseJSON = Data(#"{"deviceId":"dev-1","relayHost":"RELAY-A.ROOK.TEST"}"#.utf8)
-    try keychain.write(
-      uppercaseJSON,
-      service: KeychainStore.defaultService,
-      account: "rook.device_id.v1",
-      accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
-      synchronizable: false
-    )
-    XCTAssertNil(try signer.loadEnrollment())
-    XCTAssertNil(
-      try keychain.read(
-        service: KeychainStore.defaultService,
-        account: "rook.device_id.v1"
+    XCTAssertThrowsError(
+      try signer.saveEnrollment(
+        DeviceEnrollment(deviceId: "dev-1", relayHost: "relay.example.com")
       )
+    ) { error in
+      XCTAssertEqual(error as? DeviceSignerError, .invalidRelayHost)
+    }
+
+    // Valid uppercase host is normalized to lowercase on save.
+    try signer.saveEnrollment(
+      DeviceEnrollment(deviceId: "dev-1", relayHost: "RELAY-A.ROOK.TEST")
     )
+    XCTAssertEqual(try signer.loadEnrollment()?.relayHost, Self.relayA)
+
+    // Stored record with uppercase (unnormalized) relayHost or empty deviceId is cleared as invalid.
+    let invalidStoredRecords = [
+      Data(#"{"deviceId":"dev-1","relayHost":"RELAY-A.ROOK.TEST"}"#.utf8),
+      Data(#"{"deviceId":"","relayHost":"relay-a.rook.test"}"#.utf8),
+    ]
+    for payload in invalidStoredRecords {
+      try keychain.write(
+        payload,
+        service: KeychainStore.defaultService,
+        account: "rook.device_id.v1",
+        accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+        synchronizable: false
+      )
+      XCTAssertNil(try signer.loadEnrollment())
+      XCTAssertNil(
+        try keychain.read(
+          service: KeychainStore.defaultService,
+          account: "rook.device_id.v1"
+        )
+      )
+    }
   }
 
   func testConcurrentEnsureDeviceRegisteredRejectsDifferentPinnedHost() async throws {

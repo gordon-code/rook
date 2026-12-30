@@ -755,18 +755,32 @@ final class ConnectionSettingsEditorTests: XCTestCase {
 
     // 4. Mid-switch restart (app killed after unregister, before persist): re-opening unenrolled
     //    on the old saved host lets the user save the new healthy host cleanly.
+    var oldSaved = SavedConnectionSettings(relayAddress: try RelayAddress("relay-a.rook.test"))
+    oldSaved.save(to: defaults)
+    XCTAssertEqual(
+      SavedConnectionSettings.load(from: defaults).relayAddress?.host,
+      "relay-a.rook.test"
+    )
+    var checkedResumeHost: String?
+    var preparedResumeHost: String?
+    let resumeActions = RelaySwitchActions(
+      onCheckHealth: { host in await MainActor.run { checkedResumeHost = host } },
+      onPrepareRelayChange: { host in await MainActor.run { preparedResumeHost = host } }
+    )
     let resumedEditor = ConnectionSettingsEditor(
       snapshot: ConnectionSettingsSnapshot(
         builtIn: builtInWithRelay("relay-a.rook.test"),
-        saved: SavedConnectionSettings(relayAddress: try RelayAddress("relay-a.rook.test")),
+        saved: SavedConnectionSettings.load(from: defaults),
         hasAccounts: true,
         logins: [],
         enrolledRelayHost: nil
       )
     )
     resumedEditor.relayAddressText = "relay-b.rook.test"
-    let resumed = await resumedEditor.save(to: defaults, relayActions: retryActions)
+    let resumed = await resumedEditor.save(to: defaults, relayActions: resumeActions)
     XCTAssertTrue(resumed)
+    XCTAssertEqual(checkedResumeHost, "relay-b.rook.test")
+    XCTAssertEqual(preparedResumeHost, "relay-b.rook.test")
     XCTAssertEqual(
       SavedConnectionSettings.load(from: defaults).relayAddress?.host,
       "relay-b.rook.test"
@@ -798,6 +812,20 @@ final class ConnectionSettingsEditorTests: XCTestCase {
     XCTAssertEqual(enrolled.activeHost, "relay-old.rook.test")
     XCTAssertTrue(enrolled.canPurge)
     XCTAssertFalse(enrolled.hasRelayAddressMismatch)
+
+    // ConnectionSettingsEditor also suppresses built-in relay update & reconnect when unreadable.
+    let unreadableEditor = ConnectionSettingsEditor(
+      snapshot: ConnectionSettingsSnapshot(
+        builtIn: builtIn,
+        saved: unreadableSaved,
+        hasAccounts: true,
+        logins: [],
+        enrolledRelayHost: "relay-old.rook.test"
+      )
+    )
+    XCTAssertFalse(unreadableEditor.hasBuiltInRelayUpdate)
+    unreadableEditor.requestReconnectToBuiltInRelay()
+    XCTAssertFalse(unreadableEditor.isRelayChanging)
 
     // Enrolled with readable newer built-in address: show mismatch notice.
     let readable = BarkSettingsSnapshot.resolveRelayState(

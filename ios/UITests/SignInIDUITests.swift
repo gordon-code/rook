@@ -288,7 +288,7 @@ final class SignInIDUITests: XCTestCase {
     )
     app.buttons["Re-auth"].tap()
     XCTAssertTrue(app.buttons["Re-auth"].waitForNonExistence(timeout: limit))
-    XCTAssertFalse(app.alerts["Sign-In Incomplete"].exists)
+    XCTAssertFalse(app.alerts["Sign-In Incomplete"].waitForExistence(timeout: 2))
     XCTAssertFalse(app.buttons["Re-authorize"].exists)
   }
 
@@ -559,15 +559,7 @@ final class SignInIDUITests: XCTestCase {
     XCTAssertFalse(app.buttons["sign-in-ids-save-button"].isEnabled)
 
     // Unreachable host fails /health check with "No Rook relay answered at this address."
-    relayField.tap()
-    relayField.press(forDuration: 1.0)
-    if app.menuItems["Select All"].waitForExistence(timeout: 2) {
-      app.menuItems["Select All"].tap()
-      relayField.typeText("down.rook.test")
-    } else {
-      let deleteString = String(repeating: XCUIKeyboardKey.delete.rawValue, count: 30)
-      relayField.typeText(deleteString + "down.rook.test")
-    }
+    clearAndType("down.rook.test", into: relayField)
     let saveButton = app.buttons["sign-in-ids-save-button"]
     XCTAssertTrue(saveButton.isEnabled)
     saveButton.tap()
@@ -577,9 +569,7 @@ final class SignInIDUITests: XCTestCase {
     XCTAssertTrue(healthError.label.contains("No Rook relay answered at this address."))
 
     // Healthy host passes /health check and saves.
-    relayField.tap()
-    let clear = String(repeating: XCUIKeyboardKey.delete.rawValue, count: 20)
-    relayField.typeText(clear + "relay-b.rook.test")
+    clearAndType("relay-b.rook.test", into: relayField)
     saveButton.tap()
     XCTAssertTrue(app.buttons["settings-sign-in-ids-link"].waitForExistence(timeout: limit))
   }

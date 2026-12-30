@@ -129,6 +129,7 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
   @State private var accountsObservation: AnyDatabaseCancellable?
   @State private var threadsObservation: AnyDatabaseCancellable?
   @State private var draftsObservation: AnyDatabaseCancellable?
+  @State private var isPushDeviceRegistered = false
 
   public init(
     database: MailDatabase,
@@ -291,6 +292,9 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
           triggerSearch(query: trimmed)
         }
       }
+      .onChange(of: accounts) { _, _ in
+        refreshPushDeviceRegistration()
+      }
       .onChange(of: includeArchiveAndTrash) { _, _ in
         if isSearchActive {
           selectionStore.clear()
@@ -311,14 +315,21 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
         isPresented: $showSettingsSheet,
         onDismiss: {
           appSettings = AppSettings.load()
+          refreshPushDeviceRegistration()
         }
       ) {
         settingsSheet {
           showSettingsSheet = false
           appSettings = AppSettings.load()
+          refreshPushDeviceRegistration()
         }
       }
-      .sheet(isPresented: $showSignInIDsSheet) {
+      .sheet(
+        isPresented: $showSignInIDsSheet,
+        onDismiss: {
+          refreshPushDeviceRegistration()
+        }
+      ) {
         NavigationStack {
           ConnectionSettingsView(
             onLoadSnapshot: actions.signIn.onLoadConnectionSettings,
@@ -516,11 +527,18 @@ public struct InboxScreen<DetailView: View, ComposeSheetView: View, SettingsShee
     signInFlow.isRunning || isPushReauthInFlight
   }
 
+  private func refreshPushDeviceRegistration() {
+    let hasPushReauthCandidate = accounts.contains {
+      $0.authState == .active && $0.pushAuthState == .needsReauth
+    }
+    isPushDeviceRegistered = hasPushReauthCandidate && actions.isPushDeviceRegistered()
+  }
+
   @ViewBuilder
   private var reauthBanners: some View {
     let iosReauthAccounts = accounts.filter { $0.authState == .needsReauth }
     let pushReauthAccounts =
-      actions.isPushDeviceRegistered()
+      isPushDeviceRegistered
       ? accounts.filter { $0.authState == .active && $0.pushAuthState == .needsReauth }
       : []
 

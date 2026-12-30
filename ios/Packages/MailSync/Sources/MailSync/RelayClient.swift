@@ -533,7 +533,7 @@ public actor RelayClient {
     }
   }
 
-  public func unregisterDevice() async throws {
+  private func withUnregisterLock(_ body: () async throws -> Void) async throws {
     guard !hasActiveFlow else {
       throw RelayClientError.flowInProgress
     }
@@ -543,41 +543,40 @@ public actor RelayClient {
       isUnregistering = false
       activeFlowCount -= 1
     }
-    let enrollment = try deviceSigner.loadEnrollment()
-    if let enrollment {
-      do {
-        let (_, http) = try await sendSigned(
-          "DELETE",
-          "v1/devices/me",
-          expectedHost: enrollment.relayHost
-        )
-        guard http.statusCode == 200 else {
-          throw RelayClientError.httpError(http.statusCode)
+    try await body()
+  }
+
+  public func unregisterDevice() async throws {
+    try await withUnregisterLock {
+      let enrollment = try deviceSigner.loadEnrollment()
+      if let enrollment {
+        do {
+          let (_, http) = try await sendSigned(
+            "DELETE",
+            "v1/devices/me",
+            expectedHost: enrollment.relayHost
+          )
+          guard http.statusCode == 200 else {
+            throw RelayClientError.httpError(http.statusCode)
+          }
+        } catch RelayClientError.deviceNotRecognized {
+          // Already removed on the relay.
         }
-      } catch RelayClientError.deviceNotRecognized {
-        // Already removed on the relay.
       }
+      // An identity enrolled while the request was in flight must survive it.
+      guard try deviceSigner.loadEnrollment() == enrollment else { return }
+      try deviceSigner.clearSavedDeviceIdentity()
+      await disableAllAccountPush()
     }
-    // An identity enrolled while the request was in flight must survive it.
-    guard try deviceSigner.loadEnrollment() == enrollment else { return }
-    try deviceSigner.clearSavedDeviceIdentity()
-    await disableAllAccountPush()
   }
 
   /// Clears the local device identity and turns off push for all accounts without contacting the
   /// old relay. Used only when the old relay cannot be reached during a relay switch.
   public func forgetDeviceLocally() async throws {
-    guard !hasActiveFlow else {
-      throw RelayClientError.flowInProgress
+    try await withUnregisterLock {
+      try deviceSigner.clearSavedDeviceIdentity()
+      await disableAllAccountPush()
     }
-    activeFlowCount += 1
-    isUnregistering = true
-    defer {
-      isUnregistering = false
-      activeFlowCount -= 1
-    }
-    try deviceSigner.clearSavedDeviceIdentity()
-    await disableAllAccountPush()
   }
 
   // MARK: - Account Push Registration & Status

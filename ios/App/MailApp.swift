@@ -254,8 +254,12 @@ final class AppRuntime: ObservableObject {
     let builtIn = self.builtInSettings
     let relayClient = RelayClient(
       relayAddressProvider: {
-        EffectiveConnectionSettings(
-          saved: SavedConnectionSettings.load(),
+        let saved = SavedConnectionSettings.load()
+        guard saved.relayAddress != nil || !saved.hasUnreadableValues else {
+          return nil
+        }
+        return EffectiveConnectionSettings(
+          saved: saved,
           builtIn: builtIn
         ).relayAddress
       },
@@ -405,13 +409,12 @@ final class AppRuntime: ObservableObject {
         try await relayClient.checkHealth(host: host)
       },
       onPrepareRelayChange: { newHost in
-        let (_, purged) = keychainStore.loadOrPurgeBarkCredentials(
+        _ = Self.loadBarkCredentials(
           forRelayHost: newHost,
-          canPurge: true
+          canPurge: true,
+          keychainStore: keychainStore,
+          relayClient: relayClient
         )
-        if let purged {
-          relayClient?.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
-        }
       },
       onUnregisterOldRelay: {
         try await Self.removeDeviceAndCleanUp(
@@ -624,13 +627,12 @@ final class AppRuntime: ObservableObject {
             guard let enrolledHost = relayClient.enrolledRelayHost() else {
               throw RelayClientError.barkNotConfigured
             }
-            let (credentials, purged) = keychainStore.loadOrPurgeBarkCredentials(
+            let credentials = Self.loadBarkCredentials(
               forRelayHost: enrolledHost,
-              canPurge: true
+              canPurge: true,
+              keychainStore: keychainStore,
+              relayClient: relayClient
             )
-            if let purged {
-              relayClient.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
-            }
             guard let credentials else {
               throw RelayClientError.barkNotConfigured
             }
@@ -669,13 +671,12 @@ final class AppRuntime: ObservableObject {
           guard let enrolledHost = relayClient.enrolledRelayHost() else {
             throw RelayClientError.barkNotConfigured
           }
-          let (credentials, purged) = keychainStore.loadOrPurgeBarkCredentials(
+          let credentials = Self.loadBarkCredentials(
             forRelayHost: enrolledHost,
-            canPurge: true
+            canPurge: true,
+            keychainStore: keychainStore,
+            relayClient: relayClient
           )
-          if let purged {
-            relayClient.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
-          }
           guard credentials != nil else {
             throw RelayClientError.barkNotConfigured
           }
@@ -796,6 +797,22 @@ final class AppRuntime: ObservableObject {
     settings.save()
   }
 
+  private nonisolated static func loadBarkCredentials(
+    forRelayHost host: String?,
+    canPurge: Bool,
+    keychainStore: KeychainStore,
+    relayClient: RelayClient?
+  ) -> BarkCredentials? {
+    let (credentials, purged) = keychainStore.loadOrPurgeBarkCredentials(
+      forRelayHost: host,
+      canPurge: canPurge
+    )
+    if let purged {
+      relayClient?.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
+    }
+    return credentials
+  }
+
   private nonisolated static func barkSnapshot(
     relayClient: RelayClient?,
     keychainStore: KeychainStore,
@@ -808,13 +825,12 @@ final class AppRuntime: ObservableObject {
       saved: saved,
       builtIn: builtInSettings
     )
-    let (credentials, purged) = keychainStore.loadOrPurgeBarkCredentials(
+    let credentials = loadBarkCredentials(
       forRelayHost: relayState.activeHost,
-      canPurge: relayState.canPurge
+      canPurge: relayState.canPurge,
+      keychainStore: keychainStore,
+      relayClient: relayClient
     )
-    if let purged {
-      relayClient?.recordRetiredBarkKey(purged.e2eeKey, fromRelayHost: purged.relayHost)
-    }
 
     let address: URL? =
       if let enrolledHost, let credentials {

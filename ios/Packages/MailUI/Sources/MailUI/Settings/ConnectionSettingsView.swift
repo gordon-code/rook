@@ -125,7 +125,6 @@ final class ConnectionSettingsEditor {
 
   struct UnreachableOldRelayPrompt: Equatable {
     let oldHost: String
-    let newHost: String?
 
     var message: String {
       "The old relay (\(oldHost)) could not be reached. It can still read mail metadata for up to 30 more days. You can remove Rook's access in your Google or Microsoft account right away."
@@ -467,10 +466,7 @@ final class ConnectionSettingsEditor {
         relayHealthError = message
         return false
       } catch {
-        unreachableOldRelay = UnreachableOldRelayPrompt(
-          oldHost: enrolledHost,
-          newHost: targetRelayAddress?.host
-        )
+        unreachableOldRelay = UnreachableOldRelayPrompt(oldHost: enrolledHost)
         return false
       }
 
@@ -945,30 +941,19 @@ public struct ConnectionSettingsView: View {
       }
 
       if let builtInRelay = editor.builtIn.relayAddress {
-        Group {
-          if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 4) {
-              Text(verbatim: builtInRelay.host)
-                .font(.footnote.monospaced())
-                .fixedSize(horizontal: false, vertical: true)
-              Text("Built in")
-                .font(.caption2.weight(.medium))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(.secondary.opacity(0.15), in: Capsule())
-            }
-          } else {
-            HStack(spacing: 6) {
-              Text(verbatim: builtInRelay.host)
-                .font(.footnote.monospaced())
-                .fixedSize(horizontal: false, vertical: true)
-              Text("Built in")
-                .font(.caption2.weight(.medium))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(.secondary.opacity(0.15), in: Capsule())
-            }
-          }
+        let layout =
+          dynamicTypeSize.isAccessibilitySize
+          ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+          : AnyLayout(HStackLayout(spacing: 6))
+        layout {
+          Text(verbatim: builtInRelay.host)
+            .font(.footnote.monospaced())
+            .fixedSize(horizontal: false, vertical: true)
+          Text("Built in")
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.secondary.opacity(0.15), in: Capsule())
         }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("relay-built-in-row")
