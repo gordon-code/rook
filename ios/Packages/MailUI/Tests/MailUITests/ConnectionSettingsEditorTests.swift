@@ -774,6 +774,7 @@ final class ConnectionSettingsEditorTests: XCTestCase {
       confirmedRelaySwitch: true
     )
     XCTAssertTrue(retried)
+    XCTAssertNil(editor.relayHealthError)
     XCTAssertNil(editor.enrolledRelayHost)
     XCTAssertEqual(
       SavedConnectionSettings.load(from: defaults).relayAddress?.host,

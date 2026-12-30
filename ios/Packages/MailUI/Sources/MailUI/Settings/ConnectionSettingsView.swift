@@ -384,6 +384,7 @@ final class ConnectionSettingsEditor {
 
   private func failRelaySwitch(_ message: String) -> Bool {
     relayHealthError = message
+    pendingRelaySwitch = nil
     unreachableOldRelay = nil
     wantsReconnectToBuiltIn = false
     return false
@@ -431,6 +432,8 @@ final class ConnectionSettingsEditor {
       return true
     }
 
+    relayHealthError = nil
+
     if await relayActions.isFlowRunning() {
       return failRelaySwitch(Self.flowInProgressMessage)
     }
@@ -454,6 +457,8 @@ final class ConnectionSettingsEditor {
         return false
       }
       pendingRelaySwitch = nil
+
+      relayHealthError = nil
 
       if await relayActions.isFlowRunning() {
         return failRelaySwitch(Self.flowInProgressMessage)
@@ -502,6 +507,8 @@ final class ConnectionSettingsEditor {
   ) async -> Bool {
     guard enrolledRelayHost != nil else { return false }
     guard let prepared = prepareIDSave(confirmedMicrosoftRemoval: true) else { return false }
+
+    relayHealthError = nil
 
     if await relayActions.isFlowRunning() {
       return failRelaySwitch(Self.flowInProgressMessage)
