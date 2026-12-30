@@ -661,6 +661,25 @@ final class ConnectionSettingsEditorTests: XCTestCase {
     editor.newGoogleIDText = ""
     XCTAssertTrue(editor.canSave)
 
+    // A failed /health during built-in reconnect disarms wantsReconnectToBuiltIn so a later
+    // unrelated sign-in ID save succeeds without re-attempting the relay switch.
+    let failingHealthActions = RelaySwitchActions(
+      onCheckHealth: { _ in throw URLError(.cannotConnectToHost) }
+    )
+    editor.requestReconnectToBuiltInRelay()
+    XCTAssertTrue(editor.isRelayChanging)
+    let failedReconnect = await editor.save(to: defaults, relayActions: failingHealthActions)
+    XCTAssertFalse(failedReconnect)
+    XCTAssertEqual(editor.relayHealthError, "No Rook relay answered at this address.")
+    XCTAssertFalse(editor.isRelayChanging)
+    editor.newGoogleIDText = ""
+    let savedAfterHealthFailure = await editor.save(
+      to: defaults,
+      relayActions: failingHealthActions
+    )
+    XCTAssertTrue(savedAfterHealthFailure)
+    XCTAssertEqual(editor.enrolledRelayHost, "relay-old.rook.test")
+
     // Requesting reconnect switches to the new built-in relay via the normal enrolled flow.
     editor.requestReconnectToBuiltInRelay()
     XCTAssertTrue(editor.isRelayChanging)

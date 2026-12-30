@@ -382,6 +382,13 @@ final class ConnectionSettingsEditor {
     wantsReconnectToBuiltIn = false
   }
 
+  private func failRelaySwitch(_ message: String) -> Bool {
+    relayHealthError = message
+    unreachableOldRelay = nil
+    wantsReconnectToBuiltIn = false
+    return false
+  }
+
   /// Saves synchronously when the relay address is not changing. Kept for tests that only edit IDs.
   @discardableResult
   func save(
@@ -425,8 +432,7 @@ final class ConnectionSettingsEditor {
     }
 
     if await relayActions.isFlowRunning() {
-      relayHealthError = Self.flowInProgressMessage
-      return false
+      return failRelaySwitch(Self.flowInProgressMessage)
     }
 
     if let newHost = targetRelayAddress?.host {
@@ -435,8 +441,7 @@ final class ConnectionSettingsEditor {
       do {
         try await relayActions.onCheckHealth(newHost)
       } catch {
-        relayHealthError = "No Rook relay answered at this address."
-        return false
+        return failRelaySwitch("No Rook relay answered at this address.")
       }
     }
 
@@ -451,8 +456,7 @@ final class ConnectionSettingsEditor {
       pendingRelaySwitch = nil
 
       if await relayActions.isFlowRunning() {
-        relayHealthError = Self.flowInProgressMessage
-        return false
+        return failRelaySwitch(Self.flowInProgressMessage)
       }
 
       isCheckingRelay = true
@@ -460,11 +464,9 @@ final class ConnectionSettingsEditor {
       do {
         try await relayActions.onUnregisterOldRelay()
       } catch RelaySwitchError.flowInProgress {
-        relayHealthError = Self.flowInProgressMessage
-        return false
+        return failRelaySwitch(Self.flowInProgressMessage)
       } catch RelaySwitchError.localCleanupFailed(let message) {
-        relayHealthError = message
-        return false
+        return failRelaySwitch(message)
       } catch {
         unreachableOldRelay = UnreachableOldRelayPrompt(oldHost: enrolledHost)
         return false
@@ -502,9 +504,7 @@ final class ConnectionSettingsEditor {
     guard let prepared = prepareIDSave(confirmedMicrosoftRemoval: true) else { return false }
 
     if await relayActions.isFlowRunning() {
-      relayHealthError = Self.flowInProgressMessage
-      unreachableOldRelay = nil
-      return false
+      return failRelaySwitch(Self.flowInProgressMessage)
     }
 
     isCheckingRelay = true
@@ -512,8 +512,7 @@ final class ConnectionSettingsEditor {
     do {
       try await relayActions.onForgetOldRelayLocally()
     } catch {
-      relayHealthError = error.localizedDescription
-      return false
+      return failRelaySwitch(error.localizedDescription)
     }
 
     unreachableOldRelay = nil
