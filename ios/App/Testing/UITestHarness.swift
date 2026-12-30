@@ -240,7 +240,10 @@
       // Not through `tokenManager`, which would report the account as signed in.
       try keychainStore.saveTokenBundle(gmailBundle, provider: .gmail)
       try await tokenManager.storeTokens(graphBundle, for: graphAccount)
-      if let enrolledHost = argument("-UITestEnrolledRelay") {
+      let enrolledHost =
+        argument("-UITestEnrolledRelay")
+        ?? (gmailPushState == .needsReauth ? "relay-a.rook.test" : nil)
+      if let enrolledHost {
         let signer = DeviceSigner(
           keyBacking: InMemoryDeviceKeyBacking(),
           keychainBacking: deviceKeychainBacking

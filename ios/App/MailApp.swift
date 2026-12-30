@@ -930,7 +930,7 @@ final class AppRuntime: ObservableObject {
     await outboxProcessor?.resumeAfterReauth(accountId: account.id)
 
     var pushError: (any Error)?
-    if account.pushAuthState == .needsReauth, let relayClient {
+    if account.pushAuthState == .needsReauth, let relayClient, relayClient.isDeviceRegistered() {
       do {
         try await relayClient.withActiveFlow { relayHost in
           let handoff = try await pkceAuthSession.requestWorkerMetadataConsent(
