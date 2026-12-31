@@ -22,7 +22,7 @@ import {
   parseAndVerifyGraphWebhook,
 } from "./providers/graph";
 import { RELAY_API_LEVEL, relayInfoResponse } from "./relayInfo";
-import type { Env } from "./types";
+import type { Env, ProviderKind } from "./types";
 
 export { ApnsAuthDO, UserRelayDO };
 
@@ -216,12 +216,35 @@ function getClientRateLimitKey(request: Request, prefix: string): string {
   return `${prefix}:${ip}`;
 }
 
-function runInBackground(ctx: ExecutionContext | undefined, task: Promise<unknown>): Promise<void> | void {
-  if (ctx) {
-    ctx.waitUntil(task);
-    return;
+/**
+ * Waits until every target device has taken its webhook. Returns 503 only when every target fails
+ * (including single-device webhooks), so a single broken device in a multi-device fan-out or batch
+ * cannot amplify provider retries onto healthy devices.
+ */
+async function dispatchWebhook(
+  ctx: ExecutionContext | undefined,
+  provider: ProviderKind,
+  path: string,
+  tasks: Promise<void>[],
+): Promise<Response | null> {
+  const dispatch = Promise.allSettled(tasks);
+  // The other devices still get theirs when the provider hangs up early.
+  ctx?.waitUntil(dispatch);
+  const failed = (await dispatch).filter((result) => result.status === "rejected");
+  const allFailed = tasks.length > 0 && failed.length === tasks.length;
+  for (const { reason } of failed) {
+    logSecurityEvent({
+      event: "webhook_dispatch_failed",
+      outcome: "error",
+      reason: reason instanceof Error ? reason.message : "dispatch_error",
+      provider,
+      path,
+      statusCode: allFailed ? 503 : undefined,
+    });
   }
-  return task.then(() => undefined);
+  return allFailed
+    ? Response.json({ error: "service_unavailable" }, { status: 503 })
+    : null;
 }
 
 export default {
@@ -443,7 +466,10 @@ export default {
         .all<{ device_id: string; account_id: string }>();
 
       if (routes.results.length > 0) {
-        const dispatch = Promise.allSettled(
+        const failure = await dispatchWebhook(
+          ctx,
+          "gmail",
+          url.pathname,
           routes.results.map((route) => {
             const stub = env.USER_RELAY_DO.get(
               env.USER_RELAY_DO.idFromName(route.device_id),
@@ -456,7 +482,9 @@ export default {
             );
           }),
         );
-        await runInBackground(ctx, dispatch);
+        if (failure) {
+          return failure;
+        }
       }
 
       return new Response(null, { status: 204 });
@@ -488,13 +516,16 @@ export default {
       }
 
       if (parsed.items.length > 0) {
-        const dispatch = Promise.allSettled(
+        const failure = await dispatchWebhook(
+          ctx,
+          "graph",
+          url.pathname,
           parsed.items.map((item) => {
             const stub = env.USER_RELAY_DO.get(
               env.USER_RELAY_DO.idFromName(item.deviceId),
             );
             if (isLifecycle && item.lifecycleEvent) {
-              return stub.handleGraphLifecycle(
+              return stub.enqueueGraphLifecycle(
                 item.accountId,
                 item.lifecycleEvent,
                 item.subscriptionId,
@@ -510,7 +541,9 @@ export default {
             );
           }),
         );
-        await runInBackground(ctx, dispatch);
+        if (failure) {
+          return failure;
+        }
       }
 
       return new Response(null, { status: 202 });
