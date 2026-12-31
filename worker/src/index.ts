@@ -217,8 +217,9 @@ function getClientRateLimitKey(request: Request, prefix: string): string {
 }
 
 /**
- * Waits until every device has taken its webhook. If one could not, the 503 makes the provider send
- * the webhook again, which is harmless for the devices that already have it.
+ * Waits until every target device has taken its webhook. Returns 503 only when every target fails
+ * (including single-device webhooks), so a single broken device in a multi-device fan-out or batch
+ * cannot amplify provider retries onto healthy devices.
  */
 async function dispatchWebhook(
   ctx: ExecutionContext | undefined,
@@ -230,6 +231,7 @@ async function dispatchWebhook(
   // The other devices still get theirs when the provider hangs up early.
   ctx?.waitUntil(dispatch);
   const failed = (await dispatch).filter((result) => result.status === "rejected");
+  const allFailed = tasks.length > 0 && failed.length === tasks.length;
   for (const { reason } of failed) {
     logSecurityEvent({
       event: "webhook_dispatch_failed",
@@ -237,10 +239,10 @@ async function dispatchWebhook(
       reason: reason instanceof Error ? reason.message : "dispatch_error",
       provider,
       path,
-      statusCode: 503,
+      statusCode: allFailed ? 503 : undefined,
     });
   }
-  return failed.length > 0
+  return allFailed
     ? Response.json({ error: "service_unavailable" }, { status: 503 })
     : null;
 }
@@ -523,7 +525,7 @@ export default {
               env.USER_RELAY_DO.idFromName(item.deviceId),
             );
             if (isLifecycle && item.lifecycleEvent) {
-              return stub.handleGraphLifecycle(
+              return stub.enqueueGraphLifecycle(
                 item.accountId,
                 item.lifecycleEvent,
                 item.subscriptionId,

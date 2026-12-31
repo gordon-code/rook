@@ -1166,11 +1166,13 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
 
     // Simulate invalid_grant on refresh -> status becomes reauth_required, unread_count 7 retained
     shouldFailInvalidGrant = true;
-    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+    await runInDurableObject(stub, async (instance: UserRelayDO, state: DurableObjectState) => {
       await instance.scheduleWebhookDebounce("acc-graph", 0, Date.now());
       await instance.runAlarmCycle(Date.now() + 100);
       expect(instance.computeTotalBadge()).toBe(7);
       expect(instance.getAccountForTest("acc-graph")?.enc_refresh_token).toBe("");
+      expect(instance.getAccountForTest("acc-graph")?.debounce_due_at).toBeNull();
+      expect(await state.storage.getAlarm()).toBeNull();
     });
 
     const statusRes = await worker.fetch(
@@ -1473,7 +1475,10 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
       expect(instance.getAccountForTest("acc-odata")?.unread_count).toBe(14);
     });
 
-    // 3. End-to-end POST /webhooks/graph/lifecycle with subscriptionRemoved recreates subscription
+    // 3. End-to-end POST /webhooks/graph/lifecycle with subscriptionRemoved enqueues renewal
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      await configureBark(instance, dev.deviceId);
+    });
     const lifeCtx = createExecutionContext();
     const lifeRes = await worker.fetch(
       new Request("https://dev-relay.example.com/webhooks/graph/lifecycle", {
@@ -1493,7 +1498,10 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     );
     await waitOnExecutionContext(lifeCtx);
     expect(lifeRes.status).toBe(202);
-    await runInDurableObject(stub, (instance: UserRelayDO) => {
+    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+      if (instance.getAccountForTest("acc-odata")?.subscription_id === null) {
+        await instance.runAlarmCycle(Date.now());
+      }
       expect(instance.getAccountForTest("acc-odata")?.subscription_id).toBe("sub-odata-2");
     });
   });
@@ -1612,7 +1620,7 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     });
 
     const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(dev.deviceId));
-    await runInDurableObject(stub, async (instance: UserRelayDO) => {
+    await runInDurableObject(stub, async (instance: UserRelayDO, state: DurableObjectState) => {
       instance.setDeviceIdForTest(dev.deviceId);
       instance.seedAccountForTest({
         accountId: "acc-scope",
@@ -1633,6 +1641,8 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
       expect(acct?.enc_refresh_token).toBe("");
       expect(acct?.unread_count).toBe(12);
       expect(acct?.renewal_retry_after).toBeNull();
+      expect(acct?.debounce_due_at).toBeNull();
+      expect(await state.storage.getAlarm()).toBeNull();
     });
 
     expect(revokedBodies.some((b) => b.includes("token=rt-scope-esc"))).toBe(true);
@@ -2334,7 +2344,7 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
     });
   });
 
-  it("answers 503 when a webhook cannot be handed to its device, so the provider sends it again", async () => {
+  it("answers 503 only when every target device fails to take a webhook", async () => {
     resetGoogleJwksCacheForTest();
     const { privateKey, publicJwk } = await generateRsaTestKeyPair("kid-dispatch");
     vi.spyOn(globalThis, "fetch").mockImplementation(() =>
@@ -2368,7 +2378,14 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
       insertRoute.bind("dev-broken", "acc-ms", "graph", "sub-broken", await sha256Hex("state")),
     ]);
 
-    let broken = true;
+    const logged: Record<string, unknown>[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      if (typeof line === "string" && line.startsWith("{")) {
+        logged.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    let failing = new Set<string>();
     const handled: string[] = [];
     const fakeEnv = {
       ...typedEnv,
@@ -2377,14 +2394,14 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
         get: (name: string) => {
           const handle = () => {
             handled.push(name);
-            return broken && name === "dev-broken"
+            return failing.has(name)
               ? Promise.reject(new Error("storage_down"))
               : Promise.resolve();
           };
           return {
             processGmailWebhook: handle,
             scheduleWebhookDebounce: handle,
-            handleGraphLifecycle: handle,
+            enqueueGraphLifecycle: handle,
           };
         },
       },
@@ -2411,9 +2428,14 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
       ["/webhooks/graph", { value: graphItems }, 202],
       ["/webhooks/graph/lifecycle", { value: graphItems }, 202],
     ] as const) {
-      for (const status of [503, okStatus]) {
-        broken = status === 503;
+      for (const [devices, expectedStatus, expectedLogs] of [
+        [[], okStatus, 0],
+        [["dev-broken"], okStatus, 1],
+        [["dev-broken", "dev-ok"], 503, 2],
+      ] as const) {
+        failing = new Set(devices);
         handled.length = 0;
+        logged.length = 0;
         const ctx = createExecutionContext();
         const res = await worker.fetch(
           new Request(`https://dev-relay.example.com${path}`, {
@@ -2425,8 +2447,13 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
           ctx,
         );
         await waitOnExecutionContext(ctx);
-        expect([path, res.status]).toEqual([path, status]);
+        expect([path, devices.length, res.status]).toEqual([path, devices.length, expectedStatus]);
         expect(handled.sort()).toEqual(["dev-broken", "dev-ok"]);
+        const dispatchErrors = logged.filter((e) => e.event === "webhook_dispatch_failed");
+        expect(dispatchErrors).toHaveLength(expectedLogs);
+        for (const entry of dispatchErrors) {
+          expect(entry.statusCode).toBe(expectedStatus === 503 ? 503 : undefined);
+        }
       }
     }
   });
@@ -2485,26 +2512,197 @@ describe("graph provider, validation handshake, lifecycle, conflicts, invalid_gr
       expect(instance.getAccountForTest("acct")?.debounce_due_at).toBe(failedMs + 900_000);
       expect(await state.storage.getAlarm()).toBe(failedMs + 900_000);
 
-      // Still due while the refresh runs, and a webhook that arrives meanwhile keeps its own refresh
+      // A webhook arriving during a failing refresh keeps its own sooner due time
       const retryMs = failedMs + 900_000;
       refresh = async () => {
-        expect(instance.getAccountForTest("acct")?.debounce_due_at).toBe(retryMs);
         await instance.scheduleWebhookDebounce("acct", 400, retryMs);
-        return 9;
+        throw new Error("transient_provider_500");
       };
       await instance.runAlarmCycle(retryMs);
+      expect(instance.getAccountForTest("acct")?.debounce_due_at).toBe(retryMs + 400);
+      expect(await state.storage.getAlarm()).toBe(retryMs + 400);
+
+      // Still due while the refresh runs, and a webhook that arrives meanwhile keeps its own refresh
+      const nextMs = retryMs + 400;
+      refresh = async () => {
+        expect(instance.getAccountForTest("acct")?.debounce_due_at).toBe(nextMs);
+        await instance.scheduleWebhookDebounce("acct", 400, nextMs);
+        return 9;
+      };
+      await instance.runAlarmCycle(nextMs);
       expect(instance.getAccountForTest("acct")).toMatchObject({
         unread_count: 9,
-        debounce_due_at: retryMs + 400,
+        debounce_due_at: nextMs + 400,
       });
 
       refresh = () => Promise.resolve(10);
-      await instance.runAlarmCycle(retryMs + 400);
+      await instance.runAlarmCycle(nextMs + 400);
       expect(instance.getAccountForTest("acct")).toMatchObject({
         unread_count: 10,
         debounce_due_at: null,
+        refresh_retry_count: 0,
       });
       expect(await state.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it("backs off and caps failed webhook refreshes, and clears them when push is turned off", async () => {
+    const nowMs = Date.now() + 86_400_000;
+    await withAccount({ lastHistoryId: "5" }, nowMs / 1000, async (instance, state) => {
+      instance.setProviderHooksForTest({
+        refreshUnreadCount: () => Promise.reject(new Error("persistent_provider_500")),
+      });
+      await instance.processGmailWebhook("acct", "6", nowMs);
+
+      let cursorMs = nowMs + 400;
+      const expectedDelays = [
+        900_000,
+        1_800_000,
+        3_600_000,
+        7_200_000,
+        14_400_000,
+        28_800_000,
+      ];
+      for (const delay of expectedDelays) {
+        await instance.runAlarmCycle(cursorMs);
+        expect(instance.getAccountForTest("acct")?.debounce_due_at).toBe(cursorMs + delay);
+        cursorMs += delay;
+      }
+
+      // After the 6th retry fails, stop waking the DO until cron or a new webhook arrives
+      await instance.runAlarmCycle(cursorMs);
+      expect(instance.getAccountForTest("acct")).toMatchObject({
+        debounce_due_at: null,
+        refresh_retry_count: 0,
+      });
+      expect(await state.storage.getAlarm()).toBeNull();
+
+      // Overlapping runAlarmCycle calls re-check debounce_due_at inside serializeAccountOp
+      let refreshCalls = 0;
+      let releaseRefresh!: () => void;
+      const refreshGate = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      instance.setProviderHooksForTest({
+        refreshUnreadCount: async () => {
+          refreshCalls += 1;
+          await refreshGate;
+          return 4;
+        },
+      });
+      await instance.scheduleWebhookDebounce("acct", 400, cursorMs);
+      const firstCycle = instance.runAlarmCycle(cursorMs + 400);
+      const overlappingCycle = instance.runAlarmCycle(cursorMs + 450);
+      releaseRefresh();
+      await Promise.all([firstCycle, overlappingCycle]);
+      expect(refreshCalls).toBe(1);
+      expect(instance.getAccountForTest("acct")).toMatchObject({
+        unread_count: 4,
+        debounce_due_at: null,
+        refresh_retry_count: 0,
+      });
+
+      // Turning push off clears any pending retry count/due time and ignores new debounces while paused
+      instance.setProviderHooksForTest({
+        refreshUnreadCount: () => Promise.reject(new Error("persistent_provider_500")),
+      });
+      await instance.scheduleWebhookDebounce("acct", 400, cursorMs + 500);
+      await instance.runAlarmCycle(cursorMs + 900);
+      expect(instance.getAccountForTest("acct")).toMatchObject({
+        debounce_due_at: cursorMs + 900 + 900_000,
+        refresh_retry_count: 1,
+      });
+      await instance.clearBarkConfig("dev-pause", Math.floor((cursorMs + 900) / 1000));
+      expect(instance.getAccountForTest("acct")).toMatchObject({
+        debounce_due_at: null,
+        refresh_retry_count: 0,
+      });
+
+      await instance.scheduleWebhookDebounce("acct", 400, cursorMs + 1000);
+      expect(instance.getAccountForTest("acct")?.debounce_due_at).toBeNull();
+    });
+  });
+
+  it("does not regress last_history_id when a higher Gmail webhook finishes during scheduling", async () => {
+    const nowMs = Date.now() + 86_400_000;
+    await withAccount({ lastHistoryId: "5" }, nowMs / 1000, async (instance) => {
+      const original = instance.scheduleWebhookDebounce.bind(instance);
+      let injected = false;
+      vi.spyOn(instance, "scheduleWebhookDebounce").mockImplementation(
+        async (accountId, delayMs, tsMs, deviceId) => {
+          await original(accountId, delayMs, tsMs, deviceId);
+          if (!injected) {
+            injected = true;
+            await instance.processGmailWebhook(accountId, "10", (tsMs ?? nowMs) + 1, deviceId);
+          }
+        },
+      );
+
+      await instance.processGmailWebhook("acct", "6", nowMs);
+      expect(instance.getAccountForTest("acct")?.last_history_id).toBe("10");
+    });
+  });
+
+  it("enqueues Graph lifecycle events locally and preserves subscriptionRemoved across an in-flight renewal", async () => {
+    const nowSec = Math.floor(Date.now() / 1000) + 86_400;
+    const account = {
+      provider: "graph",
+      subscriptionId: "sub-1",
+      watchExpiresAt: nowSec + 4 * 86_400,
+    } as const;
+    await withAccount(account, nowSec, async (instance, state) => {
+      // Mismatched subscriptionId is a no-op
+      await instance.enqueueGraphLifecycle("acct", "missed", "sub-other", nowSec);
+      expect(instance.getAccountForTest("acct")?.debounce_due_at).toBeNull();
+
+      // missed schedules debounce without calling provider APIs
+      await instance.enqueueGraphLifecycle("acct", "missed", "sub-1", nowSec);
+      expect(instance.getAccountForTest("acct")?.debounce_due_at).toBe(nowSec * 1000 + 400);
+
+      // reauthorizationRequired marks watch ended while preserving subscription_id
+      await instance.enqueueGraphLifecycle("acct", "reauthorizationRequired", "sub-1", nowSec);
+      expect(instance.getAccountForTest("acct")).toMatchObject({
+        subscription_id: "sub-1",
+        watch_expires_at: nowSec,
+        renewal_retry_after: null,
+      });
+      expect(await state.storage.getAlarm()).toBe(nowSec * 1000);
+
+      // A concurrent subscriptionRemoved during an in-flight PATCH renewal is not overwritten
+      instance.setProviderHooksForTest({
+        renewAccountWatch: async () => {
+          await instance.enqueueGraphLifecycle("acct", "subscriptionRemoved", "sub-1", nowSec);
+          return { watchExpiresAt: nowSec + 3 * 86_400 };
+        },
+      });
+      const renewed = await instance.renewIfDue(nowSec);
+      expect(renewed).toBe(0);
+      expect(instance.getAccountForTest("acct")).toMatchObject({
+        subscription_id: null,
+        lookup_key: "",
+        client_state_hash: null,
+        watch_expires_at: nowSec,
+      });
+    });
+  });
+
+  it("migrates a pre-existing DO accounts table missing refresh_retry_count", async () => {
+    const nowSec = Math.floor(Date.now() / 1000) + 86_400;
+    await withAccount({ lastHistoryId: "5" }, nowSec, (instance, state) => {
+      state.storage.sql.exec("ALTER TABLE accounts DROP COLUMN refresh_retry_count");
+      const beforeCols = state.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(accounts)")
+        .toArray();
+      expect(beforeCols.some((c) => c.name === "refresh_retry_count")).toBe(false);
+
+      (instance as unknown as { ensureSchema: () => void }).ensureSchema();
+
+      const afterCols = state.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(accounts)")
+        .toArray();
+      expect(afterCols.some((c) => c.name === "refresh_retry_count")).toBe(true);
+      expect(instance.getAccountForTest("acct")?.refresh_retry_count).toBe(0);
+      return Promise.resolve();
     });
   });
 
@@ -3168,7 +3366,10 @@ describe("failed push setup", () => {
 
   describe("when an Outlook account is enrolled again", () => {
     /** Enrolls, then enrolls again with these answers to the attempts to create a subscription. */
-    async function enrollAgain(answers: Answer[]) {
+    async function enrollAgain(
+      answers: Answer[],
+      deleteAnswer: Answer = () => new Response(null, { status: 204 }),
+    ) {
       mockProviders({});
       const first = await enroll("graph");
       expect(first.status).toBe(200);
@@ -3189,9 +3390,12 @@ describe("failed push setup", () => {
           const [input, init] = vi.mocked(globalThis.fetch).mock.lastCall ?? [""];
           const id = getUrl(input).slice(SUBSCRIPTIONS.length + 1);
           requests.push(`${init?.method ?? "GET"} ${id}`.trim());
-          return init?.method === "POST"
-            ? (answers.shift() ?? errorAnswer(500))()
-            : new Response(null, { status: init?.method === "DELETE" ? 204 : 404 });
+          if (init?.method === "POST") {
+            return (answers.shift() ?? errorAnswer(500))();
+          }
+          return init?.method === "DELETE"
+            ? deleteAnswer()
+            : new Response(null, { status: 404 });
         },
       });
       const second = await enroll("graph", first.device);
@@ -3224,6 +3428,84 @@ describe("failed push setup", () => {
       expect(status).toBe(200);
       expect(requests).toEqual(["POST", `DELETE ${OLD_SUBSCRIPTION}`, "POST"]);
       expect(logs).toEqual([]);
+    });
+
+    it("keeps the old subscription and skips retry when 409 cleanup delete fails", async () => {
+      const { status, stub, accountId, requests } = await enrollAgain(
+        [errorAnswer(409)],
+        errorAnswer(403),
+      );
+      expect(status).toBe(502);
+      expect(requests).toEqual(["POST", `DELETE ${OLD_SUBSCRIPTION}`]);
+      await runInDurableObject(stub, (instance: UserRelayDO) => {
+        const account = instance.getAccountForTest(accountId);
+        expect(account?.subscription_id).toBe(OLD_SUBSCRIPTION);
+        expect(account?.lookup_key).toBe(OLD_SUBSCRIPTION);
+        expect(account?.watch_expires_at).toBeGreaterThan(Date.now() / 1000 + 86_400);
+      });
+      expect(loggedLines()).toEqual([
+        {
+          type: "security_audit",
+          event: "provider_cleanup_failed",
+          outcome: "error",
+          provider: "graph",
+          step: "subscription_delete",
+          reason: "forbidden",
+          providerStatus: 403,
+        },
+        setupLine("graph", "subscription", "already_exists", 409),
+      ]);
+    });
+
+    it("still deletes the old subscription when syncing the new route to D1 fails", async () => {
+      mockProviders({});
+      const first = await enroll("graph");
+      expect(first.status).toBe(200);
+      const { deviceId } = first.device;
+      const stub = typedEnv.USER_RELAY_DO.get(typedEnv.USER_RELAY_DO.idFromName(deviceId));
+      await runInDurableObject(stub, async (instance: UserRelayDO) => {
+        instance.setPushClientForTest({
+          sendBadgePush: () => Promise.resolve({ status: "ok" }),
+        });
+        await configureBark(instance, deviceId);
+      });
+      logs.length = 0;
+      vi.mocked(globalThis.fetch).mockRestore();
+
+      const requests: string[] = [];
+      mockProviders({
+        [SUBSCRIPTIONS]: () => {
+          const [input, init] = vi.mocked(globalThis.fetch).mock.lastCall ?? [""];
+          const id = getUrl(input).slice(SUBSCRIPTIONS.length + 1);
+          requests.push(`${init?.method ?? "GET"} ${id}`.trim());
+          if (init?.method === "POST") {
+            return created();
+          }
+          return new Response(null, { status: init?.method === "DELETE" ? 204 : 404 });
+        },
+      });
+      await runInDurableObject(stub, (instance: UserRelayDO) => {
+        vi.spyOn(
+          instance as unknown as { upsertD1Route: () => Promise<void> },
+          "upsertD1Route",
+        ).mockRejectedValueOnce(new Error("d1_unavailable"));
+      });
+
+      const second = await enroll("graph", first.device);
+      expect(second.status).toBe(200);
+      expect(requests).toEqual(["POST", `DELETE ${OLD_SUBSCRIPTION}`]);
+      await runInDurableObject(stub, (instance: UserRelayDO) => {
+        expect(instance.getAccountForTest(second.accountId)?.subscription_id).toBe(
+          "new-subscription",
+        );
+      });
+      expect(loggedLines()).toEqual([
+        expect.objectContaining({
+          event: "route_sync_failed",
+          outcome: "error",
+          reason: "d1_unavailable",
+        }),
+      ]);
     });
 
     it("keeps the refresh of a notification that arrives while the old subscription is deleted", async () => {
@@ -3276,16 +3558,16 @@ describe("failed push setup", () => {
         errorAnswer(502),
       ]);
       expect(status).toBe(502);
-      // The alarm is due at once, and its attempt fails too.
-      await vi.waitFor(async () => {
-        await runInDurableObject(stub, (instance: UserRelayDO) => {
-          expect(instance.getAccountForTest(accountId)).toMatchObject({
-            status: "active",
-            subscription_id: null,
-            lookup_key: "",
-            client_state_hash: null,
-            renewal_retry_after: expect.any(Number) as number,
-          });
+      await runInDurableObject(stub, async (instance: UserRelayDO) => {
+        if (instance.getAccountForTest(accountId)?.renewal_retry_after === null) {
+          await instance.runAlarmCycle(Date.now());
+        }
+        expect(instance.getAccountForTest(accountId)).toMatchObject({
+          status: "active",
+          subscription_id: null,
+          lookup_key: "",
+          client_state_hash: null,
+          renewal_retry_after: expect.any(Number) as number,
         });
       });
       expect(requests).toEqual(["POST", `DELETE ${OLD_SUBSCRIPTION}`, "POST", "POST"]);
@@ -3306,12 +3588,21 @@ describe("failed push setup", () => {
       expect(status).toBe(502);
       expect(requests.slice(0, 3)).toEqual(["POST", `DELETE ${OLD_SUBSCRIPTION}`, "POST"]);
       expect(loggedLines()).toEqual([setupLine("graph", "subscription", "provider_error", 502)]);
-      // The alarm is due at once and runs on its own.
-      await vi.waitFor(async () => {
-        await runInDurableObject(stub, (instance: UserRelayDO) => {
-          expect(instance.getAccountForTest(accountId)?.subscription_id).toBe("new-subscription");
-        });
+      await runInDurableObject(stub, async (instance: UserRelayDO, state: DurableObjectState) => {
+        if (instance.getAccountForTest(accountId)?.subscription_id === null) {
+          const alarm = await state.storage.getAlarm();
+          expect(alarm).not.toBeNull();
+          expect(alarm).toBeLessThanOrEqual(Date.now());
+          await instance.runAlarmCycle(Date.now());
+        }
+        expect(instance.getAccountForTest(accountId)?.subscription_id).toBe("new-subscription");
       });
+      const route = await typedEnv.DB.prepare(
+        "SELECT lookup_key, status FROM webhook_routes WHERE account_id = ?",
+      )
+        .bind(accountId)
+        .first();
+      expect(route).toEqual({ lookup_key: "new-subscription", status: "active" });
     });
   });
 });
